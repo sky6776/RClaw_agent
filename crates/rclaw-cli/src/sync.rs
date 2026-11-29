@@ -941,7 +941,8 @@ fn read_pairing_code(mut next_line: impl FnMut() -> Result<String>) -> Result<St
 /// 配对码等同于全部同步数据的钥匙：这里不打印它，也不写日志（此时日志还没有初始化）。
 pub async fn join_from_stdin(config_path: &Path) -> Result<()> {
     let data_root = data_root_of(config_path);
-    let cfg = Config::load_from_dir(&data_root)?;
+    // 只读入口：提示配对码前不改写配置（取消配对时磁盘保持原样）。
+    let cfg = Config::load_from_dir_readonly(&data_root)?;
     eprintln!("在一台已经加入同步空间的设备上打开「多端同步」→「添加设备」，复制配对码。");
     eprintln!("粘贴配对码后回车（输入不会显示）：");
     let code = read_pairing_code(read_hidden_line)?;

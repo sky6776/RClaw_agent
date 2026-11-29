@@ -783,6 +783,8 @@ pub struct ChatDto {
     /// 最后修改时间（unix 毫秒；每次追加消息时刷新）。
     pub updated_at: u64,
     pub archived: bool,
+    /// 是否置顶（chat_pin 写入；置顶排在列表最前，跟着会话同步）。
+    pub pinned: bool,
 }
 
 /// 会话相关命令都是同步 SQLite 读写（`SessionStore` 单连接 + 互斥锁：正在跑的
@@ -802,12 +804,10 @@ pub async fn chat_list(state: State<'_, AppState>) -> Result<Vec<ChatDto>, Strin
     let session = state.session().ok_or("agent 尚未启动")?;
     let layout = state.layout();
     run_blocking("读取会话列表", move || {
-        // 用户自定义会话名（存在库里）优先于派生标题。
-        let custom_titles = session
-            .session_titles(CHANNEL_DESKTOP)
-            .map_err(|e| format!("读取会话标题失败: {e}"))?;
-        let summaries = session
-            .list_sessions(Some(CHANNEL_DESKTOP))
+        // 用户自定义会话名（存在库里）优先于派生标题。标题、置顶、摘要、派生标题
+        // 在同一读事务里取：删除并重建同一 chat_id 时，分几次读会互相串新旧记录。
+        let (custom_titles, pins, summaries, derived_titles) = session
+            .session_list_snapshot(CHANNEL_DESKTOP)
             .map_err(|e| format!("读取会话列表失败: {e}"))?;
         let mut out = Vec::new();
         for summary in summaries {
@@ -816,7 +816,7 @@ pub async fn chat_list(state: State<'_, AppState>) -> Result<Vec<ChatDto>, Strin
             if chat_id.starts_with("grp-") {
                 continue;
             }
-            let mut derived = extract_title(&session, &chat_id);
+            let mut derived = derived_titles.get(&chat_id).cloned().unwrap_or_default();
             // Bot Mode：bot 收件箱的首条「用户」消息往往是队友交接信封
             // （Message from 🤖 …），原文当标题不可读；改用 bot 显示名。
             if let Some(name) = chat_id.strip_prefix("bot-") {
@@ -828,15 +828,18 @@ pub async fn chat_list(state: State<'_, AppState>) -> Result<Vec<ChatDto>, Strin
                 }
             }
             let title = custom_titles.get(&chat_id).cloned().unwrap_or(derived);
+            let pinned = pins.contains_key(&chat_id);
             out.push(ChatDto {
                 chat_id,
                 record_id: summary.row_id,
                 title,
                 updated_at: summary.updated_at.max(0) as u64,
                 archived: summary.archived,
+                pinned,
             });
         }
-        out.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
+        // 置顶优先，其余按最后修改时间倒序。
+        out.sort_by_key(|c| (std::cmp::Reverse(c.pinned), std::cmp::Reverse(c.updated_at)));
         Ok(out)
     })
     .await
@@ -867,8 +870,32 @@ pub async fn chat_rename(
     Ok(())
 }
 
-/// 会话的属性（标题、归档）改了：告诉同步引擎去发布。引擎自己的定期检查只看有没有新
-/// 消息，属性的变化要宿主说一声。不阻塞；同步没开时什么都不做。
+/// 置顶 / 取消置顶会话（侧栏右键/长按菜单）。置顶存在库里（`kv`），跟着会话同步；
+/// 列表读取侧 pinned 优先排序。行主键必传：本地空占位（还没有落库记录）不可置顶，
+/// 同 chat_id 被重建时旧确认也会被拒绝。
+#[tauri::command]
+pub async fn chat_pin(
+    state: State<'_, AppState>,
+    chat_id: String,
+    pinned: bool,
+    expected_record_id: i64,
+) -> Result<(), String> {
+    if !is_valid_chat_id(&chat_id) {
+        return Err(format!("非法会话 id: {chat_id}"));
+    }
+    let session = state.session().ok_or("agent 尚未启动")?;
+    run_blocking("更新会话置顶", move || {
+        session
+            .set_session_pin_checked(CHANNEL_DESKTOP, &chat_id, pinned, Some(expected_record_id))
+            .map_err(|e| format!("更新会话置顶失败: {e}"))
+    })
+    .await?;
+    notify_sync_local_change(&state);
+    Ok(())
+}
+
+/// 会话的属性（标题、归档、置顶）改了：告诉同步引擎去发布。引擎自己的定期检查只看有没有
+/// 新消息，属性的变化要宿主说一声。不阻塞；同步没开时什么都不做。
 fn notify_sync_local_change(state: &AppState) {
     if let Some(engine) = state.sync() {
         engine.notify(rclaw_sync::engine::Trigger::LocalChange);
@@ -1009,25 +1036,8 @@ pub async fn chat_export_full(
 
 /// 从会话最早的几条用户消息提取标题：首条非压缩摘要的用户文本，截 60 字符。
 fn extract_title(session: &rclaw_store::session::SessionStore, chat_id: &str) -> String {
-    const CONTEXT_SUMMARY_PREFIX: &str = "[CONTEXT COMPACTION";
-    let Ok(messages) = session.first_user_messages(CHANNEL_DESKTOP, chat_id, 8) else {
-        return String::new();
-    };
-    for msg in messages {
-        if msg.role != rclaw_core::Role::User || msg.is_tool_result_carrier() {
-            continue;
-        }
-        for block in &msg.content {
-            if let rclaw_core::ContentBlock::Text { text } = block {
-                let t = text.trim();
-                if t.is_empty() || t.starts_with(CONTEXT_SUMMARY_PREFIX) {
-                    continue;
-                }
-                return t.chars().take(60).collect();
-            }
-        }
-    }
-    String::new()
+    // 语义在 store 里（与会话列表快照的派生标题同一实现）。
+    session.session_first_user_title(CHANNEL_DESKTOP, chat_id)
 }
 
 /// 会话分叉结果。
@@ -3021,8 +3031,9 @@ pub struct EvolutionInfo {
 
 #[tauri::command]
 pub async fn evolution_info(state: State<'_, AppState>) -> Result<EvolutionInfo, String> {
-    // 开关来自 rclaw.toml（向导显式写值）；记忆文件来自存储布局。
-    let cfg = rclaw_cli::config::Config::load_from_dir(&state.home)
+    // 开关来自 rclaw.toml（向导显式写值）；记忆文件来自存储布局。只读入口：查看
+    // 页面不触发启动迁移写盘。
+    let cfg = rclaw_cli::config::Config::load_from_dir_readonly(&state.home)
         .map_err(|e| format!("加载配置失败: {e}"))?;
     let layout = state.layout().ok_or("agent 尚未启动")?;
     let read_opt = |path: &std::path::Path| -> Option<String> {
@@ -3051,7 +3062,8 @@ pub async fn insights(state: State<'_, AppState>) -> Result<crate::insights::Ins
     let layout = state.layout().ok_or("agent 尚未启动")?;
     // 记忆占用上限必须与 bootstrap 的正式实例同源（rclaw.toml [agent] 限额），
     // 否则用户改过限额后面板百分比与模型侧 [memory usage] 头不一致。
-    let cfg = rclaw_cli::config::Config::load_from_dir(&state.home)
+    // 只读入口：查看页面不触发启动迁移写盘。
+    let cfg = rclaw_cli::config::Config::load_from_dir_readonly(&state.home)
         .map_err(|e| format!("加载配置失败: {e}"))?;
     let memory = rclaw_store::MemoryStore::new(layout.clone())
         .with_char_limits(cfg.agent.memory_char_limit, cfg.agent.user_char_limit);
@@ -3119,7 +3131,10 @@ pub fn config_state_for(home: &std::path::Path) -> Result<ConfigStateDto, String
                 path: path.display().to_string(),
                 raw,
                 read_error: None,
-                parse_error: Some(format!("rclaw.toml 解析失败: {}", toml_error_summary(&error))),
+                parse_error: Some(format!(
+                    "rclaw.toml 解析失败: {}",
+                    toml_error_summary(&error)
+                )),
                 doc,
             });
         }
@@ -3177,21 +3192,252 @@ pub fn config_save_edits(home: &std::path::Path, edits: &[ConfigEdit]) -> Result
     for e in edits {
         parsed.push((e.path.clone(), parse_edit_value(&e.kind, &e.value)?));
     }
-    let (baseline, preview) = toml_file.apply_edits_preview_with_baseline(&parsed)?;
+    // 「关闭思考」必须同一批清空档位：面板只提交改过的字段，把 thinking 改成
+    // disabled 时 reasoning_effort 仍在文件里，而两者互斥（启动校验会拒绝）。
+    // 本批没有显式改该条目档位时联动清空；显式改了就让校验如实报错。
+    let mut clear_efforts = Vec::new();
+    for (path, value) in &parsed {
+        let Some(provider) = path
+            .strip_prefix("llm.providers.")
+            .and_then(|rest| rest.strip_suffix(".thinking"))
+        else {
+            continue;
+        };
+        if matches!(value, rclaw_store::EditValue::Str(text) if text.trim().eq_ignore_ascii_case("disabled"))
+        {
+            let effort = format!("llm.providers.{provider}.reasoning_effort");
+            if !parsed.iter().any(|(path, _)| path == &effort) {
+                clear_efforts.push(effort);
+            }
+        }
+    }
+    for effort in clear_efforts {
+        parsed.push((effort, rclaw_store::EditValue::Str(String::new())));
+    }
+    // 同批改名由持久层的 `apply_edits_to_text` / 预览统一处理（非改名编辑先应用、
+    // 改名两段式落位），这里保持面板提交顺序即可。
+    let touches_web_search = parsed
+        .iter()
+        .any(|(path, _)| path == "web_search" || path.starts_with("web_search."));
+    let touches_llm = parsed
+        .iter()
+        .any(|(path, _)| path == "llm" || path.starts_with("llm."));
+    // 触及 llm / web_search 的保存：编辑先落到**启动迁移后的文本**上。默认 DeepSeek
+    // 条目可能还没写进磁盘（上次启动因其余配置非法跳过了写回），面板显示的字段
+    // 来自内存注入——直接对原文寻址会找不到条目、整批编辑提交不了。CAS 基线仍用
+    // 原文（落到磁盘的最终文本由下方再预演一次生成）。
+    // 文件可能尚不存在（首次从面板保存）：基线为 None，落盘走「只在仍不存在时创建」，
+    // 与 CAS 同样防并发覆盖。
+    let baseline = match std::fs::read_to_string(home.join("rclaw.toml")) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("读取 rclaw.toml 失败（{error}）")),
+    };
+    let preview = if touches_llm || touches_web_search {
+        let base_text = baseline.clone().unwrap_or_default();
+        // 只做结构性迁移（补条目/剥离退役节），值派生修复留给编辑后的二次预演：
+        // 否则会按旧全局上限把条目级上限写死，盖掉用户本批调低的全局值。
+        let prepared_base = rclaw_cli::config::prepare_config_for_editing(&base_text);
+        // 面板按示例展示 provider 字段：示例里有、配置里还没有的 provider，本批
+        // 编辑引用它时先从示例补出条目，否则寻址失败、整批编辑提交不了。
+        let prepared_base = ensure_edited_providers_exist(&prepared_base, &parsed)?;
+        rclaw_store::toml_file::RclawToml::apply_edits_to_text(&prepared_base, &parsed)?
+    } else {
+        rclaw_store::toml_file::RclawToml::apply_edits_to_text(
+            baseline.as_deref().unwrap_or(""),
+            &parsed,
+        )?
+    };
+    // 最终落盘文本：面板保存 = 一次启动预演。搜索配置的改动按启动迁移生成（归一化、
+    // 补默认 DeepSeek 条目、order 与缺失子表配套补齐、修复旧版隐式兜底），落盘的就
+    // 是下次启动会看到的样子；其余编辑维持原 preview（与本批无关的既有问题不追咎）。
+    let touches_skill_curator = parsed.iter().any(|(path, _)| {
+        path == "agent.skill_stale_after_days" || path == "agent.skill_archive_after_days"
+    });
+    // 触及 llm / web_search 的保存都用启动预演文本：旧版隐式兜底（如 custom 条目
+    // 输出上限顶满窗口）会被迁移当场修复——否则预演本可修复的形态会在预检提前拒绝。
+    let use_prepared = touches_web_search || touches_llm;
+    let (save_text, cfg) = if use_prepared {
+        let (prepared, _) = rclaw_cli::config::prepare_config_startup_writes(&preview);
+        let cfg = rclaw_cli::config::Config::parse_str(&prepared)
+            .map_err(|e| format!("保存被校验拒绝（未写入文件）: {e:#}"))?;
+        (prepared, cfg)
+    } else {
+        (
+            preview.clone(),
+            rclaw_cli::config::Config::parse_str(&preview)
+                .map_err(|e| format!("保存被校验拒绝（未写入文件）: {e:#}"))?,
+        )
+    };
     // `{e:#}`：anyhow 链式展示——`parse_str` 外层只有「配置解析失败」，真正说明问题的
     // 是里层 toml 错误（如枚举键 `unknown variant …, expected …`），面板要能把它显示出来。
-    let cfg = rclaw_cli::config::Config::parse_str(&preview)
-        .map_err(|e| format!("保存被校验拒绝（未写入文件）: {e:#}"))?;
+    // 以下校验全部作用于最终落盘文本（prepared 已修复的问题不再拒绝），各项校验只在
+    // 本批编辑触及对应配置时触发（与本批无关的既有问题不追咎）。
     validate_provider_names(&cfg, parsed.iter().map(|(p, _)| p.as_str()))?;
-    // 与 provider 相关的面板改动也必须能真正启动（非法自定义鉴权头等），
-    // 否则会保存成功、重启才失败。
-    if parsed
-        .iter()
-        .any(|(path, _)| path == "llm" || path.starts_with("llm."))
-    {
+    // 与 provider 相关的面板改动也必须能真正启动（非法自定义鉴权头、输出上限顶满
+    // 窗口等——后者启动迁移本可修复的形态已经在 prepared 里修好），否则会保存成功、
+    // 重启才失败。
+    if touches_llm {
         validate_providers_startable(&cfg, "保存被校验拒绝（未写入文件）")?;
+        // 启动只构造主 / 评审 provider：备用条目里互斥的 thinking/effort 组合不会
+        // 在那一步暴露。本批编辑过这些字段的条目当场校验最终值（含备用条目），
+        // 否则会把一份「切过去就启动失败」的配置写进磁盘。
+        validate_edited_provider_thinking(&cfg, &parsed)?;
     }
-    toml_file.write_text_expecting(&preview, Some(&baseline))
+    // 搜索配置的改动要能过启动期那条语义校验（显式 order 覆盖所有已配置子表、无未知
+    // 方式），否则保存成功、重启才失败。
+    if touches_web_search {
+        rclaw_cli::config::check_web_search_for_startup(&save_text)
+            .map_err(|e| format!("保存被校验拒绝（未写入文件）: {e:#}"))?;
+    }
+    // 技能 curator 的两个阈值同理：编辑其一就用启动期同一条先后约束检查落盘配置。
+    if touches_skill_curator {
+        cfg.check_skill_curator()
+            .map_err(|e| format!("保存被校验拒绝（未写入文件）: {e:#}"))?;
+    }
+    match &baseline {
+        Some(baseline) => toml_file.write_text_expecting(&save_text, Some(baseline)),
+        None => toml_file.write_text_creating(&save_text),
+    }
+}
+
+/// 本批编辑引用了尚未存在的 provider：从示例里取该 provider 的条目补进去，让
+/// 面板对「示例里有、配置里没有」的 provider 也能直接填写保存（其余字段用示例
+/// 默认值）。没有缺失时原样返回。
+fn ensure_edited_providers_exist(
+    text: &str,
+    edits: &[(String, rclaw_store::EditValue)],
+) -> Result<String, String> {
+    let mut wanted: Vec<&str> = edits
+        .iter()
+        .filter_map(|(path, _)| {
+            let rest = path.strip_prefix("llm.providers.")?;
+            let (name, _field) = rest.rsplit_once('.')?;
+            (!name.is_empty() && !name.contains('.')).then_some(name)
+        })
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    if wanted.is_empty() {
+        return Ok(text.to_string());
+    }
+    let mut doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| format!("rclaw.toml 解析失败: {}", toml_error_summary(&error)))?;
+    let existing: std::collections::HashSet<String> = provider_names_in(&doc).into_iter().collect();
+    let missing: Vec<&str> = wanted
+        .into_iter()
+        .filter(|name| !existing.contains(*name))
+        .collect();
+    if missing.is_empty() {
+        return Ok(text.to_string());
+    }
+    let example = rclaw_store::config_doc::EXAMPLE
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| format!("内置示例解析失败: {error}"))?;
+    for name in missing {
+        let Some(table) = example_provider_table(&example, name) else {
+            continue;
+        };
+        insert_provider_table(&mut doc, table)?;
+    }
+    Ok(doc.to_string())
+}
+
+/// 文档里现成的 provider 名字（数组表与内联数组两种形态）。
+fn provider_names_in(doc: &toml_edit::DocumentMut) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(providers) = doc
+        .get("llm")
+        .and_then(|llm| llm.as_table_like())
+        .and_then(|llm| llm.get("providers"))
+    else {
+        return names;
+    };
+    if let Some(tables) = providers.as_array_of_tables() {
+        for table in tables.iter() {
+            if let Some(name) = table.get("name").and_then(|name| name.as_str()) {
+                names.push(name.trim().to_string());
+            }
+        }
+    } else if let Some(array) = providers.as_array() {
+        for value in array.iter() {
+            if let Some(name) = value
+                .as_inline_table()
+                .and_then(|table| table.get("name"))
+                .and_then(|name| name.as_str())
+            {
+                names.push(name.trim().to_string());
+            }
+        }
+    }
+    names
+}
+
+/// 示例里指定名字的 provider 表（克隆一份，供追加）。
+fn example_provider_table(
+    example: &toml_edit::DocumentMut,
+    name: &str,
+) -> Option<toml_edit::Table> {
+    let tables = example
+        .get("llm")?
+        .as_table_like()?
+        .get("providers")?
+        .as_array_of_tables()?;
+    tables
+        .iter()
+        .find(|table| {
+            table
+                .get("name")
+                .and_then(|value| value.as_str())
+                .is_some_and(|value| value.trim() == name)
+        })
+        .cloned()
+}
+
+/// 把一张 provider 表追加进文档（常规数组表或内联数组两种形态）。
+fn insert_provider_table(
+    doc: &mut toml_edit::DocumentMut,
+    table: toml_edit::Table,
+) -> Result<(), String> {
+    if doc.get("llm").is_none() {
+        doc.insert("llm", toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    match doc.get_mut("llm") {
+        Some(toml_edit::Item::Table(llm)) => {
+            if !llm.contains_key("providers") {
+                llm.insert(
+                    "providers",
+                    toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()),
+                );
+            }
+            match llm.get_mut("providers") {
+                Some(toml_edit::Item::ArrayOfTables(tables)) => {
+                    tables.push(table);
+                    Ok(())
+                }
+                Some(toml_edit::Item::Value(toml_edit::Value::Array(array))) => {
+                    array.push(toml_edit::Value::InlineTable(table.into_inline_table()));
+                    Ok(())
+                }
+                _ => Err("rclaw.toml 的 [[llm.providers]] 形态无法自动补 provider".to_string()),
+            }
+        }
+        // `llm = { ... }` 内联形态：向内联 providers 数组追加内联表。
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(llm))) => {
+            let providers = llm
+                .entry("providers")
+                .or_insert(toml_edit::Value::Array(toml_edit::Array::new()));
+            match providers {
+                toml_edit::Value::Array(array) => {
+                    array.push(toml_edit::Value::InlineTable(table.into_inline_table()));
+                    Ok(())
+                }
+                _ => Err("rclaw.toml 的 llm.providers 不是数组，无法自动补 provider".to_string()),
+            }
+        }
+        _ => Err("rclaw.toml 的 llm 形态无法自动补 provider".to_string()),
+    }
 }
 
 /// TOML 解析错误摘要：保留位置与消息，去掉含源码行的片段（可能带 key）。
@@ -3216,6 +3462,61 @@ fn toml_error_summary(error: &toml_edit::TomlError) -> String {
     } else {
         rclaw_cli::config::redact_toml_diagnostic(&parts.join("; "))
     }
+}
+
+/// 本批编辑过 `thinking` / `reasoning_effort` 的 provider 条目：最终值不能是
+/// `thinking="disabled"` + 非空 `reasoning_effort`（两者互斥，启动期对主 / 评审
+/// provider 会拒绝；备用条目也要在保存时就拒绝）。
+fn validate_edited_provider_thinking(
+    cfg: &rclaw_cli::config::Config,
+    edits: &[(String, rclaw_store::EditValue)],
+) -> Result<(), String> {
+    // 同批改名：其余编辑按旧名字寻址，校验要看改名后的条目。
+    let renamed: std::collections::HashMap<&str, &str> = edits
+        .iter()
+        .filter_map(|(path, value)| {
+            let old = path.strip_prefix("llm.providers.")?.strip_suffix(".name")?;
+            match value {
+                rclaw_store::EditValue::Str(new) => Some((old, new.as_str())),
+                _ => None,
+            }
+        })
+        .collect();
+    let mut touched: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut global_model_touched = false;
+    for (path, _) in edits {
+        if path == "llm.model" {
+            global_model_touched = true;
+            continue;
+        }
+        let Some((name, field)) = path
+            .strip_prefix("llm.providers.")
+            .and_then(|rest| rest.rsplit_once('.'))
+        else {
+            continue;
+        };
+        // 模型 / 能力族 / 端点 / 名字都会改变思考规则的适用值（glm-5.3-flash 强制
+        // 开启、DeepSeek 档位值域按能力族判定、默认模型按条目名回退），本批改到
+        // 它们时也要复核该条目。
+        if matches!(
+            field,
+            "thinking" | "reasoning_effort" | "model" | "flavor" | "base_url" | "name"
+        ) {
+            touched.insert(renamed.get(name).copied().unwrap_or(name));
+        }
+    }
+    if global_model_touched {
+        for entry in &cfg.llm.providers {
+            touched.insert(entry.name.trim());
+        }
+    }
+    // 本批编辑过相关字段的条目：复用构造期的同一组校验（值域、能力族、互斥），
+    // 含备用条目——启动只构造主 / 评审 provider，备用条目在这里才暴露。
+    for name in touched {
+        cfg.validate_provider_thinking(name)
+            .map_err(|error| format!("保存被校验拒绝（未写入文件）: {error:#}"))?;
+    }
+    Ok(())
 }
 
 /// `llm.provider` / `llm.review_provider` 指向不存在的 `[[llm.providers]]` 名会让
@@ -3357,20 +3658,34 @@ fn validate_providers_startable(
 
 /// 导入整份 rclaw.toml（GUI「从文件导入」）：解析 + Config 校验 + provider 引用
 /// 一致性检查 → 原子替换。校验不过不落盘，现有配置保持不动。
+///
+/// 导入 = 一次启动预演：先按启动迁移改写（归一化路径字面量、剥离遗留节、补默认
+/// DeepSeek 配置、修复旧版 provider 条目的隐式兜底），再用与启动完全相同的校验
+/// （解析、收尾校验、web_search 语义校验、provider 可构造）检查改写后的文本，落盘
+/// 的也是它——导入成功就不会在下次启动时被配置校验拒绝。
 pub fn config_import_raw_for(home: &std::path::Path, content: &str) -> Result<(), String> {
     if content.trim().is_empty() {
         return Err("导入内容为空".into());
     }
+    // 启动预演第一步就是归一化（Windows 路径字面量的非法转义会让严格解析失败，
+    // 启动却因为先归一化而能加载）——导入必须用同一顺序，否则可启动的配置被
+    // 导入拒绝。之后的解析与校验都用预演后的文本。
+    let (content, _) = rclaw_cli::config::prepare_config_startup_writes(content);
     content
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| format!("rclaw.toml 解析失败: {}", toml_error_summary(&e)))?;
-    let parsed = rclaw_cli::config::Config::from_toml(content)
+    let parsed = rclaw_cli::config::Config::from_toml(&content)
         .map_err(|e| format!("导入被校验拒绝（未写入文件）: {e:#}"))?;
+    // 与启动同一条 web_search 语义校验（显式 order 覆盖所有已配置子表、无未知方式）：
+    // 否则导入会返回「已写入、需重启」，下次启动才报错。
+    parsed
+        .web_search_runtime_config()
+        .map_err(|e| format!("导入被校验拒绝（未写入文件）: web_search 配置非法: {e:#}"))?;
     // 与启动同一路径：主 provider 和评审 provider 都必须能真正构造出来
     // （端点、鉴权头、模型/档位、api_key），避免导入成功、重启失败。
     validate_providers_startable(&parsed, "导入被校验拒绝（未写入文件）")?;
     validate_provider_names(&parsed, ["llm.provider", "llm.review_provider"].into_iter())?;
-    rclaw_store::RclawToml::new(home.join("rclaw.toml")).write_text(content)
+    rclaw_store::RclawToml::new(home.join("rclaw.toml")).write_text(&content)
 }
 
 /// 整份配置导入的回执：区分「写盘成功」与「启动结果」，避免把运行中的 agent
@@ -5211,7 +5526,207 @@ mod tests {
         let imported = "# 导入的配置\n[agent]\nbase_dir = \"agent\"\n\n[log]\nfile = true\n\n[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\nbase_url = \"https://example.com\"\nmodel = \"glm-5.3\"\napi_key = \"sk-new\"\ncontext_length = 65536\n";
         super::config_import_raw_for(dir.path(), imported).unwrap();
         let on_disk = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
-        assert_eq!(on_disk, imported);
+        // 导入 = 启动预演：原内容逐字节保留，后面跟着启动迁移会补的默认 DeepSeek 条目
+        // （落盘的就是下次启动会看到的样子，不再等启动时才改写）。
+        assert!(on_disk.starts_with(imported), "{on_disk}");
+        assert!(on_disk.contains("name = \"deepseek\""), "{on_disk}");
+        // 再启动一次不再改写。
+        rclaw_cli::config::Config::load_from_dir_for_startup(dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap(),
+            on_disk
+        );
+    }
+
+    #[test]
+    fn config_import_rejects_search_config_startup_would_reject() {
+        let dir = config_home();
+        let before = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        // 启用搜索且 order 含未知方式：导入必须当场拒绝，而不是「已写入、需重启」、
+        // 下次启动才报错。
+        let err = super::config_import_raw_for(
+            dir.path(),
+            "[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\n\
+             base_url = \"https://example.com/v1\"\nmodel = \"m\"\napi_key = \"k\"\n\
+             context_length = 1000000\n\n[web_search]\nenabled = true\n\
+             order = [\"unknown-backend\", \"tavily\"]\n\n[web_search.tavily]\n\
+             enabled = false\napi_keys = [\"tvly-1\"]\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("web_search"), "{err}");
+        let after = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert_eq!(before, after, "校验失败时原文件必须原样保留");
+        // order 漏了已配置的子表同样拒绝（启动校验要求显式 order 覆盖全部子表）。
+        let err = super::config_import_raw_for(
+            dir.path(),
+            "[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\n\
+             base_url = \"https://example.com/v1\"\nmodel = \"m\"\napi_key = \"k\"\n\
+             context_length = 1000000\n\n[web_search]\nenabled = true\norder = [\"tavily\"]\n\n\
+             [web_search.tavily]\nenabled = false\napi_keys = [\"tvly-1\"]\n\n\
+             [web_search.zhipu]\nenabled = false\napi_key = \"zk\"\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("web_search"), "{err}");
+    }
+
+    #[test]
+    fn config_import_preserves_crlf() {
+        let dir = config_home();
+        let imported = "[llm]\r\nprovider = \"zhipu\"\r\n\r\n[[llm.providers]]\r\nname = \"zhipu\"\r\n\
+                        base_url = \"https://example.com/v1\"\r\nmodel = \"m\"\r\napi_key = \"k\"\r\n\
+                        context_length = 1000000\r\n";
+        super::config_import_raw_for(dir.path(), imported).unwrap();
+        let on_disk = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert!(
+            !on_disk.replace("\r\n", "").contains('\n'),
+            "导入不应把 CRLF 配置改成 LF:\n{on_disk:?}"
+        );
+        assert!(on_disk.contains("name = \"deepseek\"\r\n"), "{on_disk}");
+    }
+
+    #[test]
+    fn config_save_rejects_search_edit_startup_would_reject() {
+        let dir = config_home();
+        std::fs::write(
+            dir.path().join("rclaw.toml"),
+            "[agent]\nbase_dir = \"agent\"\n\n[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\n\
+             name = \"zhipu\"\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\napi_key = \"k\"\n\
+             context_length = 1000000\n\n[web_search]\nenabled = true\norder = [\"zhipu\"]\n\n\
+             [web_search.zhipu]\nenabled = false\napi_key = \"zk\"\n",
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        let save_order = |value: &str| {
+            super::config_save_edits(
+                dir.path(),
+                &[super::ConfigEdit {
+                    path: "web_search.order".into(),
+                    kind: "str_array".into(),
+                    value: value.into(),
+                }],
+            )
+        };
+        // 未知搜索方式：与启动期同一条语义校验，保存被拒、文件不变。
+        let err = save_order("unknown-backend, zhipu").unwrap_err();
+        assert!(err.contains("web_search"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap(),
+            before
+        );
+        // 迁移会补上的（默认 DeepSeek 搜索子表）不算问题：按启动预演后的文本校验。
+        save_order("zhipu, deepseek").unwrap();
+        let after = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert!(
+            after.contains("order = [\"zhipu\", \"deepseek\"]"),
+            "{after}"
+        );
+        // order 与缺失子表同一次落盘：落盘原文直接含 [web_search.deepseek]，
+        // 且落盘原文当场通过启动期语义校验（不被再次迁移掩盖）。
+        assert!(after.contains("[web_search.deepseek]"), "{after}");
+        rclaw_cli::config::check_web_search_for_startup(&after).unwrap();
+    }
+
+    #[test]
+    fn config_save_mixed_llm_search_edit_repairs_legacy_window_first() {
+        // 旧向导 custom 配置（输出上限顶满窗口）+ 同批改搜索顺序与 LLM：启动预演
+        // 本可修复条目级输出上限，预检不得用未修复的 preview 提前拒绝。
+        let dir = config_home();
+        let legacy = "[llm]\nprovider = \"custom\"\nmax_tokens = 128000\n\n[[llm.providers]]\n\
+                      name = \"custom\"\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\n\
+                      api_key = \"k\"\ncontext_length = 128000\n\n[web_search]\nenabled = true\n\
+                      order = [\"zhipu\"]\n\n[web_search.zhipu]\nenabled = false\napi_key = \"zk\"\n";
+        std::fs::write(dir.path().join("rclaw.toml"), legacy).unwrap();
+        super::config_save_edits(
+            dir.path(),
+            &[
+                super::ConfigEdit {
+                    path: "web_search.order".into(),
+                    kind: "str_array".into(),
+                    value: "zhipu".into(),
+                },
+                super::ConfigEdit {
+                    path: "llm.max_tool_calls".into(),
+                    kind: "int".into(),
+                    value: "64".into(),
+                },
+            ],
+        )
+        .unwrap();
+        let on_disk = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert!(on_disk.contains("max_tokens = 64000"), "{on_disk}");
+        rclaw_cli::config::Config::load_from_dir_for_startup(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn config_save_rejects_skill_curator_threshold_inversion() {
+        let dir = config_home();
+        // 模板默认 archive=90：把 stale 单独改成 91 会让启动期校验拒绝——面板保存
+        // 必须当场拒绝，而不是保存成功、重启才失败。
+        let err = super::config_save_edits(
+            dir.path(),
+            &[super::ConfigEdit {
+                path: "agent.skill_stale_after_days".into(),
+                kind: "int".into(),
+                value: "91".into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("skill_archive_after_days"),
+            "应报 curator 阈值倒置: {err}"
+        );
+        // 与本批编辑无关的既有倒置不追咎：改别的键照常保存。
+        std::fs::write(
+            dir.path().join("rclaw.toml"),
+            "[agent]\nbase_dir = \"agent\"\nskill_stale_after_days = 91\n\n[llm]\n\
+             provider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\n\
+             base_url = \"https://example.com/v1\"\nmodel = \"m\"\napi_key = \"k\"\n",
+        )
+        .unwrap();
+        super::config_save_edits(
+            dir.path(),
+            &[super::ConfigEdit {
+                path: "agent.base_dir".into(),
+                kind: "str".into(),
+                value: "agent".into(),
+            }],
+        )
+        .unwrap();
+        // 本批同时改两个阈值且改成正序：放行。
+        let ok = super::config_save_edits(
+            dir.path(),
+            &[
+                super::ConfigEdit {
+                    path: "agent.skill_stale_after_days".into(),
+                    kind: "int".into(),
+                    value: "7".into(),
+                },
+                super::ConfigEdit {
+                    path: "agent.skill_archive_after_days".into(),
+                    kind: "int".into(),
+                    value: "30".into(),
+                },
+            ],
+        );
+        assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    #[test]
+    fn config_import_normalizes_windows_paths_before_validation() {
+        let dir = config_home();
+        // `C:\Users\...` 的 `\U` 是 TOML 基本字符串里的非法转义：启动因先归一化而
+        // 能加载，导入也必须先归一化再校验——否则可启动的配置被导入拒绝。
+        let imported = "[agent]\nbase_dir = \"C:\\Users\\demo\\agent\"\n\n[llm]\n\
+                        provider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\n\
+                        base_url = \"https://example.com/v1\"\nmodel = \"m\"\napi_key = \"k\"\n";
+        super::config_import_raw_for(dir.path(), imported).unwrap();
+        let on_disk = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert!(
+            on_disk.contains("base_dir = 'C:\\Users\\demo\\agent'")
+                || on_disk.contains("\"C:\\\\Users\\\\demo\\\\agent\""),
+            "{on_disk}"
+        );
+        rclaw_cli::config::Config::load_from_dir_for_startup(dir.path()).unwrap();
     }
 
     #[test]
@@ -5228,6 +5743,43 @@ mod tests {
         .unwrap_err();
         // 空内容拒绝。
         super::config_import_raw_for(dir.path(), "  \n").unwrap_err();
+        let after = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert_eq!(before, after, "校验失败时原文件必须原样保留");
+    }
+
+    #[test]
+    fn config_import_repairs_legacy_output_window_before_validating() {
+        let dir = config_home();
+        // 旧版向导 custom 配置（窗口 128000 + 全局 128000、provider 没写 max_tokens）：
+        // 导入时按窗口补上输出上限——校验与落盘都用修好的文本，导入旧配置不被
+        // 「输出上限必须小于窗口」的启动校验拒绝。
+        let imported = "[llm]\nprovider = \"custom\"\nmax_tokens = 128000\n\n[[llm.providers]]\n\
+                        name = \"custom\"\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\n\
+                        api_key = \"sk-new\"\ncontext_length = 128000\n";
+        super::config_import_raw_for(dir.path(), imported).unwrap();
+        let on_disk = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert!(on_disk.contains("max_tokens = 64000"), "{on_disk}");
+        assert!(
+            on_disk.starts_with("[llm]\nprovider = \"custom\"\nmax_tokens = 128000\n"),
+            "其余内容应保留: {on_disk}"
+        );
+        // 落盘的文本按启动装配入口能加载。
+        rclaw_cli::config::Config::load_from_dir_for_startup(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn config_import_still_rejects_explicit_output_window_violation() {
+        let dir = config_home();
+        let before = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        // 显式写了顶满窗口的 max_tokens：不替用户改值，校验拒绝、原文件保留。
+        let err = super::config_import_raw_for(
+            dir.path(),
+            "[llm]\nprovider = \"p\"\n\n[[llm.providers]]\nname = \"p\"\n\
+             base_url = \"https://example.com/v1\"\nmodel = \"m\"\napi_key = \"k\"\n\
+             context_length = 64000\nmax_tokens = 64000\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("必须小于 context_length"), "{err}");
         let after = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
         assert_eq!(before, after, "校验失败时原文件必须原样保留");
     }
@@ -5410,6 +5962,425 @@ mod tests {
         super::config_import_raw_for(dir2.path(), inline_provider_config()).unwrap();
         let imported = std::fs::read_to_string(dir2.path().join("rclaw.toml")).unwrap();
         assert_eq!(imported, inline_provider_config());
+    }
+
+    #[test]
+    fn config_save_disabling_thinking_clears_reasoning_effort_in_the_same_batch() {
+        // 面板只提交改过的字段：只把 thinking 改成 disabled 时，同一批联动清空
+        // reasoning_effort（两者互斥，否则启动校验会拒绝这次保存）。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("rclaw.toml"),
+            "# DeepSeek\n[llm]\nprovider = \"deepseek\"\n\n[[llm.providers]]\nname = \"deepseek\"\n             base_url = \"https://api.deepseek.com/v1\"\nmodel = \"deepseek-flash\"\napi_key = \"sk\"\n             context_length = 1048576\nmax_tokens = 128000\nthinking = \"enabled\"\n             reasoning_effort = \"high\"\n",
+        )
+        .unwrap();
+        let edits = vec![super::ConfigEdit {
+            path: "llm.providers.deepseek.thinking".into(),
+            kind: "str".into(),
+            value: "disabled".into(),
+        }];
+        super::config_save_edits(dir.path(), &edits).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert!(text.contains("thinking = \"disabled\""), "{text}");
+        assert!(
+            text.contains("reasoning_effort = \"\""),
+            "档位应被同一批清空: {text}"
+        );
+        // 显式同批改档位 + 关闭思考：互斥，如实拒绝。
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir2.path().join("rclaw.toml"),
+            text.replace("disabled", "enabled"),
+        )
+        .unwrap();
+        let contradictory = vec![
+            super::ConfigEdit {
+                path: "llm.providers.deepseek.thinking".into(),
+                kind: "str".into(),
+                value: "disabled".into(),
+            },
+            super::ConfigEdit {
+                path: "llm.providers.deepseek.reasoning_effort".into(),
+                kind: "str".into(),
+                value: "high".into(),
+            },
+        ];
+        let err = super::config_save_edits(dir2.path(), &contradictory).unwrap_err();
+        assert!(err.contains("reasoning_effort"), "{err}");
+    }
+
+    #[test]
+    fn config_save_rejects_thinking_effort_conflict_on_a_spare_provider() {
+        // 主 provider 是 zhipu，DeepSeek 只是备用：启动只构造主 / 评审 provider，
+        // 备用条目的互斥组合必须由保存校验当场拒绝（否则切过去就启动失败）。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("rclaw.toml"),
+            "# 双 provider\n[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\n             base_url = \"https://open.bigmodel.cn/api/paas/v4\"\nmodel = \"glm-5.4\"\napi_key = \"sk\"\n\n             [[llm.providers]]\nname = \"deepseek\"\nbase_url = \"https://api.deepseek.com/v1\"\n             model = \"deepseek-flash\"\napi_key = \"sk\"\ncontext_length = 1048576\nmax_tokens = 128000\n             thinking = \"enabled\"\nreasoning_effort = \"high\"\n",
+        )
+        .unwrap();
+        // 只关思考：联动清空档位，保存通过。
+        let only_thinking = vec![super::ConfigEdit {
+            path: "llm.providers.deepseek.thinking".into(),
+            kind: "str".into(),
+            value: "disabled".into(),
+        }];
+        super::config_save_edits(dir.path(), &only_thinking).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert!(text.contains("thinking = \"disabled\""), "{text}");
+        assert!(text.contains("reasoning_effort = \"\""), "{text}");
+        // 同批显式写档位：互斥，拒绝（备用条目也要拦）。
+        let contradictory = vec![
+            super::ConfigEdit {
+                path: "llm.providers.deepseek.thinking".into(),
+                kind: "str".into(),
+                value: "disabled".into(),
+            },
+            super::ConfigEdit {
+                path: "llm.providers.deepseek.reasoning_effort".into(),
+                kind: "str".into(),
+                value: "high".into(),
+            },
+        ];
+        let err = super::config_save_edits(dir.path(), &contradictory).unwrap_err();
+        assert!(err.contains("reasoning_effort"), "{err}");
+        // 值域同样复用构造期规则：DeepSeek 只认 none/low/high/max，medium 保存即拒绝。
+        super::config_save_edits(
+            dir.path(),
+            &[super::ConfigEdit {
+                path: "llm.providers.deepseek.thinking".into(),
+                kind: "str".into(),
+                value: "enabled".into(),
+            }],
+        )
+        .unwrap();
+        let out_of_range = vec![super::ConfigEdit {
+            path: "llm.providers.deepseek.reasoning_effort".into(),
+            kind: "str".into(),
+            value: "medium".into(),
+        }];
+        let err = super::config_save_edits(dir.path(), &out_of_range).unwrap_err();
+        assert!(err.contains("超出模型"), "{err}");
+        // 只改模型也会改变思考规则：备用 zhipu 从 glm-5.4 改成 glm-5.3-flash，
+        // 已有的 thinking="disabled" 在构造期会被拒——保存时就要拦。
+        let dir3 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir3.path().join("rclaw.toml"),
+            "# 备用 zhipu\n[llm]\nprovider = \"deepseek\"\n\n[[llm.providers]]\nname = \"deepseek\"\n\
+             base_url = \"https://api.deepseek.com/v1\"\nmodel = \"deepseek-flash\"\napi_key = \"sk\"\n\n\
+             [[llm.providers]]\nname = \"zhipu\"\nbase_url = \"https://open.bigmodel.cn/api/paas/v4\"\n\
+             model = \"glm-5.4\"\napi_key = \"sk-z\"\nthinking = \"disabled\"\n",
+        )
+        .unwrap();
+        let model_only = vec![super::ConfigEdit {
+            path: "llm.providers.zhipu.model".into(),
+            kind: "str".into(),
+            value: "glm-5.3-flash".into(),
+        }];
+        let err = super::config_save_edits(dir3.path(), &model_only).unwrap_err();
+        assert!(err.contains("glm-5.3-flash"), "{err}");
+        // 换成不禁止关闭思考的模型可以保存。
+        let ok_model = vec![super::ConfigEdit {
+            path: "llm.providers.zhipu.model".into(),
+            kind: "str".into(),
+            value: "glm-5.4".into(),
+        }];
+        super::config_save_edits(dir3.path(), &ok_model).unwrap();
+        // 同批改名 + 改模型：校验按改名后的条目做，不能因旧名找不到就放行。
+        let rename_and_model = vec![
+            super::ConfigEdit {
+                path: "llm.providers.zhipu.name".into(),
+                kind: "str".into(),
+                value: "zp2".into(),
+            },
+            super::ConfigEdit {
+                path: "llm.providers.zhipu.model".into(),
+                kind: "str".into(),
+                value: "glm-5.3-flash".into(),
+            },
+        ];
+        let err = super::config_save_edits(dir3.path(), &rename_and_model).unwrap_err();
+        assert!(err.contains("glm-5.3-flash"), "{err}");
+    }
+
+    #[test]
+    fn config_save_swapping_two_provider_names_in_one_batch() {
+        // 同批互换两个名称：两段式改名（先到唯一临时名、再到最终名）必须正确落位，
+        // 不能因为按当前名字查找而把第一个改回原名。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("rclaw.toml"),
+            "# 双 provider
+[llm]
+provider = \"p\"
+
+[[llm.providers]]
+name = \"p\"
+             base_url = \"https://a.example.com/v1\"
+model = \"mA\"
+api_key = \"sk-a\"
+
+             [[llm.providers]]
+name = \"q\"
+base_url = \"https://b.example.com/v1\"
+             model = \"mB\"
+api_key = \"sk-b\"
+",
+        )
+        .unwrap();
+        let edits = [
+            super::ConfigEdit {
+                path: "llm.providers.p.name".into(),
+                kind: "str".into(),
+                value: "q".into(),
+            },
+            super::ConfigEdit {
+                path: "llm.providers.q.name".into(),
+                kind: "str".into(),
+                value: "p".into(),
+            },
+        ];
+        // 交换后主 provider 引用也要一起换，否则引用校验拒绝（这是另一层保护）。
+        let mut with_ref = edits
+            .iter()
+            .map(|e| super::ConfigEdit {
+                path: e.path.clone(),
+                kind: e.kind.clone(),
+                value: e.value.clone(),
+            })
+            .collect::<Vec<_>>();
+        with_ref.push(super::ConfigEdit {
+            path: "llm.provider".into(),
+            kind: "str".into(),
+            value: "q".into(),
+        });
+        super::config_save_edits(dir.path(), &with_ref).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        // 解析落盘文本，直接比对「名称 ↔ 端点」绑定：条目 1（a 端点）现在叫 q，
+        // 条目 2（b 端点）现在叫 p。
+        let parsed = rclaw_cli::config::Config::from_toml(&text).unwrap();
+        let endpoint_of = |name: &str| {
+            parsed
+                .llm
+                .providers
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| p.base_url.as_str())
+                .unwrap_or("")
+        };
+        assert_eq!(endpoint_of("q"), "https://a.example.com/v1", "{text}");
+        assert_eq!(endpoint_of("p"), "https://b.example.com/v1", "{text}");
+    }
+
+    #[test]
+    fn config_save_renaming_and_editing_the_same_provider_in_one_batch() {
+        // 面板按示例顺序提交（name 在 model 前）：同批改名 + 改模型时，其余编辑
+        // 必须按旧名字寻址成功——name 编辑放到最后应用。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("rclaw.toml"),
+            "# 双 provider
+[llm]
+provider = \"zhipu\"
+
+[[llm.providers]]
+name = \"zhipu\"
+             base_url = \"https://open.bigmodel.cn/api/paas/v4\"
+model = \"glm-5.4\"
+api_key = \"sk-z\"
+
+             [[llm.providers]]
+name = \"deepseek\"
+base_url = \"https://api.deepseek.com/v1\"
+             model = \"deepseek-flash\"
+api_key = \"sk-d\"
+context_length = 1048576
+max_tokens = 128000
+",
+        )
+        .unwrap();
+        let edits = vec![
+            super::ConfigEdit {
+                path: "llm.providers.deepseek.name".into(),
+                kind: "str".into(),
+                value: "ds2".into(),
+            },
+            super::ConfigEdit {
+                path: "llm.providers.deepseek.model".into(),
+                kind: "str".into(),
+                value: "deepseek-v4-pro".into(),
+            },
+        ];
+        super::config_save_edits(dir.path(), &edits).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert!(text.contains("name = \"ds2\""), "{text}");
+        assert!(text.contains("model = \"deepseek-v4-pro\""), "{text}");
+    }
+
+    #[test]
+    fn config_save_creates_provider_entries_shown_from_the_example() {
+        // 面板按示例展示 provider 字段：配置里只有 DeepSeek、没有 zhipu 时，用户
+        // 填写 zhipu 字段保存 —— 先从示例补出 zhipu 条目再应用编辑，不能报
+        // 「数组中未找到 name="zhipu"」。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("rclaw.toml"),
+            "[llm]
+provider = \"deepseek\"
+
+[[llm.providers]]
+name = \"deepseek\"
+             base_url = \"https://api.deepseek.com/v1\"
+model = \"deepseek-flash\"
+             api_key = \"sk\"
+context_length = 1048576
+max_tokens = 128000
+",
+        )
+        .unwrap();
+        let edits = vec![super::ConfigEdit {
+            path: "llm.providers.zhipu.api_key".into(),
+            kind: "str".into(),
+            value: "sk-zhipu".into(),
+        }];
+        super::config_save_edits(dir.path(), &edits).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert!(
+            text.contains("name = \"zhipu\""),
+            "应从示例补出条目: {text}"
+        );
+        assert!(
+            text.contains("base_url = \"https://open.bigmodel.cn/api/coding/paas/v4\""),
+            "其余字段用示例默认值: {text}"
+        );
+        assert!(text.contains("api_key = \"sk-zhipu\""), "{text}");
+        // 保存后能正常启动。
+        let cfg = rclaw_cli::config::Config::load_from_dir_for_startup(dir.path()).unwrap();
+        assert!(cfg.llm.providers.iter().any(|p| p.name == "zhipu"));
+    }
+
+    #[test]
+    fn config_save_adds_example_provider_to_inline_providers_array() {
+        // 内联 `providers = [...]` 形态：补示例 provider 时保持内联数组形态。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("rclaw.toml"),
+            "llm = { provider = \"deepseek\", providers = [{ name = \"deepseek\", base_url = \"https://api.deepseek.com/v1\", model = \"deepseek-flash\", api_key = \"sk\", context_length = 1048576, max_tokens = 128000 }] }
+",
+        )
+        .unwrap();
+        let edits = vec![super::ConfigEdit {
+            path: "llm.providers.zhipu.api_key".into(),
+            kind: "str".into(),
+            value: "sk-zhipu".into(),
+        }];
+        super::config_save_edits(dir.path(), &edits).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert!(text.contains("providers = ["), "保持内联数组形态: {text}");
+        assert!(text.contains("name = \"zhipu\""), "{text}");
+        let cfg = rclaw_cli::config::Config::load_from_dir_for_startup(dir.path()).unwrap();
+        assert!(cfg.llm.providers.iter().any(|p| p.name == "zhipu"));
+    }
+
+    #[test]
+    fn config_save_first_time_creates_the_file_when_missing() {
+        // 文件不存在（首次从面板保存）：以空文档为基线生成内容并原子创建。
+        let dir = tempfile::tempdir().unwrap();
+        let edits = vec![super::ConfigEdit {
+            path: "agent.base_dir".into(),
+            kind: "str".into(),
+            value: "agent".into(),
+        }];
+        super::config_save_edits(dir.path(), &edits).unwrap();
+        assert!(dir.path().join("rclaw.toml").exists());
+        let cfg = rclaw_cli::config::Config::load_from_dir_for_startup(dir.path()).unwrap();
+        assert_eq!(cfg.agent.base_dir, "agent");
+        // 触及 llm 的首次保存同样可用（并顺带补默认 DeepSeek）。
+        let dir2 = tempfile::tempdir().unwrap();
+        let edits = vec![super::ConfigEdit {
+            path: "llm.providers.deepseek.api_key".into(),
+            kind: "str".into(),
+            value: "sk-ds".into(),
+        }];
+        super::config_save_edits(dir2.path(), &edits).unwrap();
+        let text = std::fs::read_to_string(dir2.path().join("rclaw.toml")).unwrap();
+        assert!(text.contains("name = \"deepseek\""), "{text}");
+        assert!(text.contains("api_key = \"sk-ds\""), "{text}");
+    }
+
+    #[test]
+    fn config_save_lowering_global_max_tokens_is_not_overridden_by_entry_repair() {
+        // 旧向导配置（全局与条目窗口都 128000）尚未迁移落盘。用户把全局输出上限调低
+        // 到 32768：编辑前的结构性迁移不能先按旧全局值把条目级上限写死成 64000，
+        // 否则保存后实际仍用 64000，用户调低无效。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("rclaw.toml"),
+            "[llm]
+provider = \"custom\"
+max_tokens = 128000
+
+[[llm.providers]]
+name = \"custom\"
+             base_url = \"https://example.com/v1\"
+model = \"m\"
+api_key = \"sk\"
+             context_length = 128000
+",
+        )
+        .unwrap();
+        let edits = vec![super::ConfigEdit {
+            path: "llm.max_tokens".into(),
+            kind: "int".into(),
+            value: "32768".into(),
+        }];
+        super::config_save_edits(dir.path(), &edits).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert!(
+            !text.contains("max_tokens = 64000"),
+            "不得写死条目级上限: {text}"
+        );
+        let cfg = rclaw_cli::config::Config::load_from_dir_for_startup(dir.path()).unwrap();
+        assert_eq!(cfg.llm.max_tokens, 32768);
+        let built = cfg.build_provider_config().unwrap();
+        assert_eq!(built.max_tokens, 32768, "实际生效的全局上限");
+    }
+
+    #[test]
+    fn config_save_can_edit_the_injected_default_deepseek_before_it_is_on_disk() {
+        // 旧配置只有 zhipu、磁盘上还没有默认 DeepSeek 条目（上次启动因其余配置非法
+        // 跳过了迁移写回）。面板显示的 DeepSeek 字段来自内存注入：保存时必须先把
+        // 迁移落到基线文本上再应用编辑，否则寻址找不到条目、整批编辑提交不了。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("rclaw.toml"),
+            "# 只有 zhipu\n[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\n             base_url = \"https://open.bigmodel.cn/api/paas/v4\"\nmodel = \"glm-5.4\"\napi_key = \"sk-z\"\n",
+        )
+        .unwrap();
+        let edits = vec![super::ConfigEdit {
+            path: "llm.providers.deepseek.api_key".into(),
+            kind: "str".into(),
+            value: "sk-ds".into(),
+        }];
+        super::config_save_edits(dir.path(), &edits).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert!(
+            text.contains("name = \"deepseek\""),
+            "迁移应补出条目: {text}"
+        );
+        assert!(
+            text.contains("api_key = \"sk-ds\""),
+            "编辑应落进条目: {text}"
+        );
+        // 落盘文本能过启动入口（可再次启动且零改写）。
+        let cfg = rclaw_cli::config::Config::load_from_dir_for_startup(dir.path()).unwrap();
+        assert!(cfg.llm.providers.iter().any(|p| p.name == "deepseek"));
+        let before = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        rclaw_cli::config::Config::load_from_dir_for_startup(dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap(),
+            before
+        );
     }
 
     #[test]
@@ -8841,7 +9812,8 @@ fn soul_layout(state: &State<'_, AppState>) -> rclaw_store::Layout {
     }
     // agent 未启动：按 rclaw.toml 的 base_dir 解析（相对路径按 home 解析，
     // 与桌面启动时的工作目录口径一致），否则人格会写进错误的 agent 目录。
-    let base_dir = rclaw_cli::config::Config::load_from_dir(&state.home)
+    // 只读入口：人格库查看/导入不触发启动迁移写盘（r24-P2）。
+    let base_dir = rclaw_cli::config::Config::load_from_dir_readonly(&state.home)
         .ok()
         .map(|cfg| {
             let configured = std::path::PathBuf::from(&cfg.agent.base_dir);
@@ -8857,7 +9829,8 @@ fn soul_layout(state: &State<'_, AppState>) -> rclaw_store::Layout {
 
 /// 读取 `[agent] soul_enabled`（配置读不到时按默认 true，与 Config 缺省一致）。
 fn soul_enabled_from_config(home: &std::path::Path) -> bool {
-    rclaw_cli::config::Config::load_from_dir(home)
+    // 只读入口：查看人格库不触发启动迁移写盘。
+    rclaw_cli::config::Config::load_from_dir_readonly(home)
         .map(|cfg| cfg.agent.soul_enabled)
         .unwrap_or(true)
 }

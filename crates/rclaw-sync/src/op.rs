@@ -129,7 +129,7 @@ pub enum Op {
         /// 设置时该分支末条消息的 `gid`；空 = 对线程的所有分支生效。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<String>,
-        /// `title` / `archived` / `goal`。
+        /// `title` / `archived` / `goal` / `pinned`
         field: String,
         value: serde_json::Value,
     },

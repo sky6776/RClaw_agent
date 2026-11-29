@@ -700,10 +700,12 @@ fn heartbeat_is_fresh(now_ms: u64, last_ms: u64) -> bool {
     last_ms != 0 && now_ms >= last_ms && now_ms - last_ms <= RUNTIME_HEARTBEAT_STALE_AFTER_MS
 }
 
-/// 解析启动 TOML 并物理删除已退役的遗留配置节：内存剥离的同时写回
-/// `files_dir/rclaw.toml`（AppConfig.toJson 从该文件读全文传给 Rust，文件是
-/// 唯一真源；toml_edit 保真，注释与格式不动）。写回失败只落 boot 日志，
-/// 本次仍按剥离结果加载，下次启动再试。deny_unknown_fields 会把遗留键当
+/// 解析启动 TOML 并做启动期配置改写（与桌面 `load_from_dir_for_startup` 共用
+/// `prepare_config_startup_writes`）：Windows 路径字面量归一化、物理删除已退役
+/// 的遗留配置节、补默认 DeepSeek 配置、修复 provider 条目的隐式兜底——内存改写
+/// 的同时写回 `files_dir/rclaw.toml`（AppConfig.toJson 从该文件读全文传给 Rust，
+/// 文件是唯一真源；toml_edit 保真，注释与格式不动）。写回失败只落 boot 日志，
+/// 本次仍按改写结果加载，下次启动再试。deny_unknown_fields 会把遗留键当
 /// 「拼错的键」拒绝（实例：v2.8.0 删除 [web_browser]，v2.7.x 配置在其上
 /// 启动即「解析 rclaw.toml 失败」），所以解析前必须剥离。
 fn from_toml_purging_legacy(
@@ -715,14 +717,24 @@ fn from_toml_purging_legacy(
     let mut text = toml.to_string();
     // CAS 冲突说明文件在读取后被改过：重新读取并用最终快照构建运行态。
     for _ in 0..3 {
-        let (stripped, removed) = rclaw_cli::config::strip_removed_legacy_sections(&text);
-        if !removed.is_empty() {
+        // 与桌面 load_from_dir 共用同一改写规则（归一化 Windows 路径字面量 → 剥离
+        // 遗留节 → 补默认 DeepSeek 配置），合并为一次 CAS 写回。顺序上先按改写后的
+        // 文本完成解析校验、再写盘：改写结果不合法时保持文件原样。
+        let (final_text, changed) = rclaw_cli::config::prepare_config_startup_writes(&text);
+        let config = RClawConfig::from_toml(&final_text)?;
+        // 与桌面同一语义校验（web_search 装配期校验）提前到写盘前：不合法时保持
+        // 文件原样，不让迁移先改写、装配期才报错。
+        config
+            .web_search_runtime_config()
+            .map_err(|error| anyhow!("web_search 配置非法: {error:#}"))?;
+        if !changed.is_empty() {
             // 原子写 + CAS：rclaw.toml 是唯一真源（含 API key），截断窗口内被杀
-            // 会让整份配置归零；写回失败只落 boot 日志，本次仍按剥离结果加载。
-            match rclaw_store::RclawToml::new(&path).write_text_expecting(&stripped, Some(&text)) {
+            // 会让整份配置归零；写回失败只落 boot 日志，本次仍按改写结果加载。
+            match rclaw_store::RclawToml::new(&path).write_text_expecting(&final_text, Some(&text))
+            {
                 Ok(()) => log_boot(&format!(
-                    "已从 rclaw.toml 物理移除已退役配置节: {}",
-                    removed.join(", ")
+                    "已从 rclaw.toml 物理移除已退役配置节并/或补齐默认 DeepSeek 配置（含路径归一化写回）: {}",
+                    changed.join(", ")
                 )),
                 Err(error) if rclaw_store::toml_file::is_cas_conflict(&error) => {
                     log_boot(&format!(
@@ -733,7 +745,7 @@ fn from_toml_purging_legacy(
                             if file_authoritative {
                                 return Err(anyhow!("rclaw.toml 在启动读取期间被清空，装配中止"));
                             }
-                            return RClawConfig::from_toml(&stripped);
+                            return Ok(config);
                         }
                         Ok(text) => {
                             // 重读到非空磁盘文件后，后续冲突必须按磁盘权威处理。
@@ -744,7 +756,7 @@ fn from_toml_purging_legacy(
                             if file_authoritative {
                                 return Err(anyhow!("rclaw.toml 在启动读取期间被删除，装配中止"));
                             }
-                            return RClawConfig::from_toml(&stripped);
+                            return Ok(config);
                         }
                         Err(_) => {
                             return Err(anyhow!("重新读取 rclaw.toml 失败，装配中止"));
@@ -758,7 +770,7 @@ fn from_toml_purging_legacy(
                         // 不可读/被改写，继续用旧文本装配会与重启分叉。
                         match std::fs::read_to_string(&path) {
                             Ok(current) if current == text => log_boot(&format!(
-                                "rclaw.toml 遗留节写回失败: {error}（内容未变，按剥离结果加载）"
+                                "rclaw.toml 启动改写失败: {error}（内容未变，按本次迁移结果加载）"
                             )),
                             _ => {
                                 return Err(anyhow!(
@@ -768,13 +780,13 @@ fn from_toml_purging_legacy(
                         }
                     } else {
                         log_boot(&format!(
-                            "rclaw.toml 遗留节写回失败: {error}（仅内嵌快照，按内存剥离结果加载）"
+                            "rclaw.toml 启动改写失败: {error}（仅内嵌快照，按内存迁移结果加载）"
                         ));
                     }
                 }
             }
         }
-        return RClawConfig::from_toml(&stripped);
+        return Ok(config);
     }
     Err(anyhow!(
         "rclaw.toml 在启动读取期间被反复修改，遗留节清理无法取得稳定快照"
@@ -783,10 +795,19 @@ fn from_toml_purging_legacy(
 
 /// Resolve the effective app-private agent directory without requiring an LLM key.
 /// The APK file editor uses this before the runtime has necessarily started.
-/// 读取权威配置文件：缺失/空白 → None；其它 I/O 错误直接失败（不能悄悄回退旧快照）。
+/// 读取权威配置文件：缺失 / 空白 → None；其它 I/O 错误直接失败（不能悄悄回退旧快照）。
+///
+/// 空白按「缺失」处理是有意的：启动参数里的 `toml_config` 是 Java 启动前一刻读**同一个
+/// 文件**得到的（`AppConfig.toJson`，不是另行持久化的旧快照）。磁盘空白只可能是外部
+/// 进程恰好在 Java 读完后截断了文件——此时按那份刚读到的内容继续、且绝不写回空白
+/// 文件（`from_toml_purging_legacy` 以它为 CAS 基线，磁盘已变就放弃写入）。文件持续
+/// 空白时 Java 读到的也是空白，装配会报「配置不能为空」，不会带着旧配置悄悄运行。
 fn read_config_file(path: &Path) -> Result<Option<String>> {
     match std::fs::read_to_string(path) {
-        Ok(text) if text.trim().is_empty() => Ok(None),
+        Ok(text) if text.trim().is_empty() => {
+            log_boot("rclaw.toml 在磁盘上是空白（可能正被其它进程改写）：本次不读取；启动参数里的配置非空则按它继续，写回由 CAS 基线决定");
+            Ok(None)
+        }
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(anyhow!(
@@ -2629,6 +2650,34 @@ mod tests {
         assert!(!heartbeat_is_fresh(999, 1_000));
     }
 
+    #[test]
+    fn read_config_file_treats_blank_as_missing_and_does_not_throw() {
+        // 磁盘空白（外部进程恰好在 Java 读完后截断）：按缺失处理——启动参数里的
+        // 非空 toml_config 继续装配，且绝不写回空白文件（from_toml_purging_legacy
+        // 以磁盘内容为 CAS 基线，磁盘已变就放弃写入）。
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rclaw.toml");
+        assert!(
+            read_config_file(&path).unwrap().is_none(),
+            "NotFound → None"
+        );
+        std::fs::write(&path, "   \r\n\t").unwrap();
+        assert!(
+            read_config_file(&path).unwrap().is_none(),
+            "空白 → None（与缺失同语义），且不抛错"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "   \r\n\t",
+            "读取绝不改写文件"
+        );
+        std::fs::write(&path, "[llm]\nprovider = \"x\"\n").unwrap();
+        assert_eq!(
+            read_config_file(&path).unwrap(),
+            Some("[llm]\nprovider = \"x\"\n".to_string())
+        );
+    }
+
     // 断言依赖 POSIX 绝对路径语义（/data/user/0/... 判定与 join 分隔符），
     // Windows 宿主跑不了——私有路径切换在真机（unix）上验证。
     #[test]
@@ -2756,7 +2805,14 @@ file_name = "agent.log"
         assert_eq!(resolved.config.heartbeat.interval_sec, 29);
         assert_eq!(resolved.config.web_search.read_top, 2);
         assert_eq!(resolved.config.web_search.total_timeout_secs, 47);
-        assert_eq!(resolved.config.web_search.order, vec!["tavily", "zhipu"]);
+        // 启动迁移把 deepseek 补进显式 order（canonical 顺序在 zhipu 之前），
+        // 并补一个默认停用的子表。
+        assert_eq!(
+            resolved.config.web_search.order,
+            vec!["tavily", "deepseek", "zhipu"]
+        );
+        let deepseek_search = resolved.config.web_search.deepseek.as_ref().unwrap();
+        assert!(!deepseek_search.enabled);
         assert_eq!(resolved.config.napcat.allow_from.as_deref(), Some("10001"));
         assert_eq!(
             resolved.config.napcat.allow_groups.as_deref(),

@@ -218,6 +218,17 @@ const HLC_NOW_MAX: i64 = 9_000_000_000_000;
 const HLC_FUTURE_MS: i64 = 20 * 366 * 24 * 3600 * 1000;
 const HLC_WALL_LIMIT: i64 = HLC_NOW_MAX + HLC_FUTURE_MS + 24 * 3600 * 1000;
 
+/// 当前逻辑时钟的 (wall, counter) 部分：供「动作时间戳」与已存远端记录比较先后
+/// （HLC 定宽字典序可比，不牵涉真实时钟偏差）。从未发过/见过任何 HLC 时返回
+/// `None`——调用方据此写「无动作 HLC」，而不是伪造一个 (0,0) 让远端记录扮新。
+pub fn hlc_last_parts(conn: &Connection) -> Result<Option<(i64, u32)>> {
+    let raw = kv_get(conn, KV_SYNC_HLC)?;
+    Ok(raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<String>(raw).ok())
+        .and_then(|text| hlc_parts(&text)))
+}
+
 fn hlc_last(conn: &Connection) -> Result<(i64, u32)> {
     let raw = kv_get(conn, KV_SYNC_HLC)?;
     Ok(raw

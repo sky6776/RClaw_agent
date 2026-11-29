@@ -226,6 +226,22 @@ pub fn enqueue(
     enqueue_text(conn, device, session_id, &serde_json::to_string(op)?)
 }
 
+/// 用调用方给定的 HLC 入队（不新发）：置顶显式操作把「点击那一刻」的 HLC 同时
+/// 用在本地属性记录与线上 op 上——两者必须是同一个值，否则同一条远端操作在扫描
+/// 前/后到达会得出相反的胜负。
+pub fn enqueue_with_hlc(
+    conn: &Connection,
+    session_id: Option<i64>,
+    op: &str,
+    hlc: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sync_outbox(session_id, hlc, op) VALUES (?1, ?2, ?3)",
+        params![session_id, hlc, op],
+    )?;
+    Ok(())
+}
+
 /// 同 [`enqueue`]，op 已经序列化好了（`serde_json::to_string(&Op)` 的结果）。大的 op 在
 /// 库锁之外序列化，事务里只是把文本写进去。
 pub fn enqueue_text(
@@ -339,12 +355,22 @@ pub fn is_known_meta(meta: &str) -> bool {
 /// 这个会话因为出现了不认识的 `meta` 形态而暂停发布的位置（`sync_state` 的 `pub-halt`）。
 pub const SCOPE_PUB_HALT: &str = "pub-halt";
 
+/// 这个会话的消息映射是否被暂停（出现了这个版本表达不了的行，§9.4）：暂停期间
+/// `tip` 停在暂停点之前，不是分支真正的末条——据此登记分支作用域的属性（如置顶）
+/// 会误作用到共享那条旧末条的其他分支。
+pub fn mapping_halted(conn: &Connection, session_id: i64) -> Result<bool> {
+    Ok(db::state_get(conn, SCOPE_PUB_HALT, &session_id.to_string())?.is_some())
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MapOutcome {
     /// 新分配了身份的消息数。
     pub mapped: usize,
     /// 排进待发队列的 op 数。
     pub queued: usize,
+    /// 属性基线修复改写了本机 pinned（旧版快照缺键的升级场景）：可见变化，
+    /// 引擎要据此发列表刷新。
+    pub repaired_pinned: bool,
 }
 
 /// 给一个会话建立（或补全）线程映射：没有映射就分配 `sid`，再给还没有 `gid` 的行逐行分配，
@@ -542,7 +568,8 @@ mod tests {
                 outcome,
                 MapOutcome {
                     mapped: 2,
-                    queued: 0
+                    queued: 0,
+                    repaired_pinned: false
                 }
             );
             Ok(device)
@@ -565,7 +592,8 @@ mod tests {
                 outcome,
                 MapOutcome {
                     mapped: 1,
-                    queued: 4
+                    queued: 4,
+                    repaired_pinned: false
                 }
             );
             // 再扫一次什么都不做。

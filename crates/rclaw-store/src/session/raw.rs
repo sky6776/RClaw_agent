@@ -13,8 +13,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
     artifact_chat_key, fork_lineage_key, insert_tool_call_metas, parse_tool_call_meta,
-    remove_artifact_dir, session_goal_key, session_id, session_model_key,
-    validate_compaction_anchors, CompactionMeta, SessionStore, ToolCallMetaRecord,
+    remove_artifact_dir, session_goal_key, session_id, session_model_key, session_pin_key,
+    session_pin_pending_key, validate_compaction_anchors, CompactionMeta, SessionStore,
+    SessionSummary, ToolCallMetaRecord,
 };
 use crate::db::now_ms;
 use crate::{sync_db, Result, StoreError};
@@ -455,29 +456,112 @@ impl SessionStore {
 
     /// 一个通道下全部自定义标题：`chat_id → 标题`（会话列表用，一次范围查询）。
     pub fn session_titles(&self, channel: &str) -> Result<HashMap<String, String>> {
-        let prefix = session_title_key(channel, "");
-        // 前缀范围：`<prefix>` ≤ key < `<prefix 末字符 +1>`（`/` 的下一个字符是 `0`）。
-        let mut upper = prefix.clone();
-        upper.pop();
-        upper.push('0');
+        self.db.with(|conn| titles_from_conn(conn, channel))
+    }
+
+    /// 会话是否置顶（侧栏列表 pinned 优先展示）。
+    pub fn session_pin(&self, channel: &str, chat_id: &str) -> Result<bool> {
+        let raw = self
+            .db
+            .with(|conn| sync_db::kv_get(conn, &session_pin_key(channel, chat_id)))?;
+        Ok(raw
+            .and_then(|raw| serde_json::from_str::<bool>(&raw).ok())
+            .unwrap_or(false))
+    }
+
+    /// 设置 / 取消会话置顶。
+    pub fn set_session_pin(&self, channel: &str, chat_id: &str, pinned: bool) -> Result<()> {
+        let key = session_pin_key(channel, chat_id);
         self.db.with(|conn| {
-            let mut stmt =
-                conn.prepare_cached("SELECT key, value FROM kv WHERE key >= ?1 AND key < ?2")?;
-            let rows = stmt.query_map(params![prefix, upper], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            let mut out = HashMap::new();
-            for row in rows {
-                let (key, value) = row?;
-                let Some(title) = serde_json::from_str::<String>(&value)
-                    .ok()
-                    .filter(|title| !title.is_empty())
-                else {
-                    continue;
-                };
-                out.insert(key[prefix.len()..].to_string(), title);
+            if pinned {
+                sync_db::kv_put(conn, &key, "true")
+            } else {
+                sync_db::kv_del(conn, &key)
             }
-            Ok(out)
+        })
+    }
+
+    /// 带会话存在性 / 行身份校验的置顶写（用户命令入口）：会话已删除时拒绝（避免
+    /// 留下孤立 kv 或删后被复活），`expected_row_id` 非空时还要求行主键一致（同
+    /// chat_id 被重建时拒绝旧确认，与 [`Self::delete_session_with_checked`] 同一
+    /// 防线）。校验与写入在同一事务里。
+    pub fn set_session_pin_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        pinned: bool,
+        expected_row_id: Option<i64>,
+    ) -> Result<()> {
+        self.db.transaction(|tx| {
+            let actual = session_id(tx, channel, chat_id)?;
+            if let Some(expected) = expected_row_id {
+                if actual != Some(expected) {
+                    return Err(StoreError::Other(
+                        "会话记录已变化，请刷新列表后再试".to_string(),
+                    ));
+                }
+            } else if actual.is_none() {
+                return Err(StoreError::Other("会话不存在（可能已被删除）".to_string()));
+            }
+            let key = session_pin_key(channel, chat_id);
+            if pinned {
+                sync_db::kv_put(tx, &key, "true")?;
+            } else {
+                sync_db::kv_del(tx, &key)?;
+            }
+            // 显式操作待登记标记：同步属性基线修复（升级场景）据此识别「这是用户
+            // 扫描前的显式置顶」，登记发布而不是当旧版残留纠正掉。带动作发生时的
+            // 逻辑时钟 (wall, counter)：同步侧据此与已存远端决定比先后——没有它，
+            // 无法区分「动作早于远端决定」和「动作晚于远端决定」。HLC 是逻辑时钟，
+            // 比较先后不牵涉真实墙钟偏差。
+            // 从未发过任何 HLC（全新库/恢复的库）时写「无动作 HLC」形式：同步侧
+            // 不与已存记录比先后，按用户动作胜出处理（伪造 (0,0) 会让任何历史
+            // 记录都扮成「更晚」，反过来吞掉用户这次动作）。
+            // 动作时钟在点击这一事务里**新发**一个 HLC（不是读上一个）：上一个已
+            // 知的 HLC 可能早于「用户点之前刚由远端合入的决定」，那样会把用户的
+            // 新动作判成旧动作丢弃。没启用过同步（没有 device_id）时没有逻辑时钟
+            // 可发，写「无动作 HLC」形式：消费侧不与已存记录比先后，用户动作胜出。
+            let marker = match sync_db::device_id(tx)? {
+                Some(device) => {
+                    let hlc = sync_db::hlc_tick(tx, &device)?;
+                    // 保存完整 HLC（含设备段）：消费时按它比较/入队/登记。只用
+                    // (wall,counter) 在设备身份轮换后重拼会改变同毫秒同计数时的
+                    // 并列顺序。
+                    format!(
+                        "{{\"v\":{pinned},\"h\":\"{hlc}\",\"at\":{}}}",
+                        crate::db::now_ms()
+                    )
+                }
+                None => format!("{{\"v\":{pinned},\"at\":{}}}", crate::db::now_ms()),
+            };
+            sync_db::kv_put(tx, &session_pin_pending_key(channel, chat_id), &marker)
+        })
+    }
+
+    /// 一个通道下全部置顶会话：`chat_id → true`（会话列表用，一次范围查询）。
+    pub fn session_pins(&self, channel: &str) -> Result<HashMap<String, bool>> {
+        self.db.with(|conn| pins_from_conn(conn, channel))
+    }
+
+    /// 会话列表一次快照：自定义标题、置顶、摘要、派生标题在同一读事务里取。分开
+    /// 读的话，删除并重建同一 chat_id 会落在两次读之间，列表可能把旧记录的置顶
+    /// 配给新记录的行主键；派生标题（首条用户文本）也得跟摘要同快照。
+    pub fn session_list_snapshot(&self, channel: &str) -> Result<SessionListSnapshot> {
+        self.db.read_snapshot(|conn| {
+            let titles = titles_from_conn(conn, channel)?;
+            let pins = pins_from_conn(conn, channel)?;
+            let summaries = super::summaries_from_conn(conn, Some(channel))?;
+            let mut derived = HashMap::new();
+            for summary in &summaries {
+                // 单会话标题查询失败只降级该会话（与旧 extract_title 一致），
+                // 整个列表照常返回。
+                derived.insert(
+                    summary.chat_id.clone(),
+                    super::first_user_title_from_conn(conn, channel, &summary.chat_id)
+                        .unwrap_or_default(),
+                );
+            }
+            Ok((titles, pins, summaries, derived))
         })
     }
 
@@ -519,15 +603,18 @@ impl SessionStore {
                 "DELETE FROM usage_anchor WHERE channel = ?1 AND chat_id = ?2",
                 params![channel, chat_id],
             )?;
-            // 会话级 kv（/goal 目标、fork 血缘、标题）随会话删除：目标活不过它的会话；血缘
-            // 与标题留着会让 chat_id 复用时「新会话被当成旧分叉 / 顶着旧标题」。
+            // 会话级 kv（/goal 目标、fork 血缘、标题、会话模型选择、置顶）随会话删除：目标
+            // 活不过它的会话；血缘/标题/置顶留着会让 chat_id 复用时「新会话被当成旧分叉 /
+            // 顶着旧标题 / 顶着旧置顶」。
             tx.execute(
-                "DELETE FROM kv WHERE key IN (?1, ?2, ?3, ?4)",
+                "DELETE FROM kv WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     session_goal_key(channel, chat_id),
                     fork_lineage_key(channel, chat_id),
                     session_title_key(channel, chat_id),
-                    session_model_key(channel, chat_id)
+                    session_model_key(channel, chat_id),
+                    session_pin_key(channel, chat_id),
+                    session_pin_pending_key(channel, chat_id)
                 ],
             )?;
             if let Some(sid) = session_id(tx, channel, chat_id)? {
@@ -640,4 +727,57 @@ pub(super) fn on_clear_all_sessions(conn: &Connection) -> Result<()> {
 /// 当前 Unix 毫秒（给调用方在导入时补「现在」用，与库内时间同源）。
 pub fn now_millis() -> i64 {
     now_ms()
+}
+
+/// [`SessionStore::session_list_snapshot`] 的返回值：`(自定义标题, 置顶, 摘要)`。
+pub type SessionListSnapshot = (
+    HashMap<String, String>,
+    HashMap<String, bool>,
+    Vec<SessionSummary>,
+    HashMap<String, String>,
+);
+
+/// 一个通道下全部自定义标题（连接级；[`SessionStore::session_titles`] 与列表快照共用）。
+fn titles_from_conn(conn: &Connection, channel: &str) -> Result<HashMap<String, String>> {
+    let prefix = session_title_key(channel, "");
+    // 前缀范围：`<prefix>` ≤ key < `<prefix 末字符 +1>`（`/` 的下一个字符是 `0`）。
+    let mut upper = prefix.clone();
+    upper.pop();
+    upper.push('0');
+    let mut stmt = conn.prepare_cached("SELECT key, value FROM kv WHERE key >= ?1 AND key < ?2")?;
+    let rows = stmt.query_map(params![prefix, upper], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (key, value) = row?;
+        let Some(title) = serde_json::from_str::<String>(&value)
+            .ok()
+            .filter(|title| !title.is_empty())
+        else {
+            continue;
+        };
+        out.insert(key[prefix.len()..].to_string(), title);
+    }
+    Ok(out)
+}
+
+/// 一个通道下全部置顶（连接级；[`SessionStore::session_pins`] 与列表快照共用）。
+fn pins_from_conn(conn: &Connection, channel: &str) -> Result<HashMap<String, bool>> {
+    let prefix = session_pin_key(channel, "");
+    let mut upper = prefix.clone();
+    upper.pop();
+    upper.push('0');
+    let mut stmt = conn.prepare_cached("SELECT key, value FROM kv WHERE key >= ?1 AND key < ?2")?;
+    let rows = stmt.query_map(params![prefix, upper], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (key, value) = row?;
+        if serde_json::from_str::<bool>(&value).unwrap_or(false) {
+            out.insert(key[prefix.len()..].to_string(), true);
+        }
+    }
+    Ok(out)
 }

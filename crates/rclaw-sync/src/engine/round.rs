@@ -405,6 +405,13 @@ impl Session {
         };
         // 有会话正忙被搁下：两轮之间的检查要盯着它，空下来就再扫。
         self.busy_pending |= scan.skipped_busy;
+        // 属性重算改写了本机会话（旧客户端存下的置顶等补应用）：侧栏要刷新。
+        if scan.list_changed {
+            shared.emit(SyncEvent::Sessions {
+                chats: Vec::new(),
+                list: true,
+            });
+        }
 
         // 2–7. 封段、落盘点、身份自检、上传段、写 head、记账。
         let running = self.running_sids(ctx, &s).await?;

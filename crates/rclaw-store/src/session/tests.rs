@@ -1132,6 +1132,235 @@ fn list_archive_delete_and_stats() {
 }
 
 #[test]
+fn session_pin_roundtrip_and_cascade_clear() {
+    let (_g, s) = store();
+    s.append("desktop", "a", &Message::plain(Role::User, "hi"))
+        .unwrap();
+    s.append("desktop", "b", &Message::plain(Role::User, "hi"))
+        .unwrap();
+    // 默认未置顶；置顶 / 取消按 kv 键读写，批量读取只含已置顶的会话。
+    assert!(!s.session_pin("desktop", "a").unwrap());
+    s.set_session_pin("desktop", "a", true).unwrap();
+    assert!(s.session_pin("desktop", "a").unwrap());
+    assert!(!s.session_pin("desktop", "b").unwrap());
+    let pins = s.session_pins("desktop").unwrap();
+    assert_eq!(pins, [("a".to_string(), true)].into_iter().collect());
+    // 重复置顶幂等；取消后批量读取为空。
+    s.set_session_pin("desktop", "a", true).unwrap();
+    s.set_session_pin("desktop", "a", false).unwrap();
+    assert!(!s.session_pin("desktop", "a").unwrap());
+    assert!(s.session_pins("desktop").unwrap().is_empty());
+    // 通道隔离：另一通道的置顶互不可见。
+    s.set_session_pin("cli", "a", true).unwrap();
+    assert!(s.session_pins("desktop").unwrap().is_empty());
+    // 会话删除级联清置顶 kv（chat_id 复用时不顶着旧置顶）。
+    s.set_session_pin("desktop", "a", true).unwrap();
+    assert!(s.delete_session("desktop", "a").unwrap());
+    assert!(s.session_pins("desktop").unwrap().is_empty());
+    // 全清也清掉残留的置顶键。
+    s.set_session_pin("cli", "a", true).unwrap();
+    s.clear_all_sessions().unwrap();
+    assert!(s.session_pins("cli").unwrap().is_empty());
+}
+
+#[test]
+fn set_session_pin_checked_verifies_existence_and_row_identity() {
+    let (_g, s) = store();
+    s.append("desktop", "a", &Message::plain(Role::User, "hi"))
+        .unwrap();
+    // 会话不存在：拒绝（不留下孤立 kv）。
+    let err = s
+        .set_session_pin_checked("desktop", "ghost", true, None)
+        .unwrap_err();
+    assert!(err.to_string().contains("会话不存在"), "{err}");
+    assert!(!s.session_pin("desktop", "ghost").unwrap());
+    // 行主键一致：写入成功。
+    let row_id = s.list_sessions(Some("desktop")).unwrap()[0].row_id;
+    s.set_session_pin_checked("desktop", "a", true, Some(row_id))
+        .unwrap();
+    assert!(s.session_pin("desktop", "a").unwrap());
+    // 同 chat_id 被重建（行主键变化）时拒绝旧确认。
+    let err = s
+        .set_session_pin_checked("desktop", "a", false, Some(row_id + 999))
+        .unwrap_err();
+    assert!(err.to_string().contains("会话记录已变化"), "{err}");
+    assert!(s.session_pin("desktop", "a").unwrap(), "失败的写入不落盘");
+}
+
+#[test]
+fn session_list_snapshot_returns_titles_pins_and_derived_titles_together() {
+    // 列表快照一次拿全：自定义标题、置顶、摘要、派生标题（首条非摘要用户文本）。
+    // 桌面会话列表据此渲染；同快照保证删除/重建同一 chat_id 时不会串新旧记录。
+    let (_g, s) = store();
+    s.append("desktop", "a", &Message::plain(Role::User, "帮我看看目录"))
+        .unwrap();
+    s.append("desktop", "b", &Message::plain(Role::User, "第二条会话"))
+        .unwrap();
+    s.append(
+        "desktop",
+        "c",
+        &Message::plain(Role::User, "自定义了名字的"),
+    )
+    .unwrap();
+    s.set_session_title("desktop", "c", "我的名字").unwrap();
+    let row_id = s
+        .list_sessions(Some("desktop"))
+        .unwrap()
+        .into_iter()
+        .find(|row| row.chat_id == "a")
+        .unwrap()
+        .row_id;
+    s.set_session_pin_checked("desktop", "a", true, Some(row_id))
+        .unwrap();
+    let (titles, pins, summaries, derived) = s.session_list_snapshot("desktop").unwrap();
+    assert_eq!(titles.get("c").map(String::as_str), Some("我的名字"));
+    assert_eq!(pins.get("a"), Some(&true));
+    assert_eq!(summaries.len(), 3);
+    assert_eq!(derived.get("a").map(String::as_str), Some("帮我看看目录"));
+    assert_eq!(derived.get("b").map(String::as_str), Some("第二条会话"));
+    // 派生标题与单独调用的语义一致。
+    assert_eq!(s.session_first_user_title("desktop", "a"), "帮我看看目录");
+    // 只有压缩摘要的会话：派生标题为空，不把摘要当标题。
+    s.append("desktop", "d", &Message::plain(Role::User, "原始问题"))
+        .unwrap();
+    let msgs = s.load_transcript("desktop", "d").unwrap();
+    s.append_compaction(
+        "desktop",
+        "d",
+        &Message::plain(Role::User, "[CONTEXT COMPACTION — REFERENCE ONLY] 摘要"),
+        None,
+        msgs.last().map(|m| m.id).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        s.session_first_user_title("desktop", "d"),
+        "原始问题",
+        "取首条真实用户文本，跳过摘要行"
+    );
+}
+
+#[test]
+fn derived_title_survives_legacy_and_broken_message_rows() {
+    // 旧版兼容的字符串 content、标量/非对象数组元素、非法 JSON：派生标题查询都不
+    // 能报错（否则一条旧消息就让整个会话列表加载失败），且合法的那条照常出标题。
+    let (_g, s) = store();
+    raw_insert(
+        &s,
+        "desktop",
+        "legacy",
+        "user",
+        r#"{"role":"user","content":"旧格式纯字符串","ts":1}"#,
+    );
+    assert_eq!(
+        s.session_first_user_title("desktop", "legacy"),
+        "旧格式纯字符串"
+    );
+    let (_, _, summaries, derived) = s.session_list_snapshot("desktop").unwrap();
+    assert!(!summaries.is_empty());
+    assert_eq!(
+        derived.get("legacy").map(String::as_str),
+        Some("旧格式纯字符串")
+    );
+    // 坏行与标量数组元素不毒化查询：没有可用文本时标题为空。
+    raw_insert(
+        &s,
+        "desktop",
+        "broken",
+        "user",
+        r#"{"role":"user","content":["bare", 1, null],"ts":1}"#,
+    );
+    raw_insert(&s, "desktop", "broken2", "user", "{not json");
+    assert_eq!(s.session_first_user_title("desktop", "broken"), "");
+    let (_, _, _, derived) = s.session_list_snapshot("desktop").unwrap();
+    assert_eq!(derived.get("broken").map(String::as_str), Some(""));
+    assert_eq!(derived.get("broken2").map(String::as_str), Some(""));
+}
+
+#[test]
+fn pending_pin_marker_is_cleared_by_delete_and_clear_all() {
+    // chat_pin 写下的「待登记」标记必须随会话删除 / 全清一起消失：否则同 chat_id
+    // 重建时，旧标记会按过期动作把置顶重放出去。本用例的库还没发过任何 HLC，
+    // 标记是无 `w/c` 的 JSON 形式（`{"v","at"}`）——级联只看键前缀，与格式无关。
+    let (_g, s) = store();
+    s.append("desktop", "a", &Message::plain(Role::User, "hi"))
+        .unwrap();
+    let marker_a = session_pin_pending_key("desktop", "a");
+    s.append("desktop", "b", &Message::plain(Role::User, "hi"))
+        .unwrap();
+    let row_id = s
+        .list_sessions(Some("desktop"))
+        .unwrap()
+        .into_iter()
+        .find(|row| row.chat_id == "a")
+        .unwrap()
+        .row_id;
+    s.set_session_pin_checked("desktop", "a", true, Some(row_id))
+        .unwrap();
+    let has_marker = |s: &SessionStore, key: &str| {
+        s.db()
+            .transaction(|tx| crate::sync_db::kv_get(tx, key))
+            .unwrap()
+            .is_some()
+    };
+    assert!(has_marker(&s, &marker_a), "显式置顶应留下待登记标记");
+    assert!(s.delete_session("desktop", "a").unwrap());
+    assert!(!has_marker(&s, &marker_a), "删除会话应清掉待登记标记");
+    // 全清同样清掉（另一个会话的标记）。
+    let marker_b = session_pin_pending_key("desktop", "b");
+    let row_id_b = s.list_sessions(Some("desktop")).unwrap()[0].row_id;
+    s.set_session_pin_checked("desktop", "b", false, Some(row_id_b))
+        .unwrap();
+    assert!(has_marker(&s, &marker_b), "取消置顶同样留下待登记标记");
+    s.clear_all_sessions().unwrap();
+    assert!(!has_marker(&s, &marker_b), "全清应清掉待登记标记");
+}
+
+#[test]
+fn pending_pin_marker_without_any_hlc_omits_the_action_clock() {
+    // 全新库（从未发过 HLC）里显式置顶：标记只带 v/at，不带 w/c——伪造 (0,0)
+    // 会让任何历史 pinned 记录都扮成「更晚」，反过来吞掉用户这次动作。
+    let (_g, s) = store();
+    s.append("desktop", "a", &Message::plain(Role::User, "hi"))
+        .unwrap();
+    let row_id = s.list_sessions(Some("desktop")).unwrap()[0].row_id;
+    s.set_session_pin_checked("desktop", "a", true, Some(row_id))
+        .unwrap();
+    let raw = s
+        .db()
+        .transaction(|tx| crate::sync_db::kv_get(tx, &session_pin_pending_key("desktop", "a")))
+        .unwrap()
+        .expect("标记存在");
+    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(value["v"], true);
+    assert!(value["at"].as_i64().is_some(), "带动作时间: {raw}");
+    assert!(value.get("h").is_none(), "无 HLC 时不写完整动作时钟: {raw}");
+    // 启用过同步（有 device_id）后，标记带上点击时新发的动作 HLC。
+    s.db()
+        .transaction(|tx| {
+            crate::sync_db::kv_put(tx, crate::sync_db::KV_SYNC_DEVICE, r#"{"id":"dev"}"#)?;
+            crate::sync_db::hlc_tick(tx, "dev")?;
+            Ok(())
+        })
+        .unwrap();
+    s.set_session_pin_checked("desktop", "a", false, Some(row_id))
+        .unwrap();
+    let raw = s
+        .db()
+        .transaction(|tx| crate::sync_db::kv_get(tx, &session_pin_pending_key("desktop", "a")))
+        .unwrap()
+        .expect("标记存在");
+    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        value
+            .get("h")
+            .and_then(|h| h.as_str())
+            .and_then(crate::sync_db::hlc_parts)
+            .is_some(),
+        "有 HLC 时写完整动作时钟: {raw}"
+    );
+}
+
+#[test]
 fn clear_all_sessions_empties_tables_and_keeps_journal() {
     let (_g, s) = store();
     s.append("cli", "c", &Message::plain(Role::User, "1"))

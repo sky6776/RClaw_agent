@@ -45,7 +45,7 @@ export interface SidebarProps {
   loadBots: () => Promise<BotEntry[]>;
 }
 
-type GroupKey = "recent" | "bots" | "rooms" | "archived";
+type GroupKey = "pinned" | "recent" | "bots" | "rooms" | "archived";
 
 function loadCollapsedGroups(): Record<string, boolean> {
   try {
@@ -155,20 +155,25 @@ export default function Sidebar({
   const match = (text: string) => !query || text.toLowerCase().includes(query);
   const bySearch = (c: ChatMeta) => match(c.title || c.chat_id) || match(c.chat_id);
 
-  const { recent, botChats, archived } = useMemo(() => {
+  const { pinned, recent, botChats, archived } = useMemo(() => {
+    // 置顶会话单独成区放在最前（跨「最近 / 智能体」分组，否则置顶的 bot 会话
+    // 仍被压在全部普通会话之后）；组内顺序沿用后端的 pinned 优先 + updated_at。
+    const pinned: ChatMeta[] = [];
     const recent: ChatMeta[] = [];
     const botChats: ChatMeta[] = [];
     const archived: ChatMeta[] = [];
     for (const chat of chats) {
       if (chat.archived) {
         archived.push(chat);
+      } else if (chat.pinned) {
+        pinned.push(chat);
       } else if (chat.chat_id.startsWith("bot-")) {
         botChats.push(chat);
       } else {
         recent.push(chat);
       }
     }
-    return { recent, botChats, archived };
+    return { pinned, recent, botChats, archived };
   }, [chats]);
 
   const visible = (list: ChatMeta[]) => (query ? list.filter(bySearch) : list);
@@ -237,8 +242,9 @@ export default function Sidebar({
                 chat.chat_id,
                 chat.title || chat.chat_id,
                 chat.record_id,
-                e.clientX,
-                Math.min(e.clientY, window.innerHeight - 230),
+                // 与「⋯」按钮同一约束：菜单有最小宽度，贴右缘时往回收。
+                Math.min(e.clientX, window.innerWidth - 176),
+                Math.max(4, Math.min(e.clientY, window.innerHeight - 260)),
                 e.currentTarget,
               );
             }}
@@ -247,6 +253,11 @@ export default function Sidebar({
           >
             <div className="flex items-center gap-1.5">
               <span className="flex min-w-0 items-center gap-1 truncate text-xs max-md:text-[13px]">
+                {chat.pinned && (
+                  <span title="已置顶" className="shrink-0 text-[10px] text-amber-400/90">
+                    📌
+                  </span>
+                )}
                 {chat.chat_id.startsWith("bot-") && (
                   <span className="shrink-0 text-gray-500">
                     <BotIcon />
@@ -269,7 +280,7 @@ export default function Sidebar({
                   chat.title || chat.chat_id,
                   chat.record_id,
                   Math.min(r.left, window.innerWidth - 176),
-                  Math.min(r.bottom + 4, window.innerHeight - 230),
+                  Math.max(4, Math.min(r.bottom + 4, window.innerHeight - 260)),
                   e.currentTarget,
                 );
               }}
@@ -337,10 +348,13 @@ export default function Sidebar({
     </button>
   );
 
-  const showRecent = recent.length > 0 || visible(recent).length > 0;
-  const showBots = botChats.length > 0;
-  const showRooms = rooms.length > 0;
-  const showArchived = archived.length > 0;
+  // 搜索时按过滤结果显示分组（零命中不渲染空标题）；无搜索时按有无内容显示。
+  const shown = (list: ChatMeta[]) => (query ? visible(list).length : list.length);
+  const showPinned = shown(pinned) > 0;
+  const showRecent = shown(recent) > 0;
+  const showBots = shown(botChats) > 0;
+  const showRooms = query ? visibleRooms.length > 0 : rooms.length > 0;
+  const showArchived = shown(archived) > 0;
 
   if (collapsed && !compact) {
     return (
@@ -648,9 +662,17 @@ export default function Sidebar({
         )}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-2">
+        {showPinned && (
+          <>
+            {groupHeader("pinned", "置顶", shown(pinned))}
+            {(!collapsedGroups.pinned || query) && (
+              <div className="space-y-0.5">{visible(pinned).map(chatRow)}</div>
+            )}
+          </>
+        )}
         {showRecent && (
           <>
-            {groupHeader("recent", "最近", recent.length)}
+            {groupHeader("recent", "最近", shown(recent))}
             {!collapsedGroups.recent || query ? (
               <div className="space-y-0.5">{visible(recent).map(chatRow)}</div>
             ) : null}
@@ -658,7 +680,7 @@ export default function Sidebar({
         )}
         {showBots && (
           <>
-            {groupHeader("bots", "智能体", botChats.length)}
+            {groupHeader("bots", "智能体", shown(botChats))}
             {!collapsedGroups.bots || query ? (
               <div className="space-y-0.5">{visible(botChats).map(chatRow)}</div>
             ) : null}
@@ -666,7 +688,7 @@ export default function Sidebar({
         )}
         {showRooms && (
           <>
-            {groupHeader("rooms", "群聊", rooms.length)}
+            {groupHeader("rooms", "群聊", showRooms ? visibleRooms.length : rooms.length)}
             {!collapsedGroups.rooms || query ? (
               <div className="space-y-0.5">{visibleRooms.map(roomRow)}</div>
             ) : null}
@@ -678,7 +700,7 @@ export default function Sidebar({
               onClick={toggleArchived}
               className="mt-2 flex w-full items-center justify-between rounded-lg px-2 py-1 text-[11px] text-gray-500 transition hover:text-gray-300"
             >
-              <span>已归档（{archived.length}）</span>
+              <span>已归档（{shown(archived)}）</span>
               <span>{archivedOpen || query ? "▾" : "▸"}</span>
             </button>
             {(archivedOpen || query) && (
@@ -708,7 +730,7 @@ export default function Sidebar({
             )}
           </>
         )}
-        {!showRecent && !showBots && !showRooms && !showArchived && (
+        {!showPinned && !showRecent && !showBots && !showRooms && !showArchived && (
           <div className="px-2 py-2 text-xs text-gray-600">
             {query ? "没有匹配的会话" : "暂无会话"}
           </div>

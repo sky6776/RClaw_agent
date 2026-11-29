@@ -143,21 +143,22 @@ max_tokens_key = "max_tokens"
 # media_wire = "openai"              # 媒体 part 方言：openai / deepseek（缺省按 host 自动）
 # flavor = "zhipu"                   # 能力族覆盖：zhipu / deepseek / generic（代理端点必填）
 
-# DeepSeek（可选）：会话页「🧠 模型」选择器切到它后会整组写入本条目。
+# DeepSeek：默认 provider。启动时会自动补齐这条（幂等，已有同名条目不覆盖）；
+# api_key 留空待填，填好后即可在会话页「🧠 模型」选择器切换 DeepSeek Flash。
 # 注意：deepseek-flash = V4.1-Flash-1017（1M / 384K，支持图像）；deepseek-v4-pro 纯文本。
-# [[llm.providers]]
-# name = "deepseek"
-# base_url = "https://api.deepseek.com/v1"
-# model = "deepseek-flash"
-# context_length = 1048576
-# api_key = "your-deepseek-api-key"
-# reasoning_field = "reasoning_content"
-# max_tokens_key = "max_tokens"
-# max_tokens = 128000
-# thinking = "enabled"
-# reasoning_effort = "high"          # none / low / high / max
-# media_wire = "deepseek"
-# flavor = "deepseek"                # 官方域名会自动判定；代理端点必须显式写
+[[llm.providers]]
+name = "deepseek"
+base_url = "https://api.deepseek.com/v1"
+model = "deepseek-flash"
+api_key = ""
+context_length = 1048576             # DeepSeek 官方 1M = 1,048,576
+max_tokens = 128000
+thinking = "enabled"                 # enabled / disabled / auto；在面板里选 disabled 会同一批清空 effort（两者互斥）
+reasoning_effort = "high"            # none / low / high / max
+media_wire = "deepseek"              # 媒体 part 方言
+reasoning_field = "reasoning_content"
+max_tokens_key = "max_tokens"
+flavor = "deepseek"                  # 官方域名会自动判定；代理端点必须显式写
 
 
 # ── web_search（可选）：多来源高可用搜索池 ────────────────────────────────────

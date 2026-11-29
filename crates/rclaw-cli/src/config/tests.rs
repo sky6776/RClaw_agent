@@ -662,6 +662,829 @@ fn strip_removed_legacy_sections_reports_and_preserves_rest() {
     assert_eq!(same, "[llm]\nprovider = \"x\"\n");
 }
 
+// ── 启动迁移：默认 DeepSeek provider 条目 + web_search 的 deepseek 项 ──────────
+
+fn migration_fixture() -> String {
+    // 旧版默认形态：zhipu 单 provider + 显式 order 不含 deepseek、无 deepseek 子表。
+    // order 只列已配置的方式（order 覆盖未配置子表的配置本来就过不了启动校验）。
+    "[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\nbase_url = \
+     \"https://open.bigmodel.cn/api/coding/paas/v4\"\nmodel = \"glm-5.3-flash\"\napi_key = \
+     \"sk-z\"\n\n[web_search]\nenabled = true\norder = [\"zhipu\"]\n\n[web_search.zhipu]\n\
+     enabled = true\napi_key = \"sk-z\"\n"
+        .to_string()
+}
+
+#[test]
+fn default_deepseek_migration_adds_provider_and_search_entry() {
+    let text = migration_fixture();
+    let (next, keys) = ensure_default_deepseek_config(&text).unwrap();
+    assert_eq!(
+        keys,
+        vec!["llm.providers.deepseek", "web_search.deepseek"],
+        "两条都要补"
+    );
+    // 迁移结果必须能通过启动校验（order 覆盖所有已配置子表）。
+    let cfg = parse_config_text(&next).unwrap();
+    let deepseek = cfg
+        .llm
+        .providers
+        .iter()
+        .find(|p| p.name == "deepseek")
+        .expect("迁移后应有 deepseek 条目");
+    assert_eq!(deepseek.base_url, "https://api.deepseek.com/v1");
+    assert_eq!(
+        cfg.web_search.order,
+        vec!["deepseek", "zhipu"],
+        "deepseek 插在 zhipu 之前（canonical 顺序）"
+    );
+    // 搜索子表补上了且默认停用；占位 key 非空才能过 normalized 校验。
+    assert!(cfg.web_search.deepseek.is_some());
+    // 幂等：对迁移结果再跑一次不再有改动。
+    assert!(ensure_default_deepseek_config(&next).is_none());
+}
+
+#[test]
+fn default_deepseek_migration_keeps_user_provider_and_comments() {
+    let text = migration_fixture();
+    let (next, _) = ensure_default_deepseek_config(&text).unwrap();
+    // 既有内容（[llm] 头部、zhipu 条目、键序）逐字节保留：新条目追加在数组末尾。
+    assert!(
+        next.starts_with(&text[..text.find("[[llm.providers]]").unwrap()]),
+        "[llm] 段头部必须原样保留"
+    );
+    let zhipu_end = text.find("\n\n[web_search]").unwrap();
+    assert!(
+        next.contains(&text[text.find("[[llm.providers]]").unwrap()..zhipu_end]),
+        "既有 zhipu 条目必须逐字节保留"
+    );
+    // 用户自定义 deepseek 条目不被覆盖：已有同名条目时只补搜索侧。
+    let custom = "[llm]\nprovider = \"my-ds\"\n\n[[llm.providers]]\nname = \"deepseek\"\n\
+                  base_url = \"https://ds.example.com/v1\"\nmodel = \"my-model\"\napi_key = \
+                  \"sk-user\"\n\n[web_search]\nenabled = false\norder = [\"tavily\"]\n\n\
+                  [web_search.tavily]\nenabled = false\napi_keys = [\"tvly-x\"]\n";
+    let (next, keys) = ensure_default_deepseek_config(custom).unwrap();
+    assert_eq!(keys, vec!["web_search.deepseek"]);
+    assert!(
+        next.contains("https://ds.example.com/v1") && next.contains("my-model"),
+        "用户自定义条目必须原样保留"
+    );
+    // zhipu 缺席时 deepseek 追加到 order 末位。
+    let cfg = parse_config_text(&next).unwrap();
+    assert_eq!(cfg.web_search.order, vec!["tavily", "deepseek"]);
+}
+
+#[test]
+fn default_deepseek_migration_repairs_order_without_subtable() {
+    // order 已含 deepseek 但子表缺失：启动校验会拒绝（order 必须覆盖所有已配置
+    // 子表），迁移要把子表补上。
+    let text = "[web_search]\nenabled = true\norder = [\"tavily\", \"deepseek\"]\n\n\
+                [web_search.tavily]\nenabled = false\napi_keys = [\"tvly-x\"]\n\n[llm]\n\
+                provider = \"deepseek\"\n\n[[llm.providers]]\nname = \"deepseek\"\n\
+                base_url = \"https://api.deepseek.com/v1\"\nmodel = \"deepseek-flash\"\n\
+                api_key = \"sk-ds\"\n";
+    let (next, keys) = ensure_default_deepseek_config(text).unwrap();
+    assert_eq!(keys, vec!["web_search.deepseek"]);
+    parse_config_text(&next).unwrap();
+}
+
+#[test]
+fn default_deepseek_migration_skips_without_web_search_or_empty_order() {
+    // 无 [web_search] 段：只补 provider 条目。
+    let text = "[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\n\
+               base_url = \"https://open.bigmodel.cn/api/coding/paas/v4\"\nmodel = \
+               \"glm-5.3-flash\"\napi_key = \"sk-z\"\n";
+    let (next, keys) = ensure_default_deepseek_config(text).unwrap();
+    assert_eq!(keys, vec!["llm.providers.deepseek"]);
+    parse_config_text(&next).unwrap();
+    // order 为空数组：启动按已配置子表派生顺序，迁移不造显式列表。
+    let text = format!("{text}\n[web_search]\nenabled = true\norder = []\n");
+    let (_, keys) = ensure_default_deepseek_config(&text).unwrap();
+    assert_eq!(keys, vec!["llm.providers.deepseek"]);
+}
+
+#[test]
+fn default_deepseek_migration_keeps_order_line_comments() {
+    // 多行 order 的行尾注释必须留在原值那一行（toml_edit 把行尾注释挂在后一个
+    // 值的 prefix / 数组 trailing 里，插入时要交接，不能让它挪到 deepseek 行尾）。
+    let text = "[web_search]\nenabled = true\norder = [\n  \"doubao-custom\", # doubao\n  \"tavily\", # tavily\n  \"zhipu\",\n  \"doubao-global\",\n]\n\n[web_search.zhipu]\nenabled = true\napi_key = \"zk\"\n\n[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\nbase_url = \"https://open.bigmodel.cn/api/coding/paas/v4\"\nmodel = \"glm-5.3-flash\"\napi_key = \"zk\"\n";
+    let (next, _) = ensure_default_deepseek_config(text).unwrap();
+    assert!(
+        next.contains("  \"tavily\", # tavily\n  \"deepseek\",\n  \"zhipu\","),
+        "插入行注释归属错乱:\n{next}"
+    );
+    parse_config_text(&next).unwrap();
+    // 追加到末位（zhipu 缺席）：末值行尾注释同样留在原行。
+    let text = "[web_search]\nenabled = true\norder = [\n  \"doubao-custom\", # doubao\n  \"tavily\", # tavily\n]\n\n[web_search.tavily]\nenabled = false\napi_keys = [\"tvly-1\"]\n\n[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\nbase_url = \"https://open.bigmodel.cn/api/coding/paas/v4\"\nmodel = \"glm-5.3-flash\"\napi_key = \"zk\"\n";
+    let (next, _) = ensure_default_deepseek_config(text).unwrap();
+    assert!(
+        next.contains("  \"tavily\", # tavily\n  \"deepseek\","),
+        "追加行注释归属错乱:\n{next}"
+    );
+    parse_config_text(&next).unwrap();
+    // 锚点前的独立说明行（整行注释）不挪到 deepseek 上方、也不被复制。
+    let text = "[web_search]\nenabled = true\norder = [\n  \"tavily\", # tavily\n  # Zhipu only\n  \"zhipu\",\n]\n\n[web_search.zhipu]\nenabled = true\napi_key = \"zk\"\n\n[web_search.tavily]\nenabled = false\napi_keys = [\"tvly-1\"]\n\n[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\nbase_url = \"https://open.bigmodel.cn/api/coding/paas/v4\"\nmodel = \"glm-5.3-flash\"\napi_key = \"zk\"\n";
+    let (next, _) = ensure_default_deepseek_config(text).unwrap();
+    assert!(
+        next.contains("  \"tavily\", # tavily\n  \"deepseek\",\n  # Zhipu only\n  \"zhipu\","),
+        "独立说明行被挪动或复制:\n{next}"
+    );
+    assert!(
+        next.matches("# Zhipu only").count() == 1,
+        "独立说明被复制:\n{next}"
+    );
+    parse_config_text(&next).unwrap();
+    // 有尾逗号 + 闭括号缩进：末值行尾注释交接，闭括号缩进保留。
+    let text = "[web_search]\nenabled = true\norder = [\n  \"tavily\", # tavily\n  ]\n\n[web_search.tavily]\nenabled = false\napi_keys = [\"tvly-1\"]\n\n[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\nbase_url = \"https://open.bigmodel.cn/api/coding/paas/v4\"\nmodel = \"glm-5.3-flash\"\napi_key = \"zk\"\n";
+    let (next, _) = ensure_default_deepseek_config(text).unwrap();
+    assert!(
+        next.contains("  \"tavily\", # tavily\n  \"deepseek\",\n  ]"),
+        "有尾逗号形态注释/缩进错乱:\n{next}"
+    );
+    parse_config_text(&next).unwrap();
+    // 无尾逗号 + 注释 + 独立说明：注释/说明都随 suffix 让给新值（保持在 deepseek
+    // 之前、原相对顺序），闭括号前补回换行。
+    let text = "[web_search]\nenabled = true\norder = [\n  \"tavily\" # tavily\n  # misc\n]\n\n[web_search.tavily]\nenabled = false\napi_keys = [\"tvly-1\"]\n\n[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\nbase_url = \"https://open.bigmodel.cn/api/coding/paas/v4\"\nmodel = \"glm-5.3-flash\"\napi_key = \"zk\"\n";
+    let (next, _) = ensure_default_deepseek_config(text).unwrap();
+    assert!(
+        next.contains("  \"tavily\", # tavily\n  # misc\n  \"deepseek\"\n]"),
+        "无尾逗号形态布局错乱:\n{next}"
+    );
+    assert!(
+        next.matches("# misc").count() == 1,
+        "独立说明丢失或复制:\n{next}"
+    );
+    parse_config_text(&next).unwrap();
+    // 无尾逗号 + 闭括号缩进：缩进留在闭括号前。
+    let text = "[web_search]\nenabled = true\norder = [\n  \"tavily\"\n    ]\n\n[web_search.tavily]\nenabled = false\napi_keys = [\"tvly-1\"]\n\n[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\nbase_url = \"https://open.bigmodel.cn/api/coding/paas/v4\"\nmodel = \"glm-5.3-flash\"\napi_key = \"zk\"\n";
+    let (next, _) = ensure_default_deepseek_config(text).unwrap();
+    assert!(
+        next.contains("  \"tavily\",\n  \"deepseek\"\n    ]"),
+        "无尾逗号闭括号缩进错乱:\n{next}"
+    );
+    parse_config_text(&next).unwrap();
+    // 无注释的多行数组追加：deepseek 独占一行，不把逗号挤到独立行。
+    let text = "[web_search]\nenabled = true\norder = [\n  \"tavily\"\n]\n\n[web_search.tavily]\nenabled = false\napi_keys = [\"tvly-1\"]\n\n[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\nbase_url = \"https://open.bigmodel.cn/api/coding/paas/v4\"\nmodel = \"glm-5.3-flash\"\napi_key = \"zk\"\n";
+    let (next, _) = ensure_default_deepseek_config(text).unwrap();
+    assert!(
+        next.contains("  \"tavily\",\n  \"deepseek\"\n]"),
+        "无注释多行追加布局错乱（末值无尾逗号是合法 TOML）:\n{next}"
+    );
+    parse_config_text(&next).unwrap();
+    // 尾逗号另起一行 + 注释跟在逗号后：注释挪回原值那一行（逗号被结构化重排，
+    // 不做交接就会渲染到 deepseek 行尾）。
+    let text = "[web_search]\nenabled = true\norder = [\n  \"tavily\"\n  , # tavily proxy\n    ]\n\n[web_search.tavily]\nenabled = false\napi_keys = [\"tvly-1\"]\n\n[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\nbase_url = \"https://open.bigmodel.cn/api/coding/paas/v4\"\nmodel = \"glm-5.3-flash\"\napi_key = \"zk\"\n";
+    let (next, _) = ensure_default_deepseek_config(text).unwrap();
+    assert!(
+        next.contains("  \"tavily\",\n# tavily proxy\n  \"deepseek\",\n    ]"),
+        "逗号另起一行形态注释归属错乱:\n{next}"
+    );
+    assert!(
+        next.matches("# tavily proxy").count() == 1,
+        "注释丢失或复制:\n{next}"
+    );
+    parse_config_text(&next).unwrap();
+    // 尾逗号另起一行 + 两段注释：两段都保留、各自一整行，归属不串行。
+    let text = "[web_search]\nenabled = true\norder = [\n  \"tavily\" # 原值说明\n  , # 逗号行说明\n    ]\n\n[web_search.tavily]\nenabled = false\napi_keys = [\"tvly-1\"]\n\n[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\nbase_url = \"https://open.bigmodel.cn/api/coding/paas/v4\"\nmodel = \"glm-5.3-flash\"\napi_key = \"zk\"\n";
+    let (next, _) = ensure_default_deepseek_config(text).unwrap();
+    assert!(
+        next.contains("  \"tavily\", # 原值说明\n# 逗号行说明\n  \"deepseek\","),
+        "两段注释布局错乱:\n{next}"
+    );
+    assert!(
+        next.matches("# 原值说明").count() == 1 && next.matches("# 逗号行说明").count() == 1,
+        "注释丢失或复制:\n{next}"
+    );
+    parse_config_text(&next).unwrap();
+}
+
+#[test]
+fn load_from_dir_aborts_on_blank_config_file() {
+    // 编辑器截断改写窗口：文件存在但空白时启动入口中止（不做迁移写回），否则
+    // 编辑器随后写回的内容会被默认配置挤掉。运行中的普通读取入口按「无配置」读
+    // 成默认值（与 v2.8.46 一致），也不写盘。
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rclaw.toml"), "").unwrap();
+    let err = Config::load_from_dir_for_startup(dir.path()).unwrap_err();
+    assert!(err.to_string().contains("空白"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap(),
+        "",
+        "空白文件不应被改写"
+    );
+    Config::load_from_dir(dir.path()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap(),
+        "",
+        "普通读取入口不应改写空白文件"
+    );
+}
+
+#[test]
+fn load_from_dir_does_not_touch_file_when_migration_result_is_invalid() {
+    // 先校验后写盘：迁移结果不合法（未识别的顶层键）时文件保持原样。
+    let dir = tempfile::tempdir().unwrap();
+    let text = "[no_such_section]\nkey = 1\n";
+    std::fs::write(dir.path().join("rclaw.toml"), text).unwrap();
+    let err = Config::load_from_dir(dir.path()).unwrap_err();
+    assert!(err.to_string().contains("解析"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap(),
+        text,
+        "校验失败时文件必须保持原样"
+    );
+}
+
+#[test]
+fn default_deepseek_migration_preserves_crlf_line_endings() {
+    // CRLF 配置迁移后仍是 CRLF（toml_edit 渲染是 LF，输出要还原原换行风格）。
+    let text = "[llm]\r\nprovider = \"zhipu\"\r\n\r\n[[llm.providers]]\r\nname = \"zhipu\"\r\n\
+               base_url = \"https://open.bigmodel.cn/api/coding/paas/v4\"\r\nmodel = \
+               \"glm-5.3-flash\"\r\napi_key = \"sk-z\"\r\n";
+    let (next, keys) = ensure_default_deepseek_config(text).unwrap();
+    assert_eq!(keys, vec!["llm.providers.deepseek"]);
+    // 除 \r\n 外不得再有裸 \n（toml_edit 渲染是 LF，输出要还原原换行风格）。
+    assert!(
+        !next.replace("\r\n", "").contains('\n'),
+        "迁移输出应保持 CRLF:\n{next:?}"
+    );
+    assert!(next.contains("name = \"deepseek\"\r\n"));
+    parse_config_text(&next).unwrap();
+}
+
+// ── 输出上限 vs 模型窗口（context_length 是含提示词的总窗口）──────────────────
+
+/// 旧版向导 custom 预设生成的形态：窗口 128000、provider 没写 max_tokens、全局 128000。
+fn legacy_wizard_custom_config() -> String {
+    "[llm]\nprovider = \"custom\"\nmax_tokens = 128000\n\n[[llm.providers]]\nname = \"custom\"\n\
+     base_url = \"https://example.com/v1\"\nmodel = \"m\"\napi_key = \"sk\"\n\
+     context_length = 128000\n"
+        .to_string()
+}
+
+#[test]
+fn output_window_validation_rejects_explicit_violation_on_both_write_paths() {
+    // 显式 max_tokens 顶满窗口：启动（finish_load）与面板触及 llm 的保存路径
+    // （validate_providers_startable → 构造期同一规则）都拒绝，报错指出原因与改法；
+    // parse_str 本身不做窗口校验——无关编辑（如改日志级别）不被既有 provider 的
+    // 窗口问题拦截。
+    let text = "[llm]\nprovider = \"p\"\n\n[[llm.providers]]\nname = \"p\"\n\
+                base_url = \"https://example.com/v1\"\nmodel = \"m\"\napi_key = \"sk\"\n\
+                context_length = 64000\nmax_tokens = 64000\n";
+    let err = Config::from_toml(text).unwrap_err().to_string();
+    assert!(err.contains("必须小于 context_length (64000)"), "{err}");
+    assert!(err.contains("调小"), "{err}");
+    // 构造期同一规则：面板触及 llm 的保存经 validate_providers_startable 走到这里。
+    let cfg = Config::parse_str(text).unwrap();
+    let err = cfg.build_provider_config().unwrap_err().to_string();
+    assert!(err.contains("必须小于 context_length (64000)"), "{err}");
+    // 恰好小于窗口：通过。
+    Config::from_toml(&text.replace("max_tokens = 64000", "max_tokens = 63999")).unwrap();
+    // context_length 未声明（0）无法判断：跳过，不拒绝。
+    Config::from_toml(
+        "[llm]\nprovider = \"p\"\nmax_tokens = 128000\n\n[[llm.providers]]\nname = \"p\"\n\
+         base_url = \"https://example.com/v1\"\nmodel = \"m\"\napi_key = \"sk\"\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn output_window_repair_fixes_legacy_wizard_custom_config() {
+    let text = legacy_wizard_custom_config();
+    // 未修复：启动装配拒绝（输出上限顶满窗口）。
+    let err = Config::from_toml(&text).unwrap_err();
+    assert!(
+        err.to_string().contains("必须小于 context_length"),
+        "{err:#}"
+    );
+
+    let repaired = repair_legacy_provider_entries(&text).unwrap();
+    // 按窗口一半补上 provider 自己的输出上限，带说明；其余内容逐字节保留。
+    assert!(repaired.contains("max_tokens = 64000"), "{repaired}");
+    assert!(
+        repaired.contains("# 输出上限必须小于模型窗口"),
+        "{repaired}"
+    );
+    assert!(
+        repaired.starts_with(
+            "[llm]\nprovider = \"custom\"\nmax_tokens = 128000\n\n[[llm.providers]]\nname = \"custom\"\n\
+             base_url = \"https://example.com/v1\"\nmodel = \"m\"\napi_key = \"sk\"\ncontext_length = 128000\n"
+        ),
+        "{repaired}"
+    );
+    let cfg = Config::from_toml(&repaired).unwrap();
+    assert_eq!(cfg.llm.providers[0].max_tokens, Some(64_000));
+    // 幂等。
+    assert!(repair_legacy_provider_entries(&repaired).is_none());
+    // 显式写了 max_tokens 的条目不动（哪怕不合法）：那是用户自己的值，交给校验报错。
+    let explicit = text.replace(
+        "context_length = 128000\n",
+        "context_length = 128000\nmax_tokens = 200000\n",
+    );
+    assert!(repair_legacy_provider_entries(&explicit).is_none());
+    // 窗口够大、继承的全局值没顶满：不动。
+    let fine = text.replace("context_length = 128000", "context_length = 1000000");
+    assert!(repair_legacy_provider_entries(&fine).is_none());
+    // 没有 [llm].max_tokens 时按缺省 4096 比较：窗口 4096 同样顶满。
+    let tiny = "[llm]\nprovider = \"p\"\n\n[[llm.providers]]\nname = \"p\"\nbase_url = \
+                \"https://example.com/v1\"\nmodel = \"m\"\napi_key = \"sk\"\ncontext_length = 4096\n";
+    assert!(repair_legacy_provider_entries(tiny)
+        .unwrap()
+        .contains("max_tokens = 2048"));
+}
+
+#[test]
+fn output_window_repair_supports_inline_provider_forms() {
+    // 顶层内联 llm + 内联 providers 数组。
+    let text = "llm = { provider = \"p\", max_tokens = 128000, providers = [{ name = \"p\", \
+                base_url = \"https://example.com/v1\", model = \"m\", api_key = \"sk\", \
+                context_length = 128000 }] }\n";
+    let repaired = repair_legacy_provider_entries(text).unwrap();
+    assert!(repaired.contains("max_tokens = 64000"), "{repaired}");
+    let cfg = Config::from_toml(&repaired).unwrap();
+    assert_eq!(cfg.llm.providers[0].max_tokens, Some(64_000));
+    // [llm] 常规表 + providers 内联数组。
+    let text = "[llm]\nprovider = \"p\"\nmax_tokens = 128000\nproviders = [{ name = \"p\", \
+                base_url = \"https://example.com/v1\", model = \"m\", api_key = \"sk\", \
+                context_length = 128000 }]\n";
+    let repaired = repair_legacy_provider_entries(text).unwrap();
+    let cfg = Config::from_toml(&repaired).unwrap();
+    assert_eq!(cfg.llm.providers[0].max_tokens, Some(64_000));
+}
+
+#[test]
+fn startup_migration_repairs_legacy_wizard_custom_config() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rclaw.toml"), legacy_wizard_custom_config()).unwrap();
+    // 升级后首次启动：迁移补上输出上限（同时补默认 DeepSeek 条目），能启动，修好的
+    // 值写回磁盘。
+    let cfg = Config::load_from_dir_for_startup(dir.path()).unwrap();
+    let custom = cfg
+        .llm
+        .providers
+        .iter()
+        .find(|p| p.name == "custom")
+        .unwrap();
+    assert_eq!(custom.max_tokens, Some(64_000));
+    assert!(cfg.llm.providers.iter().any(|p| p.name == "deepseek"));
+    let on_disk = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+    assert!(on_disk.contains("max_tokens = 64000"), "{on_disk}");
+    // 再次启动不再改写。
+    Config::load_from_dir_for_startup(dir.path()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap(),
+        on_disk
+    );
+}
+
+#[test]
+fn repair_only_migration_preserves_crlf() {
+    // 已有 DeepSeek 条目 → 本次只有输出上限修复这一步改动（经 toml_edit 渲染为 LF）：
+    // 原文件是 CRLF 时整体还原，不让迁移改掉换行风格。
+    let text = format!(
+        "{}\r\n[[llm.providers]]\r\nname = \"deepseek\"\r\nbase_url = \"https://api.deepseek.com/v1\"\r\n\
+         model = \"deepseek-flash\"\r\napi_key = \"\"\r\ncontext_length = 1048576\r\nmax_tokens = 128000\r\n",
+        legacy_wizard_custom_config().replace('\n', "\r\n")
+    );
+    let (next, keys) = prepare_config_startup_writes(&text);
+    assert_eq!(keys, vec!["llm.providers"]);
+    assert!(
+        !next.replace("\r\n", "").contains('\n'),
+        "迁移输出应保持 CRLF:\n{next:?}"
+    );
+    assert!(next.contains("max_tokens = 64000\r\n"), "{next}");
+}
+
+#[test]
+fn legacy_model_fallback_is_materialized_on_upgrade() {
+    // 旧版对未写 model 的 provider 一律按 deepseek-v4-pro 构造——包括 DeepSeek 代理
+    // （name/flavor 自定义）。升级后不再静默兜底：启动迁移把旧版实际使用的模型
+    // 显式写进条目，旧版能用的配置升级后照常启动（否则装配时报「缺少 model」）。
+    let text = "[llm]\nprovider = \"relay\"\n\n[[llm.providers]]\nname = \"relay\"\nbase_url = \
+                \"https://relay.example.com/v1\"\nflavor = \"deepseek\"\napi_key = \"sk\"\n";
+    let err = Config::from_toml(text)
+        .unwrap()
+        .build_provider_config()
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("缺少 model"),
+        "未迁移时装配应报错: {err:#}"
+    );
+    let repaired = repair_legacy_provider_entries(text).unwrap();
+    assert!(
+        repaired.contains("model = \"deepseek-v4-pro\""),
+        "{repaired}"
+    );
+    assert!(
+        repaired
+            .starts_with("[llm]\nprovider = \"relay\"\n\n[[llm.providers]]\nname = \"relay\"\n"),
+        "其余内容逐字节保留: {repaired}"
+    );
+    let cfg = Config::from_toml(&repaired).unwrap();
+    let built = cfg.build_provider_config().unwrap();
+    assert_eq!(built.default_model, "deepseek-v4-pro");
+    assert_eq!(built.flavor, rclaw_llm::ProviderFlavor::DeepSeek);
+    // 幂等。
+    assert!(repair_legacy_provider_entries(&repaired).is_none());
+    // 条目显式写了 model（哪怕纯空白——旧版按 trim 语义视为未设置）：空白照常补
+    // 且保留行尾注释（原值与注释的归属不变）、非空白不动。
+    let blank_model = text.replace(
+        "base_url = \"https://relay.example.com/v1\"\n",
+        "base_url = \"https://relay.example.com/v1\"\nmodel = \"   \" # 由代理选择模型\n",
+    );
+    let repaired = repair_legacy_provider_entries(&blank_model).unwrap();
+    assert!(
+        repaired.contains("model = \"deepseek-v4-pro\" # 由代理选择模型"),
+        "空白 model 原位替换并保留行尾注释:\n{repaired}"
+    );
+    assert!(repaired.matches("# 由代理选择模型").count() == 1);
+    let set_model = text.replace(
+        "base_url = \"https://relay.example.com/v1\"\n",
+        "base_url = \"https://relay.example.com/v1\"\nmodel = \"m\"\n",
+    );
+    assert!(repair_legacy_provider_entries(&set_model).is_none());
+    // 全局 [llm].model 覆盖了条目：旧版不依赖兜底，不动。
+    let global = "[llm]\nprovider = \"relay\"\nmodel = \"glm-5.4\"\n\n[[llm.providers]]\nname = \"relay\"\nbase_url = \"https://relay.example.com/v1\"\nflavor = \"deepseek\"\napi_key = \"sk\"\n".to_string();
+    assert!(repair_legacy_provider_entries(&global).is_none());
+    // 空白的全局 model 等于没写：照常补。
+    let blank_global = global.replace("model = \"glm-5.4\"", "model = \"   \"");
+    assert!(repair_legacy_provider_entries(&blank_global).is_some());
+    // 内联条目同样补。
+    let inline = "llm = { provider = \"p\", providers = [{ name = \"p\", base_url = \"https://example.com/v1\", api_key = \"sk\" }] }\n";
+    let repaired = repair_legacy_provider_entries(inline).unwrap();
+    let cfg = Config::from_toml(&repaired).unwrap();
+    assert_eq!(
+        cfg.llm.providers[0].model.as_deref(),
+        Some("deepseek-v4-pro")
+    );
+}
+
+#[test]
+fn blank_model_on_the_default_deepseek_entry_materializes_the_legacy_fallback() {
+    // 显式空 model 的 deepseek 同名条目：默认条目迁移因同名跳过，旧配置修复按旧版
+    // 实际行为补 deepseek-v4-pro（不是新配置默认的 deepseek-flash）——磁盘上显式化
+    // 的是「升级前真正在跑的模型」，行为不变；要 flash 由用户在面板里改。
+    let text = "[llm]
+provider = \"deepseek\"
+
+[[llm.providers]]
+name = \"deepseek\"
+                base_url = \"https://api.deepseek.com/v1\"
+model = \"\"
+api_key = \"sk\"
+                context_length = 1048576
+max_tokens = 128000
+";
+    let repaired = repair_legacy_provider_entries(text).unwrap();
+    assert!(
+        repaired.contains("model = \"deepseek-v4-pro\""),
+        "空 model 补旧版实际使用的模型: {repaired}"
+    );
+    // 走完整启动入口：文件就地改写，且二次启动零改写。
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rclaw.toml"), text).unwrap();
+    let cfg = Config::load_from_dir_for_startup(dir.path()).unwrap();
+    assert!(cfg
+        .llm
+        .providers
+        .iter()
+        .any(|p| p.model.as_deref() == Some("deepseek-v4-pro")));
+    let on_disk = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+    assert!(on_disk.contains("model = \"deepseek-v4-pro\""), "{on_disk}");
+    Config::load_from_dir_for_startup(dir.path()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap(),
+        on_disk
+    );
+}
+
+#[test]
+fn legacy_repair_preserves_crlf() {
+    // 修复函数本身保持输入的换行风格（整文件导入直接落盘它的输出）。
+    let text = "[llm]\r\nprovider = \"relay\"\r\nmax_tokens = 128000\r\n\r\n[[llm.providers]]\r\nname = \"relay\"\r\n\
+                base_url = \"https://relay.example.com/v1\"\r\nflavor = \"deepseek\"\r\n\
+                api_key = \"sk\"\r\ncontext_length = 128000\r\n";
+    let repaired = repair_legacy_provider_entries(text).unwrap();
+    assert!(
+        !repaired.replace("\r\n", "").contains('\n'),
+        "修复输出应保持 CRLF:\n{repaired:?}"
+    );
+    assert!(
+        repaired.contains("model = \"deepseek-v4-pro\"\r\n"),
+        "{repaired}"
+    );
+    assert!(repaired.contains("max_tokens = 64000\r\n"), "{repaired}");
+}
+
+#[test]
+fn spare_provider_with_broken_window_does_not_block_startup() {
+    // 启动只装配主 / 评审 provider：备用条目显式写了顶满窗口的输出上限，不该拦住
+    // 整个应用；它被真正构造（启用）时由同一规则报错。
+    let spare = "[llm]\nprovider = \"main\"\n\n[[llm.providers]]\nname = \"main\"\nbase_url = \
+                 \"https://example.com/v1\"\nmodel = \"m\"\napi_key = \"sk\"\ncontext_length = 1000000\n\
+                 \n[[llm.providers]]\nname = \"spare\"\nbase_url = \"https://example.com/v1\"\n\
+                 model = \"m\"\napi_key = \"sk\"\ncontext_length = 4096\nmax_tokens = 4096\n";
+    let cfg = Config::from_toml(spare).unwrap();
+    cfg.build_provider_config().unwrap();
+    Config::parse_str(spare).unwrap();
+    let err = cfg
+        .build_provider_config_for("spare")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("必须小于 context_length (4096)"), "{err}");
+    // 评审 provider 启动时也会装配：同样要查。
+    let review = format!(
+        "[llm]\nprovider = \"main\"\nreview_provider = \"spare\"\n\n{}",
+        &spare["[llm]\nprovider = \"main\"\n\n".len()..]
+    );
+    let err = Config::from_toml(&review).unwrap_err().to_string();
+    assert!(
+        err.contains("spare") && err.contains("必须小于 context_length"),
+        "{err}"
+    );
+    // 评审 provider 在构造期同样被查（validate_providers_startable 的路径）。
+    let cfg = Config::parse_str(&review).unwrap();
+    let err = cfg
+        .build_provider_config_for("spare")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("spare") && err.contains("必须小于 context_length"),
+        "{err}"
+    );
+}
+
+#[test]
+fn web_search_startup_check_matches_startup_semantics() {
+    // 与启动期同一条语义校验：order 含未知搜索方式 → 拒绝；示例配置 → 通过。
+    let bad = "[web_search]\nenabled = true\norder = [\"unknown-backend\", \"tavily\"]\n\n\
+               [web_search.tavily]\nenabled = false\napi_keys = [\"tvly-1\"]\n";
+    let err = check_web_search_for_startup(bad).unwrap_err();
+    assert!(err.to_string().contains("web_search"), "{err:#}");
+    // 搜索停用时启动期不做语义校验，这里也不做。
+    check_web_search_for_startup(&bad.replace("enabled = true", "enabled = false")).unwrap();
+    let example = include_str!("../../../../rclaw.toml.example");
+    check_web_search_for_startup(example).unwrap();
+}
+
+#[test]
+fn compression_budget_uses_provider_output_limit() {
+    let text =
+        legacy_wizard_custom_config().replace("context_length = 128000", "context_length = 200000");
+    let mut cfg = Config::from_toml(&text).unwrap();
+    // provider 没写 max_tokens → 回退全局 [llm].max_tokens。
+    assert_eq!(cfg.selected_effective_max_tokens(), 128_000);
+    cfg.llm.providers[0].max_tokens = Some(64_000);
+    assert_eq!(cfg.selected_effective_max_tokens(), 64_000);
+    // 显式 0 视为未声明（构造期另行拒绝 0）。
+    cfg.llm.providers[0].max_tokens = Some(0);
+    assert_eq!(cfg.selected_effective_max_tokens(), 128_000);
+}
+
+#[test]
+fn default_model_fallback_is_limited_to_default_provider() {
+    // 未经迁移的解析路径（from_toml 直调）：默认 DeepSeek 条目缺 model → deepseek-flash
+    // （与注入 / 示例同源）。启动与导入会先把旧版实际使用的模型显式写进条目
+    // （见 legacy_model_fallback_is_materialized_on_upgrade），不会走到这里的兜底。
+    let cfg = Config::from_toml(
+        "[llm]\nprovider = \"deepseek\"\n\n[[llm.providers]]\nname = \"deepseek\"\n\
+         base_url = \"https://api.deepseek.com/v1\"\napi_key = \"sk\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.build_provider_config().unwrap().default_model,
+        DEFAULT_DEEPSEEK_ENTRY.model
+    );
+    // 其他 provider 缺 model：不猜模型，报错要求显式填写（猜错会把请求发给不存在
+    // 的模型，多模态 / 能力族判定也会跟着错）。
+    let cfg = Config::from_toml(
+        "[llm]\nprovider = \"mine\"\n\n[[llm.providers]]\nname = \"mine\"\n\
+         base_url = \"https://example.com/v1\"\napi_key = \"sk\"\n",
+    )
+    .unwrap();
+    let err = cfg.build_provider_config().unwrap_err();
+    assert!(err.to_string().contains("缺少 model"), "{err:#}");
+    // 文件缺失时注入的默认条目与迁移写入文件的条目同参（同一种「未配置」状态不
+    // 因文件是否存在而得到不同的默认模型 / 窗口 / 输出上限）。
+    let dir = tempfile::tempdir().unwrap();
+    let injected = Config::load_from_dir_for_startup(dir.path())
+        .unwrap()
+        .llm
+        .providers
+        .into_iter()
+        .find(|p| p.name == "deepseek")
+        .unwrap();
+    assert_eq!(
+        injected.model.as_deref(),
+        Some(DEFAULT_DEEPSEEK_ENTRY.model)
+    );
+    assert_eq!(
+        injected.context_length,
+        DEFAULT_DEEPSEEK_ENTRY.context_length
+    );
+    assert_eq!(injected.max_tokens, Some(DEFAULT_DEEPSEEK_ENTRY.max_tokens));
+    assert_eq!(
+        injected.thinking.as_deref(),
+        Some(DEFAULT_DEEPSEEK_ENTRY.thinking)
+    );
+    assert_eq!(
+        injected.reasoning_effort.as_deref(),
+        Some(DEFAULT_DEEPSEEK_ENTRY.reasoning_effort)
+    );
+}
+
+#[test]
+fn load_from_dir_readonly_preserves_file_and_skips_migration() {
+    // 只读运行时入口：读到什么返回什么——不做启动迁移（不补 DeepSeek 条目 /
+    // 不修顶满窗口的输出上限）、不改文件字节；空白 / 缺失按无配置返回默认。
+    let dir = tempfile::tempdir().unwrap();
+    let text = legacy_wizard_custom_config();
+    std::fs::write(dir.path().join("rclaw.toml"), &text).unwrap();
+    let cfg = Config::load_from_dir_readonly(dir.path()).unwrap();
+    let custom = cfg
+        .llm
+        .providers
+        .iter()
+        .find(|p| p.name == "custom")
+        .unwrap();
+    assert_eq!(custom.max_tokens, None, "readonly 不做窗口修复");
+    assert!(
+        cfg.llm.providers.iter().all(|p| p.name != "deepseek"),
+        "readonly 不注入迁移条目"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap(),
+        text,
+        "文件字节不变"
+    );
+    // 幂等。
+    Config::load_from_dir_readonly(dir.path()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap(),
+        text
+    );
+    // 空白 / 缺失 → 默认配置，均不写盘。
+    std::fs::write(dir.path().join("rclaw.toml"), "").unwrap();
+    Config::load_from_dir_readonly(dir.path()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap(),
+        ""
+    );
+    let dir2 = tempfile::tempdir().unwrap();
+    Config::load_from_dir_readonly(dir2.path()).unwrap();
+    assert!(!dir2.path().join("rclaw.toml").exists(), "缺失不创建文件");
+}
+
+#[test]
+fn load_from_dir_does_not_touch_file_when_web_search_order_is_invalid() {
+    // web_search 装配期语义校验提前到写盘前：order 含未知搜索方式时启动报错、
+    // 文件保持原样（否则迁移先写盘、装配期才报错，文件被无谓改写）。
+    let dir = tempfile::tempdir().unwrap();
+    let text = "[web_search]\nenabled = true\norder = [\"unknown-backend\", \"tavily\"]\n\n\
+               [web_search.tavily]\nenabled = false\napi_keys = [\"tvly-1\"]\n";
+    std::fs::write(dir.path().join("rclaw.toml"), text).unwrap();
+    let err = Config::load_from_dir_for_startup(dir.path()).unwrap_err();
+    assert!(err.to_string().contains("web_search"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap(),
+        text,
+        "web_search 校验失败时文件必须保持原样"
+    );
+    // 运行中的普通读取入口（同步热重载等）不做装配期校验：坏配置也要能读到再修
+    // （它仍会做迁移写——那是普通入口的既有语义，与启动校验无关）。
+    Config::load_from_dir(dir.path()).unwrap();
+}
+
+#[test]
+fn load_from_dir_persists_path_normalization() {
+    // 仅归一化改动（非法 `\U` 等转义修复、其余步骤无改动）也要写回：文件保持
+    // 原样的话，配置面板 / 结构化保存按原始文本严格解析仍会失败。
+    // 配置里已含完整 DeepSeek 条目、无 web_search 段：其余迁移步骤都不会触发，
+    // 唯一变化来源就是 path-normalization（否则本用例无法证明该键存在）。
+    let dir = tempfile::tempdir().unwrap();
+    let text = "[agent]\nbase_dir = \"C:\\Users\\demo\\agent\"\n\n[llm]\nprovider = \"deepseek\"\n\n\
+                [[llm.providers]]\nname = \"deepseek\"\nbase_url = \"https://api.deepseek.com/v1\"\n\
+                model = \"deepseek-flash\"\napi_key = \"sk\"\ncontext_length = 1048576\nmax_tokens = 128000\n";
+    let (prepared, keys) = prepare_config_startup_writes(text);
+    assert_eq!(
+        keys,
+        vec!["path-normalization"],
+        "只有路径归一化一步改动（命中该键）"
+    );
+    assert!(
+        prepared.contains("base_dir = \"C:\\\\Users\\\\demo\\\\agent\""),
+        "路径应转义为合法 TOML 基本字符串: {prepared}"
+    );
+    std::fs::write(dir.path().join("rclaw.toml"), text).unwrap();
+    let cfg = Config::load_from_dir_for_startup(dir.path()).unwrap();
+    assert_eq!(cfg.agent.base_dir, "C:\\Users\\demo\\agent");
+    let on_disk = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+    assert_ne!(
+        on_disk, text,
+        "归一化改动应写回（非法转义会让面板解析失败）"
+    );
+    assert!(
+        on_disk.contains("base_dir = \"C:\\\\Users\\\\demo\\\\agent\""),
+        "路径应转义为合法 TOML 基本字符串: {on_disk}"
+    );
+    // 写回后再启动零改写。
+    Config::load_from_dir_for_startup(dir.path()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap(),
+        on_disk
+    );
+}
+
+#[test]
+fn load_from_dir_applies_default_deepseek_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rclaw.toml"), migration_fixture()).unwrap();
+    let cfg = Config::load_from_dir(dir.path()).unwrap();
+    // 运行态拿到 deepseek 条目；文件也真实写回了（下次启动不再重复迁移）。
+    assert!(cfg.llm.providers.iter().any(|p| p.name == "deepseek"));
+    let on_disk = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+    assert!(on_disk.contains("name = \"deepseek\""));
+    assert!(on_disk.contains("[web_search.deepseek]"));
+    assert!(
+        ensure_default_deepseek_config(&on_disk).is_none(),
+        "写回后的文件不应再需要迁移"
+    );
+}
+
+#[test]
+fn default_deepseek_migration_output_passes_runtime_validation() {
+    // 完整五源配置（example 同款）：迁移结果必须过启动期 WebSearchControl 校验
+    // （显式 order 必须覆盖所有已配置子表、不得重复、不得含未配置项）。
+    let text = "[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\n\
+                base_url = \"https://open.bigmodel.cn/api/coding/paas/v4\"\nmodel = \
+                \"glm-5.3-flash\"\napi_key = \"zk\"\n\n[web_search]\nenabled = true\n\
+                order = [\"doubao-custom\", \"tavily\", \"zhipu\", \"doubao-global\"]\n\n\
+                [web_search.doubao_custom]\nenabled = true\napi_key = \"dk\"\n\n\
+                [web_search.tavily]\nenabled = false\napi_keys = [\"tvly-1\"]\n\n\
+                [web_search.zhipu]\nenabled = true\napi_key = \"zk\"\n\n\
+                [web_search.doubao_global]\nenabled = true\napi_key = \"dg\"\n";
+    let (next, keys) = ensure_default_deepseek_config(text).unwrap();
+    assert_eq!(keys, vec!["llm.providers.deepseek", "web_search.deepseek"]);
+    let cfg = parse_config_text(&next).unwrap();
+    let runtime = cfg
+        .web_search_runtime_config()
+        .unwrap()
+        .expect("web_search 已启用");
+    assert_eq!(
+        runtime.order,
+        vec![
+            rclaw_tools::BackendId::DoubaoCustom,
+            rclaw_tools::BackendId::Tavily,
+            rclaw_tools::BackendId::DeepSeek,
+            rclaw_tools::BackendId::Zhipu,
+            rclaw_tools::BackendId::DoubaoGlobal,
+        ]
+    );
+    // 大小写/拼写变体（"DeepSeek" 也是合法的 deepseek）：provider 条目照常补、
+    // 子表补齐，但不产生重复 order 项，迁移结果同样过运行时校验。
+    let variant = text.replace(
+        "order = [\"doubao-custom\", \"tavily\", \"zhipu\", \"doubao-global\"]",
+        "order = [\"DeepSeek\", \"doubao-custom\", \"tavily\", \"zhipu\", \"doubao-global\"]",
+    );
+    let (next, keys) = ensure_default_deepseek_config(&variant).unwrap();
+    assert_eq!(
+        keys,
+        vec!["llm.providers.deepseek", "web_search.deepseek"],
+        "order 已含变体时不再插 order 项，provider/子表照常补"
+    );
+    let cfg = parse_config_text(&next).unwrap();
+    let runtime = cfg.web_search_runtime_config().unwrap().unwrap();
+    assert_eq!(
+        runtime.order,
+        vec![
+            rclaw_tools::BackendId::DeepSeek,
+            rclaw_tools::BackendId::DoubaoCustom,
+            rclaw_tools::BackendId::Tavily,
+            rclaw_tools::BackendId::Zhipu,
+            rclaw_tools::BackendId::DoubaoGlobal,
+        ]
+    );
+}
+
+#[test]
+fn default_deepseek_migration_supports_inline_web_search() {
+    // 内联表形态（顶层 `web_search = { … }`）同样要补：order 插入 + 内联子表。
+    // 顶层键必须写在任何 [header] 之前。
+    let text = "web_search = { enabled = true, order = [\"tavily\", \"zhipu\"], zhipu = \
+                { enabled = true, api_key = \"zk\" }, tavily = { enabled = false, \
+                api_keys = [\"tvly-1\"] } }\n\n[llm]\nprovider = \"zhipu\"\n\n\
+                [[llm.providers]]\nname = \"zhipu\"\nbase_url = \
+                \"https://open.bigmodel.cn/api/coding/paas/v4\"\nmodel = \
+                \"glm-5.3-flash\"\napi_key = \"zk\"\n";
+    let (next, keys) = ensure_default_deepseek_config(text).unwrap();
+    assert_eq!(keys, vec!["llm.providers.deepseek", "web_search.deepseek"]);
+    let cfg = parse_config_text(&next).unwrap();
+    assert_eq!(cfg.web_search.order, vec!["tavily", "deepseek", "zhipu"]);
+    let deepseek = cfg.web_search.deepseek.expect("内联子表应补上");
+    assert!(!deepseek.enabled);
+    // 幂等。
+    assert!(ensure_default_deepseek_config(&next).is_none());
+}
+
 #[test]
 fn soul_enabled_defaults_true_and_example_round_trips() {
     // 缺省开启（既有行为不变）。

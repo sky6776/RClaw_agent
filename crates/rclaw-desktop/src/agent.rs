@@ -115,7 +115,8 @@ async fn start_agent_inner(app: &tauri::AppHandle, home: PathBuf) -> Result<(), 
     install_session_access_hook(app.clone());
 
     // 配置：从用户数据目录加载；agent 存储固定在数据目录下（与 CWD 解耦）。
-    let mut cfg = rclaw_cli::config::Config::load_from_dir(&home)
+    // 启动装配入口：迁移 CAS 写盘前先做与装配期一致的 web_search 语义校验。
+    let mut cfg = rclaw_cli::config::Config::load_from_dir_for_startup(&home)
         .map_err(|e| format!("加载配置失败: {e}"))?;
     cfg.agent.base_dir = home.join("agent").to_string_lossy().to_string();
 

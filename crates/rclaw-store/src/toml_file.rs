@@ -145,60 +145,15 @@ impl RclawToml {
     /// 窗口里刚被别的写入者加上），未改文件。写入走 `save_expecting`（跨进程锁 +
     /// CAS），与配置面板/导入/模型切换共享同一套「比较后原子写」协议。
     pub fn ensure_provider_entry(&self, entry: &NewProviderEntry<'_>) -> Result<bool, String> {
-        let context_length = i64::try_from(entry.context_length)
-            .map_err(|_| "context_length 超出 TOML 整数范围".to_string())?;
-        let max_tokens = i64::from(entry.max_tokens);
         let (baseline, mut doc) = self.load_with_text()?;
         if provider_name_in_doc(&doc, entry.name) {
             return Ok(false);
         }
-        if doc.get("llm").is_none() {
-            doc.insert("llm", toml_edit::Item::Table(explicit_table()));
-        }
-        match doc.get_mut("llm") {
-            Some(toml_edit::Item::Table(llm)) => {
-                if !llm.contains_key("providers") {
-                    llm.insert(
-                        "providers",
-                        toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()),
-                    );
-                }
-                match llm.get_mut("providers") {
-                    Some(toml_edit::Item::ArrayOfTables(providers)) => {
-                        providers.push(new_provider_table(entry, context_length, max_tokens));
-                    }
-                    Some(toml_edit::Item::Value(toml_edit::Value::Array(providers))) => {
-                        push_inline_provider(providers, entry, context_length, max_tokens)?;
-                    }
-                    Some(_) => {
-                        return Err(
-                            "llm.providers 不是数组表/内联数组，无法添加 provider".to_string()
-                        )
-                    }
-                    None => {
-                        return Err(
-                            "llm.providers 不是数组表/内联数组，无法添加 provider".to_string()
-                        )
-                    }
-                }
-            }
-            Some(toml_edit::Item::Value(value)) if value.as_inline_table().is_some() => {
-                let llm = value.as_inline_table_mut().expect("已确认是内联表");
-                if llm.get("providers").is_none() {
-                    llm.insert(
-                        "providers",
-                        toml_edit::Value::Array(toml_edit::Array::new()),
-                    );
-                }
-                match llm.get_mut("providers") {
-                    Some(toml_edit::Value::Array(providers)) => {
-                        push_inline_provider(providers, entry, context_length, max_tokens)?;
-                    }
-                    _ => return Err("llm.providers 不是内联数组，无法添加 provider".to_string()),
-                }
-            }
-            _ => return Err("[llm] 不是表/内联表，无法添加 provider".to_string()),
-        }
+        append_provider_entry(
+            &mut doc,
+            entry,
+            "# 由模型选择器自动添加：请先填写 api_key，再重新选择该模型\n",
+        )?;
         self.save_expecting(&doc, Some(&baseline))?;
         Ok(true)
     }
@@ -376,10 +331,22 @@ impl RclawToml {
         edits: &[(String, EditValue)],
     ) -> Result<(String, String), String> {
         let (baseline, mut doc) = self.load_with_text()?;
-        for (path, value) in edits {
-            apply_dotted(&mut doc, path, value)?;
-        }
+        apply_edits_to_doc(&mut doc, edits)?;
         Ok((baseline, doc.to_string()))
+    }
+
+    /// 在给定文本上应用一组点路径编辑，返回结果文本（不读写文件）。调用方拿它把
+    /// 编辑先落到启动迁移后的文本上——默认条目可能还没写进磁盘，直接对原文寻址
+    /// 会找不到条目。
+    pub fn apply_edits_to_text(
+        text: &str,
+        edits: &[(String, EditValue)],
+    ) -> Result<String, String> {
+        let mut doc = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|error| format!("rclaw.toml 解析失败: {}", toml_parse_summary(&error)))?;
+        apply_edits_to_doc(&mut doc, edits)?;
+        Ok(doc.to_string())
     }
 
     /// 同 [`Self::apply_edits_preview_with_baseline`]，但文件不存在时以空文档为基线
@@ -406,9 +373,7 @@ impl RclawToml {
                 ));
             }
         };
-        for (path, value) in edits {
-            apply_dotted(&mut doc, path, value)?;
-        }
+        apply_edits_to_doc(&mut doc, edits)?;
         Ok((baseline, doc.to_string()))
     }
 
@@ -600,6 +565,80 @@ pub fn provider_has_api_key_in_text(text: &str, provider_name: &str) -> Result<b
     Ok(provider_api_key_present_in_doc(&doc, provider_name))
 }
 
+/// 纯文本变体的条目补齐：文本里已有同名 provider 时原样返回 `None`，否则返回补上
+/// 条目后的新文本（注释与既有键序保真）。启动迁移在 CAS 写回循环内调用它，
+/// 与 [`RclawToml::ensure_provider_entry`]（自带读文件/加锁/落盘）共用追加核心。
+pub fn ensure_provider_entry_in_text(
+    text: &str,
+    entry: &NewProviderEntry<'_>,
+    table_prefix: &str,
+) -> Result<Option<String>, String> {
+    let mut doc = parse_doc(text)?;
+    if provider_name_in_doc(&doc, entry.name) {
+        return Ok(None);
+    }
+    append_provider_entry(&mut doc, entry, table_prefix)?;
+    Ok(Some(doc.to_string()))
+}
+
+/// 往 `doc` 的 `[[llm.providers]]`（或内联数组表达）追加一个条目；`table_prefix`
+/// 是新数组表的注释前缀（模型选择器与启动迁移用不同文案）。
+fn append_provider_entry(
+    doc: &mut toml_edit::DocumentMut,
+    entry: &NewProviderEntry<'_>,
+    table_prefix: &str,
+) -> Result<(), String> {
+    let context_length = i64::try_from(entry.context_length)
+        .map_err(|_| "context_length 超出 TOML 整数范围".to_string())?;
+    let max_tokens = i64::from(entry.max_tokens);
+    if doc.get("llm").is_none() {
+        doc.insert("llm", toml_edit::Item::Table(explicit_table()));
+    }
+    match doc.get_mut("llm") {
+        Some(toml_edit::Item::Table(llm)) => {
+            if !llm.contains_key("providers") {
+                llm.insert(
+                    "providers",
+                    toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()),
+                );
+            }
+            match llm.get_mut("providers") {
+                Some(toml_edit::Item::ArrayOfTables(providers)) => {
+                    providers.push(new_provider_table(
+                        entry,
+                        context_length,
+                        max_tokens,
+                        table_prefix,
+                    ));
+                }
+                Some(toml_edit::Item::Value(toml_edit::Value::Array(providers))) => {
+                    push_inline_provider(providers, entry, context_length, max_tokens)?;
+                }
+                Some(_) | None => {
+                    return Err("llm.providers 不是数组表/内联数组，无法添加 provider".to_string())
+                }
+            }
+        }
+        Some(toml_edit::Item::Value(value)) if value.as_inline_table().is_some() => {
+            let llm = value.as_inline_table_mut().expect("已确认是内联表");
+            if llm.get("providers").is_none() {
+                llm.insert(
+                    "providers",
+                    toml_edit::Value::Array(toml_edit::Array::new()),
+                );
+            }
+            match llm.get_mut("providers") {
+                Some(toml_edit::Value::Array(providers)) => {
+                    push_inline_provider(providers, entry, context_length, max_tokens)?;
+                }
+                _ => return Err("llm.providers 不是内联数组，无法添加 provider".to_string()),
+            }
+        }
+        _ => return Err("[llm] 不是表/内联表，无法添加 provider".to_string()),
+    }
+    Ok(())
+}
+
 fn parse_doc(text: &str) -> Result<toml_edit::DocumentMut, String> {
     text.parse::<toml_edit::DocumentMut>()
         .map_err(|error| format!("rclaw.toml 解析失败: {}", toml_parse_summary(&error)))
@@ -730,15 +769,14 @@ fn new_provider_table(
     entry: &NewProviderEntry<'_>,
     context_length: i64,
     max_tokens: i64,
+    table_prefix: &str,
 ) -> toml_edit::Table {
     let mut table = toml_edit::Table::new();
     for (key, value) in provider_field_values(entry, context_length, max_tokens) {
         table.insert(key, toml_edit::Item::Value(value));
     }
     // 固定文案：条目名来自配置，可能含换行/控制字符，不拼进原始装饰。
-    table
-        .decor_mut()
-        .set_prefix("# 由模型选择器自动添加：请先填写 api_key，再重新选择该模型\n");
+    table.decor_mut().set_prefix(table_prefix);
     table
 }
 
@@ -794,6 +832,84 @@ fn provider_table_mut<'a>(
                 .unwrap_or(false)
         })
         .ok_or_else(|| format!("rclaw.toml 中未找到 provider「{provider_name}」"))
+}
+
+/// 文档里现有的 provider 名称（数组表与内联数组两种形态）。
+fn provider_names_in_doc(doc: &toml_edit::DocumentMut) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    let Some(providers) = doc
+        .get("llm")
+        .and_then(|llm| llm.as_table_like())
+        .and_then(|llm| llm.get("providers"))
+    else {
+        return names;
+    };
+    if let Some(tables) = providers.as_array_of_tables() {
+        for table in tables.iter() {
+            if let Some(name) = table.get("name").and_then(|name| name.as_str()) {
+                names.insert(name.trim().to_string());
+            }
+        }
+    } else if let Some(array) = providers.as_array() {
+        for value in array.iter() {
+            if let Some(name) = value
+                .as_inline_table()
+                .and_then(|table| table.get("name"))
+                .and_then(|name| name.as_str())
+            {
+                names.insert(name.trim().to_string());
+            }
+        }
+    }
+    names
+}
+
+/// 应用一整批点路径编辑。provider 改名做两段式（先改到唯一临时名、再改到最终
+/// 名）：同批互换两个条目的名称也能正确落位。其余编辑一律先于改名应用——它们按
+/// 旧名字寻址，先改名会让后续编辑找不到条目。
+fn apply_edits_to_doc(
+    doc: &mut toml_edit::DocumentMut,
+    edits: &[(String, EditValue)],
+) -> Result<(), String> {
+    let mut renames = Vec::new();
+    for (path, value) in edits {
+        match provider_name_edit(path) {
+            Some(old) => renames.push((old.to_string(), value.clone())),
+            None => apply_dotted(doc, path, value)?,
+        }
+    }
+    // 临时名要避开文档里已有的名字与本批的目标名：否则改名后按名查找会命中
+    // 另一条刚被临时改名的条目，把改名落到错误的条目上。
+    let mut taken: std::collections::HashSet<String> = provider_names_in_doc(doc);
+    for (_, value) in &renames {
+        if let EditValue::Str(target) = value {
+            taken.insert(target.trim().to_string());
+        }
+    }
+    let mut staged = Vec::new();
+    for (index, (old, value)) in renames.into_iter().enumerate() {
+        let mut temp = format!("__rclaw_rename_{index}__");
+        while taken.contains(&temp) {
+            temp.push('_');
+        }
+        taken.insert(temp.clone());
+        apply_dotted(
+            doc,
+            &format!("llm.providers.{old}.name"),
+            &EditValue::Str(temp.clone()),
+        )?;
+        staged.push((temp, value));
+    }
+    for (temp, value) in staged {
+        apply_dotted(doc, &format!("llm.providers.{temp}.name"), &value)?;
+    }
+    Ok(())
+}
+
+/// `llm.providers.<old>.name` → `<old>`（数组段按 `name=` 匹配的寻址规则）。
+fn provider_name_edit(path: &str) -> Option<&str> {
+    let old = path.strip_prefix("llm.providers.")?.strip_suffix(".name")?;
+    (!old.is_empty() && !old.contains('.')).then_some(old)
 }
 
 /// 面板保存的类型化配置值（点路径赋值的右值）。

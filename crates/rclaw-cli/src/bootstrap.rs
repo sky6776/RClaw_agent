@@ -508,7 +508,7 @@ pub async fn assemble_core_with(
     let (derived_threshold, derived_tail) =
         rclaw_runtime::options::derive_compression_token_budgets(
             cfg.selected_context_length(),
-            cfg.llm.max_tokens,
+            cfg.selected_effective_max_tokens(),
         );
     // 运行期实际采用的阈值/尾窗（显式配置优先）——注册表与 AgentOptions 必须
     // 用同一份值做会话模型窗口校验，不能拿派生值代替。

@@ -49,9 +49,11 @@ fn check_chat_id(chat_id: &str) -> Result<(), String> {
 // 设置：`[sync]` 段在 rclaw.toml 里，密码与空间密钥在 sync/secrets.json 里
 // ---------------------------------------------------------------------------
 
-/// `rclaw.toml` 里现在的 `[sync]`。
+/// `rclaw.toml` 里现在的 `[sync]`。只读运行时入口：绝不写盘（启动迁移由启动 /
+/// 导入 / 触及 llm·web_search 的面板保存负责）——同步热重载只是「想知道磁盘上
+/// 现在是什么」，不能再触发第二次迁移写盘。
 fn disk_config(home: &Path) -> Result<SyncConfig, String> {
-    rclaw_cli::config::Config::load_from_dir(home)
+    rclaw_cli::config::Config::load_from_dir_readonly(home)
         .map(|config| config.sync)
         .map_err(|e| format!("读取 rclaw.toml 失败: {e:#}"))
 }
@@ -605,12 +607,7 @@ pub async fn sync_set_local_only(
             )
             .map_err(fail),
         None => engine
-            .set_local_only_confirmed(
-                CHANNEL_DESKTOP,
-                &chat_id,
-                on,
-                confirmed.unwrap_or(false),
-            )
+            .set_local_only_confirmed(CHANNEL_DESKTOP, &chat_id, on, confirmed.unwrap_or(false))
             .map_err(fail),
     })
     .await

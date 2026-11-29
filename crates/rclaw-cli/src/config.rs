@@ -1166,6 +1166,590 @@ pub fn strip_removed_legacy_sections(text: &str) -> (String, Vec<&'static str>) 
     (doc.to_string(), removed)
 }
 
+/// 启动迁移要补的默认 DeepSeek provider 条目：与会话页模型选择器自动补条目用的
+/// deepseek-flash 档同参（1M 上下文 / 128K 输出 / 思考默认开），`api_key` 留空待
+/// 用户填写。条目已存在时迁移不动它（用户自定义的 model / 代理端点一律保留）。
+const DEFAULT_DEEPSEEK_ENTRY: rclaw_store::toml_file::NewProviderEntry<'static> =
+    rclaw_store::toml_file::NewProviderEntry {
+        name: "deepseek",
+        base_url: "https://api.deepseek.com/v1",
+        model: "deepseek-flash",
+        context_length: 1_048_576,
+        max_tokens: 128_000,
+        thinking: "enabled",
+        reasoning_effort: "high",
+        media_wire: "deepseek",
+        reasoning_field: "reasoning_content",
+        max_tokens_key: "max_tokens",
+        flavor: Some("deepseek"),
+    };
+
+/// 迁移补进的新 provider 条目的注释前缀（与模型选择器的文案区分开）。
+const DEFAULT_DEEPSEEK_TABLE_PREFIX: &str =
+    "# 启动时自动补齐的默认 DeepSeek 条目：填入 api_key 后即可在会话页选择 DeepSeek 模型\n";
+
+/// 按模型窗口派生安全的输出上限：窗口的一半（另一半留给含工具结果的提示词），封顶
+/// 128000；窗口 0（未声明）取 32768 的保守值。向导生成、启动修复、导入修复共用，
+/// 保证每条写路径的口径一致。
+pub fn safe_output_for_window(context_length: u64) -> u64 {
+    const OUTPUT_CAP: u64 = 128_000;
+    if context_length == 0 {
+        return 32_768;
+    }
+    (context_length / 2).clamp(1, OUTPUT_CAP)
+}
+
+/// 旧版对未写 `model` 的 provider 实际使用的模型（当时是无条件兜底）。
+const LEGACY_DEFAULT_MODEL: &str = "deepseek-v4-pro";
+
+/// 一条 provider 条目需要的补齐。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct EntryRepair {
+    /// 补上旧版实际使用的 model。
+    model: bool,
+    /// 补上按窗口派生的输出上限。
+    max_tokens: Option<i64>,
+}
+
+/// 旧版配置里 provider 条目的两种「靠隐式兜底才成立」的形态，升级后都不再静默兜底，
+/// 必须显式补上（保持行为不变）：
+/// - 没写 `model` 且没有全局 `[llm].model` 覆盖：旧版一律按 [`LEGACY_DEFAULT_MODEL`]
+///   构造（包括 DeepSeek 代理、智谱、自定义端点）。不补的话，非默认 provider 会在
+///   装配时报「缺少 model」——旧版能用的配置升级后启动失败。
+/// - 没写 `max_tokens`、继承的全局 `[llm].max_tokens`（缺省 4096）顶满模型窗口：
+///   旧版向导的 custom 预设就是这种形态（窗口 128000 + 全局 128000），按
+///   [`validate_provider_output_window`] 会被拒绝启动。补上按窗口派生的值
+///   （[`safe_output_for_window`]）。
+///
+/// 显式写了的键一律不动——那是用户自己的值，不合法由校验报错。
+fn entry_repair(
+    model_raw: Result<Option<&str>, ()>,
+    context_length: Option<i64>,
+    has_max_tokens: bool,
+    global_model_set: bool,
+    global_max_tokens: i64,
+) -> EntryRepair {
+    let mut repair = EntryRepair::default();
+    // 旧版对 model 的 trim 语义：键缺失、空串、纯空白都等于「未设置」，一律走
+    // 兜底——升级迁移要按同一语义把旧版实际使用的模型显式补出来。键存在但不是
+    // 字符串（数字 / 布尔 / 数组，Err）是非法配置：不修，留给配置解析报错，不能
+    // 静默覆盖用户的显式值。
+    let model_unset = match model_raw {
+        Err(()) => false,
+        Ok(None) => true,
+        Ok(Some(model)) => model.trim().is_empty(),
+    };
+    if model_unset && !global_model_set {
+        repair.model = true;
+    }
+    if !has_max_tokens {
+        if let Some(context_length) = context_length.filter(|value| *value > 0) {
+            if global_max_tokens >= context_length {
+                repair.max_tokens = Some(
+                    i64::try_from(safe_output_for_window(context_length as u64))
+                        .unwrap_or(i64::MAX),
+                );
+            }
+        }
+    }
+    repair
+}
+
+/// 说明注释挂在键的装饰上（值的装饰渲染在 `=` 之后，放注释会产生非法 TOML）。
+/// 固定文案 + 纯数字 / 固定模型名：不把配置里的任何原文拼进装饰。
+fn repair_table(
+    table: &mut toml_edit::Table,
+    global_model_set: bool,
+    global_max_tokens: i64,
+) -> bool {
+    let repair = entry_repair(
+        // Err = 键存在但值不是字符串（非法配置，不修）。
+        match table.get("model") {
+            None => Ok(None),
+            Some(value) => value.as_str().map(Some).ok_or(()),
+        },
+        table.get("context_length").and_then(|v| v.as_integer()),
+        table.contains_key("max_tokens"),
+        global_model_set,
+        global_max_tokens,
+    );
+    let mut changed = false;
+    if repair.model {
+        match table.get_mut("model") {
+            // 键已存在（空白字符串）：保留键与值的装饰（含行尾注释），只换内容。
+            Some(existing) => {
+                if let Some(value) = existing.as_value_mut() {
+                    let decor = value.decor().clone();
+                    let mut new_value = toml_edit::Value::from(LEGACY_DEFAULT_MODEL);
+                    *new_value.decor_mut() = decor;
+                    *value = new_value;
+                    changed = true;
+                }
+            }
+            None => {
+                let mut key = toml_edit::Key::new("model");
+                key.leaf_decor_mut().set_prefix(
+                    "\n# 旧版对未写 model 的 provider 一律使用这个模型；升级后不再静默兜底，这里显式写出来（行为不变，可按需修改）\n",
+                );
+                table.insert_formatted(
+                    &key,
+                    toml_edit::Item::Value(toml_edit::Value::from(LEGACY_DEFAULT_MODEL)),
+                );
+                changed = true;
+            }
+        }
+    }
+    if let Some(max_tokens) = repair.max_tokens {
+        let mut key = toml_edit::Key::new("max_tokens");
+        key.leaf_decor_mut().set_prefix(
+            "\n# 输出上限必须小于模型窗口（context_length 是含提示词的总窗口）：按窗口一半补齐，可按需调整\n",
+        );
+        table.insert_formatted(
+            &key,
+            toml_edit::Item::Value(toml_edit::Value::from(max_tokens)),
+        );
+        changed = true;
+    }
+    changed
+}
+
+fn repair_inline_table(
+    table: &mut toml_edit::InlineTable,
+    global_model_set: bool,
+    global_max_tokens: i64,
+) -> bool {
+    let repair = entry_repair(
+        // Err = 键存在但值不是字符串（非法配置，不修）。
+        match table.get("model") {
+            None => Ok(None),
+            Some(value) => value.as_str().map(Some).ok_or(()),
+        },
+        table.get("context_length").and_then(|v| v.as_integer()),
+        table.contains_key("max_tokens"),
+        global_model_set,
+        global_max_tokens,
+    );
+    if repair.model {
+        table.insert("model", toml_edit::Value::from(LEGACY_DEFAULT_MODEL));
+    }
+    if let Some(max_tokens) = repair.max_tokens {
+        table.insert("max_tokens", toml_edit::Value::from(max_tokens));
+    }
+    repair.model || repair.max_tokens.is_some()
+}
+
+/// 修复旧版配置里 provider 条目的隐式兜底（见 [`entry_repair`]）。幂等，注释与键序
+/// 保真，保持输入的换行风格；返回 `None` 表示无需改写。
+pub fn repair_legacy_provider_entries(text: &str) -> Option<String> {
+    let crlf = text.contains("\r\n");
+    let mut doc = text.parse::<toml_edit::DocumentMut>().ok()?;
+    let (global_model_set, global_max_tokens) = match doc.get("llm") {
+        Some(toml_edit::Item::Table(table)) => (
+            table
+                .get("model")
+                .and_then(|v| v.as_str())
+                .is_some_and(|model| !model.trim().is_empty()),
+            table.get("max_tokens").and_then(|v| v.as_integer()),
+        ),
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(table))) => (
+            table
+                .get("model")
+                .and_then(|v| v.as_str())
+                .is_some_and(|model| !model.trim().is_empty()),
+            table.get("max_tokens").and_then(|v| v.as_integer()),
+        ),
+        _ => (false, None),
+    };
+    let global_max_tokens = global_max_tokens.unwrap_or_else(|| i64::from(default_max_tokens()));
+
+    let mut changed = false;
+    match doc.get_mut("llm") {
+        Some(toml_edit::Item::Table(llm)) => match llm.get_mut("providers") {
+            Some(toml_edit::Item::ArrayOfTables(tables)) => {
+                for table in tables.iter_mut() {
+                    changed |= repair_table(table, global_model_set, global_max_tokens);
+                }
+            }
+            Some(toml_edit::Item::Value(toml_edit::Value::Array(array))) => {
+                for value in array.iter_mut() {
+                    if let Some(table) = value.as_inline_table_mut() {
+                        changed |= repair_inline_table(table, global_model_set, global_max_tokens);
+                    }
+                }
+            }
+            _ => {}
+        },
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(llm))) => {
+            if let Some(toml_edit::Value::Array(array)) = llm.get_mut("providers") {
+                for value in array.iter_mut() {
+                    if let Some(table) = value.as_inline_table_mut() {
+                        changed |= repair_inline_table(table, global_model_set, global_max_tokens);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if !changed {
+        return None;
+    }
+    let out = doc.to_string();
+    // toml_edit 渲染统一用 LF：原文件是 CRLF 时还原（输出若已含 CR 说明渲染保留了
+    // 原样，不再转换以免出现 \r\r\n）。
+    Some(if crlf && !out.contains('\r') {
+        out.replace('\n', "\r\n")
+    } else {
+        out
+    })
+}
+
+/// 启动时的配置文本改写（桌面 `load_from_dir*`、APK `from_toml_purging_legacy`、
+/// 整文件导入共用，保证三处迁移语义一致）：先归一化 Windows 路径字面量（`\U` 等
+/// 非法转义会让 toml_edit 解析失败，不归一化迁移就会静默跳过），再剥离已退役遗留
+/// 节、补默认 DeepSeek 配置、修复 provider 条目的隐式兜底。返回 `(改写后文本, 本次
+/// 改动的键)`；键列表为空表示无需写盘（磁盘字节保持不动，调用方按改写后文本解析）。
+///
+/// 各步都经 toml_edit 渲染（统一 LF）：原文件是 CRLF 时在最后统一还原，不让一次
+/// 迁移把整份配置的换行风格改掉。
+pub fn prepare_config_startup_writes(text: &str) -> (String, Vec<&'static str>) {
+    let crlf = text.contains("\r\n");
+    let normalized = normalize_windows_path_basic_strings(text);
+    // 归一化本身改了文本（非法 `\U` 等转义已修复）也要写回：文件保持原样的话，
+    // 配置面板 / 结构化保存按原始文本严格解析仍会失败。其余步骤没改时归一化改动
+    // 单独记一个键，保证写回发生。
+    let normalized_changed = normalized != text;
+    let (stripped, removed) = strip_removed_legacy_sections(&normalized);
+    let (mut current, mut changed) = match ensure_default_deepseek_config(&stripped) {
+        Some((mutated, keys)) => {
+            let mut changed = removed;
+            changed.extend(keys);
+            (mutated, changed)
+        }
+        None => (stripped, removed),
+    };
+    if let Some(repaired) = repair_legacy_provider_entries(&current) {
+        current = repaired;
+        changed.push("llm.providers");
+    }
+    if changed.is_empty() && normalized_changed && current != text {
+        changed.push("path-normalization");
+    }
+    if crlf && !current.contains('\r') {
+        current = current.replace('\n', "\r\n");
+    }
+    (current, changed)
+}
+
+/// 面板保存的第一步：只做「让编辑能寻址」的结构性迁移（路径字面量归一化、
+/// 剥离已退役节、补默认 DeepSeek 条目与搜索子表、换行风格保持），**不做**按旧值
+/// 派生的修复（旧版 model 兜底、条目输出上限）。派生修复必须在用户编辑之后再做：
+/// 否则会按旧全局值把条目级上限写死，把用户本批调低的全局上限盖掉。
+pub fn prepare_config_for_editing(text: &str) -> String {
+    let crlf = text.contains("\r\n");
+    let normalized = normalize_windows_path_basic_strings(text);
+    let (stripped, _) = strip_removed_legacy_sections(&normalized);
+    let mut current = match ensure_default_deepseek_config(&stripped) {
+        Some((mutated, _)) => mutated,
+        None => stripped,
+    };
+    if crlf && !current.contains('\r') {
+        current = current.replace('\n', "\r\n");
+    }
+    current
+}
+
+/// 面板保存用：只做启动期同一条 web_search 语义校验（显式 order 覆盖所有已配置子表、
+/// 无未知方式…），不做其余启动校验——面板不追咎与本批编辑无关的既有问题。
+pub fn check_web_search_for_startup(text: &str) -> Result<()> {
+    let normalized = normalize_windows_path_basic_strings(text);
+    let (stripped, _) = strip_removed_legacy_sections(&normalized);
+    let cfg: Config = toml::from_str(&stripped)
+        .map_err(|error| anyhow::anyhow!("解析 rclaw.toml 失败: {}", toml_error_summary(&error)))?;
+    cfg.web_search_runtime_config()
+        .map(|_| ())
+        .map_err(|error| anyhow::anyhow!("web_search 配置非法: {error:#}"))
+}
+
+/// 启动迁移：把默认 DeepSeek provider 条目与 `[web_search]` 的 deepseek 项补进配置
+/// 文本。幂等（已有同名 provider / order 已含 deepseek 时不重复写），注释与键序
+/// 保真。返回 `(迁移后文本, 本次补齐的键)`；无需迁移时返回 `None`。
+///
+/// 背景：模型选择器只在用户切到 DeepSeek 时才自动补 provider 条目，旧版本生成的
+/// 配置既没有条目，显式的 `web_search.order` 里也没有 deepseek——用户在「模型与
+/// 配置」里找不到可编辑的 deepseek 项，搜索链里同样没有 deepseek。
+///
+/// 解析失败时原样返回 `None`：启动的严格解析随后会给出明确报错，迁移不在中间
+/// 半改文本。`web_search` 子表只补不删：显式 `order` 必须覆盖所有已配置子表
+/// （启动校验），所以补 order 项与补 `[web_search.deepseek]` 子表要么同时做、
+/// 要么都不做；子表默认停用，占位 key 只为通过启动校验。
+pub fn ensure_default_deepseek_config(text: &str) -> Option<(String, Vec<&'static str>)> {
+    let mut keys = Vec::new();
+    let mut current = match rclaw_store::toml_file::ensure_provider_entry_in_text(
+        text,
+        &DEFAULT_DEEPSEEK_ENTRY,
+        DEFAULT_DEEPSEEK_TABLE_PREFIX,
+    ) {
+        Ok(Some(next)) => {
+            keys.push("llm.providers.deepseek");
+            next
+        }
+        Ok(None) => text.to_string(),
+        Err(_) => return None,
+    };
+    if let Some(next) = ensure_web_search_deepseek_in_text(&current) {
+        keys.push("web_search.deepseek");
+        current = next;
+    }
+    if keys.is_empty() {
+        None
+    } else {
+        // toml_edit 渲染统一用 LF；原文件是 CRLF 时把迁移输出还原为 CRLF，
+        // 不让一次迁移把整份配置的换行风格改掉（防御性检查：输出若已含 CR
+        // 说明渲染保留了原样，不再转换以免 \r\r\n）。
+        let out = if text.contains("\r\n") && !current.contains('\r') {
+            current.replace('\n', "\r\n")
+        } else {
+            current
+        };
+        Some((out, keys))
+    }
+}
+
+/// 把 `[web_search]` 的 deepseek 项补进文本：显式 `order` 缺 deepseek（按
+/// `BackendId::parse` 判定，大小写/下划线变体不产生重复项）时插入 order 项
+/// （canonical 顺序 deepseek 在 zhipu 之前），子表缺失时补一个停用的
+/// `[web_search.deepseek]`。`[web_search]` 段（常规表或内联表）缺失、order 缺失
+/// /为空时不做任何事（order 空时启动按已配置子表派生顺序，无需显式列表）。
+fn ensure_web_search_deepseek_in_text(text: &str) -> Option<String> {
+    let mut doc = text.parse::<toml_edit::DocumentMut>().ok()?;
+    let changed = match doc.get_mut("web_search")? {
+        toml_edit::Item::Table(web) => ensure_web_search_deepseek_in_table(web),
+        toml_edit::Item::Value(toml_edit::Value::InlineTable(web)) => {
+            ensure_web_search_deepseek_in_inline(web)
+        }
+        _ => false,
+    };
+    changed.then(|| doc.to_string())
+}
+
+/// order 数组里解析为 `BackendId` 的项（无法解析的项保持跳过；启动校验会报它们）。
+fn order_ids(array: &toml_edit::Array) -> Vec<rclaw_tools::BackendId> {
+    array
+        .iter()
+        .filter_map(|value| {
+            value
+                .as_str()
+                .and_then(|s| s.parse::<rclaw_tools::BackendId>().ok())
+        })
+        .collect()
+}
+
+/// 第一个解析为 `targets` 中任一 id 的元素下标（插入锚点）。
+fn order_anchor(array: &toml_edit::Array, targets: &[rclaw_tools::BackendId]) -> Option<usize> {
+    array.iter().position(|value| {
+        value
+            .as_str()
+            .and_then(|s| s.parse::<rclaw_tools::BackendId>().ok())
+            .is_some_and(|id| targets.contains(&id))
+    })
+}
+
+/// 常规表形态的迁移；返回是否发生改写。
+fn ensure_web_search_deepseek_in_table(web: &mut toml_edit::Table) -> bool {
+    let Some(order) = web.get("order").and_then(|item| item.as_array()) else {
+        return false;
+    };
+    let ids = order_ids(order);
+    if ids.is_empty() {
+        return false;
+    }
+    let has_deepseek = ids.contains(&rclaw_tools::BackendId::DeepSeek);
+    let sub_missing = !web.contains_key("deepseek");
+    if has_deepseek && !sub_missing {
+        return false;
+    }
+    if sub_missing {
+        let mut sub = toml_edit::Table::new();
+        sub.set_implicit(false);
+        sub.insert("enabled", toml_edit::value(false));
+        sub.insert("api_key", toml_edit::value("your-deepseek-api-key"));
+        sub.decor_mut().set_prefix(
+            "# DeepSeek Search / Fetch，与对话 API 共用同一把 key（迁移自动补齐，默认停用）；\n\
+             # 填入真实 key 后可把 enabled 改为 true 或用 /search en deepseek 启用\n",
+        );
+        web.insert("deepseek", toml_edit::Item::Table(sub));
+    }
+    if !has_deepseek {
+        let array = web
+            .get_mut("order")
+            .and_then(|item| item.as_array_mut())
+            .expect("上面刚确认过是数组");
+        insert_deepseek_into_order(array);
+    }
+    true
+}
+
+/// 内联表形态（`web_search = { … }`）的迁移；返回是否发生改写。内联值不能带
+/// 注释装饰，子表只写真实键。
+fn ensure_web_search_deepseek_in_inline(web: &mut toml_edit::InlineTable) -> bool {
+    let has_deepseek = {
+        let Some(order) = web.get("order").and_then(|value| value.as_array()) else {
+            return false;
+        };
+        let ids = order_ids(order);
+        if ids.is_empty() {
+            return false;
+        }
+        ids.contains(&rclaw_tools::BackendId::DeepSeek)
+    };
+    let sub_missing = web.get("deepseek").is_none();
+    if has_deepseek && !sub_missing {
+        return false;
+    }
+    if sub_missing {
+        let mut sub = toml_edit::InlineTable::new();
+        sub.insert("enabled", toml_edit::Value::from(false));
+        sub.insert("api_key", toml_edit::Value::from("your-deepseek-api-key"));
+        web.insert("deepseek", toml_edit::Value::InlineTable(sub));
+    }
+    if !has_deepseek {
+        let array = web
+            .get_mut("order")
+            .and_then(|value| value.as_array_mut())
+            .expect("上面刚确认过是数组");
+        insert_deepseek_into_order(array);
+    }
+    true
+}
+
+/// 把 "deepseek" 插进 order 数组：第一个 zhipu 之前；没有 zhipu 时第一个
+/// doubao-global 之前；再没有就追加到末位。
+fn insert_deepseek_into_order(array: &mut toml_edit::Array) {
+    let anchor = order_anchor(array, &[rclaw_tools::BackendId::Zhipu])
+        .or_else(|| order_anchor(array, &[rclaw_tools::BackendId::DoubaoGlobal]));
+    match anchor {
+        Some(index) => {
+            // toml_edit 把行尾注释挂在**后一个值**的 prefix 里（`"a", # 注释\n  "b"`
+            // 中 `# 注释\n  ` 属于 `"b"`）。锚点 prefix 的第一行若是上一值的行尾
+            // 注释：注释让给新值（渲染在原注释行、新值独占下一行），锚点保留自己
+            // 的独立说明行与缩进——独立说明（`# Zhipu only` 整行）不挪到新值上方。
+            let anchor_prefix = array
+                .get(index)
+                .and_then(|value| value.decor().prefix().and_then(|p| p.as_str()))
+                .map(str::to_string);
+            let mut value = toml_edit::Value::from("deepseek");
+            match anchor_prefix.as_deref().and_then(|p| p.find('\n')) {
+                Some(first_newline) => {
+                    let (trailing_line, rest) =
+                        anchor_prefix.as_deref().unwrap().split_at(first_newline);
+                    let indent = rest.rfind('\n').map_or("  ", |pos| &rest[pos + 1..]);
+                    if trailing_line.contains('#') {
+                        value
+                            .decor_mut()
+                            .set_prefix(format!("{trailing_line}\n{indent}"));
+                        array
+                            .get_mut(index)
+                            .expect("锚点刚读过")
+                            .decor_mut()
+                            .set_prefix(rest.to_string());
+                    } else {
+                        // 第一行不是注释（锚点自己的独立说明行在 rest 里）：新值只
+                        // 取「换行 + 缩进」独占一行，锚点装饰原样保留。
+                        value.decor_mut().set_prefix(format!("\n{indent}"));
+                    }
+                    array.insert(index, value);
+                }
+                // 单行数组（值前缀是空格、无换行）：默认插入即可。
+                _ => array.insert(index, value),
+            }
+        }
+        None => {
+            // 追加到末位。装饰载体二选一（逗号由 toml_edit 结构性重排，decor 里
+            // 永远不含逗号）：无尾逗号时全部挂在末值 suffix；有尾逗号时在数组
+            // trailing。整体让给新值做 prefix（行尾注释保持在原值那一行、独立说明
+            // 保持在 deepseek 之前、闭括号缩进不丢），trailing 只补闭括号前的换行。
+            let mut value = toml_edit::Value::from("deepseek");
+            let last_index = array.len().saturating_sub(1);
+            let value_indent = array
+                .get(last_index)
+                .and_then(|v| v.decor().prefix().and_then(|p| p.as_str()))
+                .and_then(|p| p.rfind('\n').map(|pos| p[pos + 1..].to_string()))
+                .unwrap_or_else(|| "  ".to_string());
+            let last_suffix = array
+                .get(last_index)
+                .and_then(|v| v.decor().suffix().and_then(|p| p.as_str()))
+                .unwrap_or("")
+                .to_string();
+            let old_trailing = array.trailing().as_str().unwrap_or("").to_string();
+            let suffix_decorated = last_suffix.contains('\n') || last_suffix.contains('#');
+            let trailing_decorated = old_trailing.contains('\n') || old_trailing.contains('#');
+            if suffix_decorated {
+                // suffix = 「行尾注释 / 独立说明 + 换行 + 闭括号前缩进」，整体让给
+                // 新值做 prefix（注释渲染在结构逗号之后、仍标注原值那一行；独立说明
+                // 保持在 deepseek 之前），suffix 清空。trailing 首行若是行尾注释
+                // （逗号另起一行的形态）也一并进 prefix，其余（闭括号缩进）留 trailing。
+                let (head, tail) = match last_suffix.rfind('\n') {
+                    Some(pos) => (&last_suffix[..pos], Some(last_suffix[pos..].to_string())),
+                    None => (last_suffix.as_str(), None),
+                };
+                let (trailing_first, trailing_rest) = match old_trailing.find('\n') {
+                    Some(pos) => (
+                        Some(old_trailing[..pos].to_string()),
+                        Some(old_trailing[pos..].to_string()),
+                    ),
+                    None => (None, Some(old_trailing.clone())),
+                };
+                let mut prefix = String::new();
+                if !head.is_empty() {
+                    prefix.push_str(head);
+                }
+                if let Some(comment) = &trailing_first {
+                    if comment.contains('#') {
+                        // 两段注释之间保留换行边界（各自一整行，不拼成一行）；
+                        // 行首缩进随换行丢弃，注释顶格。
+                        prefix.push('\n');
+                        prefix.push_str(comment.trim_start());
+                    }
+                }
+                prefix.push('\n');
+                prefix.push_str(&value_indent);
+                value.decor_mut().set_prefix(prefix);
+                array
+                    .get_mut(last_index)
+                    .expect("末值刚读过")
+                    .decor_mut()
+                    .set_suffix("");
+                // trailing：注释已挪走时用它的剩余部分；原 trailing 无注释（逗号另起
+                // 一行的闭括号换行）时原样保留；否则用 suffix 的闭括号缩进，再没有
+                // 就补一个裸换行。
+                let new_trailing = match (&trailing_first, &trailing_rest) {
+                    (Some(first), Some(rest)) if first.contains('#') => rest.clone(),
+                    _ if !old_trailing.is_empty() => old_trailing.clone(),
+                    _ => tail.unwrap_or_else(|| "\n".to_string()),
+                };
+                array.set_trailing(new_trailing);
+            } else if trailing_decorated {
+                let (first_line, rest) = match old_trailing.find('\n') {
+                    Some(pos) => (
+                        old_trailing[..pos].to_string(),
+                        old_trailing[pos..].to_string(),
+                    ),
+                    None => (old_trailing.clone(), String::new()),
+                };
+                if first_line.contains('#') {
+                    value
+                        .decor_mut()
+                        .set_prefix(format!("{first_line}\n{value_indent}"));
+                } else {
+                    value.decor_mut().set_prefix(format!("\n{value_indent}"));
+                }
+                array.set_trailing(rest);
+            }
+            array.push(value);
+        }
+    }
+}
+
 fn parse_config_text(text: &str) -> std::result::Result<Config, toml::de::Error> {
     let normalized = normalize_windows_path_basic_strings(text);
     let (stripped, removed) = strip_removed_legacy_sections(&normalized);
@@ -1189,6 +1773,47 @@ fn validate_provider_names_unique(cfg: &Config) -> Result<()> {
         }
         if !seen.insert(name.to_string()) {
             anyhow::bail!("[[llm.providers]] provider 名称重复（trim 后）：{name}");
+        }
+    }
+    Ok(())
+}
+
+/// 输出上限必须小于模型窗口：`context_length` 是含提示词的总窗口，输出顶满窗口的
+/// 配置请求本身无法完成——压缩预算再高也避免不了远端拒绝。`context_length` = 0
+/// （未声明）无法判断，跳过。
+fn check_output_window(name: &str, context_length: usize, max_tokens: u32) -> Result<()> {
+    if context_length == 0 {
+        return Ok(());
+    }
+    if max_tokens as usize >= context_length {
+        anyhow::bail!(
+            "provider '{name}' 配置非法：max_tokens ({max_tokens}) 必须小于 context_length ({context_length})——\
+             context_length 是含提示词的总窗口，输出顶满窗口的请求无法完成；\
+             请调小该 provider 的 max_tokens（未显式配置时继承 [llm].max_tokens）或调大 context_length"
+        );
+    }
+    Ok(())
+}
+
+/// 启动装配与面板保存（`finish_load` / `parse_str`）的窗口校验：只查**启动时真正
+/// 装配的两个条目**——主 provider 与评审 provider。备用条目的同类问题不该拦住整个
+/// 应用；它被启用（构造 provider，见 `build_provider_config_inner`）或在面板里被设为
+/// 主 / 评审 provider 时再由同一规则报错。
+fn validate_provider_output_window(cfg: &Config) -> Result<()> {
+    let mut names = vec![cfg.effective_provider_name().trim().to_string()];
+    names.extend(cfg.effective_review_provider().map(str::to_string));
+    for name in &names {
+        if let Some(provider) = cfg
+            .llm
+            .providers
+            .iter()
+            .find(|provider| provider.name.trim() == name)
+        {
+            check_output_window(
+                name,
+                provider.context_length,
+                provider.max_tokens.unwrap_or(cfg.llm.max_tokens),
+            )?;
         }
     }
     Ok(())
@@ -1425,6 +2050,88 @@ fn is_value_terminator_after_quote(s: &str, quote_end: usize) -> bool {
 }
 
 /// 模型选择器 profile 对 provider 条目的整组覆盖（值来自受控白名单常量）。
+/// 一个 provider 条目的 thinking / reasoning_effort 原始值 → 规范化值（构造期与
+/// 面板保存共用）：识别值域、按能力族 + 模型约束（含 glm-5.3-flash 强制开启）。
+fn entry_thinking_values(
+    name: &str,
+    flavor: ProviderFlavor,
+    default_model: &str,
+    entry: &ProviderEntry,
+) -> Result<(Option<bool>, Option<String>)> {
+    let thinking = match entry.thinking.as_deref().map(str::trim) {
+        None | Some("") | Some("auto") => None,
+        Some("enabled") => Some(true),
+        Some("disabled") => {
+            if flavor == ProviderFlavor::Zhipu
+                && default_model.eq_ignore_ascii_case("glm-5.3-flash")
+            {
+                anyhow::bail!(
+                    "provider '{}' 配置非法：glm-5.3-flash 官方强制开启思考，不能设置 thinking=\"disabled\"",
+                    name
+                );
+            }
+            Some(false)
+        }
+        Some(other) => {
+            anyhow::bail!(
+                "provider '{}' thinking 值 '{}' 不识别（支持 auto / enabled / disabled）",
+                name,
+                other
+            );
+        }
+    };
+    let reasoning_effort = entry
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase());
+    Ok((thinking, reasoning_effort))
+}
+
+/// 互斥与能力族值域校验（构造期与面板保存共用）：关闭思考时不能带档位；档位必须
+/// 在该能力族/模型支持的值域内。
+fn check_thinking_effort(
+    name: &str,
+    flavor: ProviderFlavor,
+    default_model: &str,
+    thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+) -> Result<()> {
+    // 关闭思考与档位互斥：`thinking` 会覆盖 `reasoning_effort`，两者同时配置时
+    // 语义含糊（用户以为关了、服务端仍按 effort 思考），启动期直接拒绝。
+    if thinking == Some(false) && reasoning_effort.is_some() {
+        anyhow::bail!(
+            "provider '{}' 配置非法：thinking=\"disabled\" 时不能同时设置 reasoning_effort",
+            name
+        );
+    }
+    if let Some(effort) = reasoning_effort {
+        let allowed = match flavor {
+            // DeepSeek 官方只确认 none/low/high/max 四项；minimal/medium/xhigh
+            // 会被映射或拒绝，不能作为配置值透传。
+            ProviderFlavor::DeepSeek => matches!(effort, "none" | "low" | "high" | "max"),
+            ProviderFlavor::Zhipu
+                if default_model.eq_ignore_ascii_case("glm-5.3-flash")
+                    || default_model.eq_ignore_ascii_case("glm-5.4") =>
+            {
+                matches!(effort, "low" | "high" | "max")
+            }
+            // 其它兼容端点：不代替远端做值域判断，透传。
+            _ => true,
+        };
+        if !allowed {
+            anyhow::bail!(
+                "provider '{}' reasoning_effort 值 '{}' 超出模型 '{}' 的支持范围",
+                name,
+                effort,
+                default_model
+            );
+        }
+    }
+    Ok(())
+}
+
 pub struct ProviderProfileParams<'a> {
     pub model: &'a str,
     pub media_wire: &'a str,
@@ -1447,6 +2154,12 @@ impl Config {
         Ok(())
     }
 
+    /// 面板保存用：技能 curator 两个阈值的先后约束（与启动期同一条校验）。本批
+    /// 编辑触及这两个键之一时由面板调用，无关编辑不追咎既有问题。
+    pub fn check_skill_curator(&self) -> Result<()> {
+        self.validate_skill_curator()
+    }
+
     /// `[sync]` 段的取值校验：拼错的存储类型、同步范围、通道名在启动期（和面板保存前）就
     /// 报出来，而不是让同步悄悄不工作。
     fn validate_sync(&self) -> Result<()> {
@@ -1455,13 +2168,20 @@ impl Config {
             .map_err(|error| anyhow::anyhow!("{error}"))
     }
 
-    /// 从 `rclaw.toml`（若存在）加载配置。
+    /// 从 `rclaw.toml`（若存在）加载配置。CLI 启动装配入口：迁移 CAS 写盘前先做
+    /// 与装配期一致的 web_search 语义校验（与桌面 [`Self::load_from_dir_for_startup`]
+    /// 同一防线——校验失败保持文件原样，不让迁移先改写、装配期才报错）。
     pub fn load() -> Result<Self> {
-        Self::load_from_dir(std::path::Path::new("."))
+        Self::load_from_dir_for_startup(std::path::Path::new("."))
     }
 
     /// 解析一段 TOML 文本为配置（桌面配置面板保存前的校验用；不做缺省 provider
     /// 注入与文件 IO，只做与加载一致的语法/结构校验）。
+    ///
+    /// 窗口语义校验（输出上限 < 模型窗口）不在这里做：无关编辑（如改日志级别）
+    /// 不该被既有 provider 的窗口问题拦截。窗口问题由两层兜住——启动迁移当场
+    /// 修复旧版隐式兜底形态；真正构造 provider 时（启动装配 / 面板保存触及 llm
+    /// 后的可构造性校验）按同一规则报错。
     pub fn parse_str(text: &str) -> Result<Self> {
         let cfg = parse_config_text(text)
             .map_err(|error| anyhow::anyhow!("配置解析失败: {}", toml_error_summary(&error)))?;
@@ -1476,9 +2196,28 @@ impl Config {
     /// 桌面版（rclaw-desktop）从用户数据目录（Windows `%APPDATA%\rclaw`）读取，
     /// 与进程 CWD 解耦——双击 exe 启动时工作目录不可依赖。文件缺失时与
     /// [`Self::load`] 一致：返回编译期默认（含默认 DeepSeek provider 占位）。
+    ///
+    /// 只做解析 + 收尾校验（web_search 的语义校验在装配期做）：运行中的读取入口
+    /// （同步设置热重载等）不能用装配期校验拦自己——面板可以保存一份「语法合法但
+    /// web_search 尚未装配通过」的配置，这份配置要能被读到以便修好它。
+    ///
+    /// **注意**：本入口会做启动迁移的 CAS 写盘。同步设置热重载等「只想知道磁盘上
+    /// 现在是什么」的运行中读取请改用 [`Self::load_from_dir_readonly`]，避免触发
+    /// 第二次迁移写盘。
     pub fn load_from_dir(dir: &std::path::Path) -> Result<Self> {
+        Self::load_from_dir_impl(dir, false)
+    }
+
+    /// [`Self::load_from_dir`] 的只读变体：解析 + 校验，**绝不写盘、不做启动迁移**。
+    /// 校验范围与引擎读盘路径（`parse_str`）一致——不含窗口语义校验，运行中只想读
+    /// 当前磁盘配置的入口（同步热重载等）不会被旧版隐式兜底形态拦住；空白文件按
+    /// 「无配置」返回默认值。
+    pub fn load_from_dir_readonly(dir: &std::path::Path) -> Result<Self> {
         let path = dir.join("rclaw.toml");
-        let mut text = match std::fs::read_to_string(&path) {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) if text.trim().is_empty() => {
+                return Self::finish_load(Config::default());
+            }
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Self::finish_load(Config::default());
@@ -1487,33 +2226,104 @@ impl Config {
                 return Err(anyhow::anyhow!("读取 {} 失败: {error}", path.display()));
             }
         };
-        // 遗留节清理是「读取 → 剥离 → CAS 写回」：CAS 冲突说明文件在读取后
-        // 被另一进程改过，必须重新读取再用最终快照构建运行态，不能拿旧配置启动。
+        let cfg = parse_config_text(&text).map_err(|error| {
+            anyhow::anyhow!(
+                "解析 {} 失败: {}",
+                path.display(),
+                toml_error_summary(&error)
+            )
+        })?;
+        validate_provider_names_unique(&cfg)?;
+        cfg.validate_effective_provider()?;
+        cfg.validate_sync().context("配置解析失败")?;
+        Ok(cfg)
+    }
+
+    /// 启动装配路径（桌面 agent 启动 / APK 装配）：在迁移 CAS 写盘**之前**先做与
+    /// 装配期一致的 web_search 语义校验——迁移结果或配置本身不合法时保持文件
+    /// 原样、报错指向真实原因，而不是先改写文件、装配期才报错。
+    pub fn load_from_dir_for_startup(dir: &std::path::Path) -> Result<Self> {
+        Self::load_from_dir_impl(dir, true)
+    }
+
+    fn load_from_dir_impl(dir: &std::path::Path, validate_web_search: bool) -> Result<Self> {
+        let path = dir.join("rclaw.toml");
+        let mut text = match std::fs::read_to_string(&path) {
+            Ok(text) if text.trim().is_empty() => {
+                if validate_web_search {
+                    // 启动装配入口：空白可能是编辑器正截断改写（截断到落盘之间被我们
+                    // 读到）。以空白为基线做启动迁移（CAS 会成功），会把编辑器随后
+                    // 写回的内容挤掉——直接中止，让用户重试。
+                    return Err(anyhow::anyhow!(
+                        "rclaw.toml 存在但为空白（{}），疑似正被其它程序改写；为避免覆盖它的后续内容，本次启动中止",
+                        path.display()
+                    ));
+                }
+                // 运行中的读取入口：空白文件按「无配置」处理（与 v2.8.46 一致），
+                // 返回编译期默认且不做迁移写盘。
+                return Self::finish_load(Config::default());
+            }
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Self::finish_load(Config::default());
+            }
+            Err(error) => {
+                return Err(anyhow::anyhow!("读取 {} 失败: {error}", path.display()));
+            }
+        };
+        // 遗留节清理 + 默认 DeepSeek 迁移都是「读取 → 改写 → 校验 → CAS 写回」：CAS
+        // 冲突说明文件在读取后被另一进程改过，必须重新读取再用最终快照构建运行态，
+        // 不能拿旧配置启动。两项改写合并为一次写回，减少竞态窗口；改写规则与 APK
+        // 宿主共用 `prepare_config_startup_writes`（归一化 → 剥离 → 迁移）。
+        // 顺序上先按改写后的文本完成解析与收尾校验、再写盘：改写结果本身不合法
+        // （如存在未识别的顶层键）时保持文件原样，让启动报错指向真实原因。
         for _ in 0..3 {
-            // 与 parse_config_text 同序：先归一化 Windows 路径字面量（反斜杠转义
-            // 会让 toml_edit 解析失败，导致遗留节剥不掉、带病解析），再物理删除
-            // 遗留节并写回原文件（toml_edit 保真，注释与格式不动）。
-            let normalized = normalize_windows_path_basic_strings(&text);
-            let (stripped, removed) = strip_removed_legacy_sections(&normalized);
-            if !removed.is_empty() {
+            let (final_text, changed_keys) = prepare_config_startup_writes(&text);
+            let cfg = toml::from_str(&final_text).map_err(|error| {
+                anyhow::anyhow!(
+                    "解析 {} 失败: {}",
+                    path.display(),
+                    toml_error_summary(&error)
+                )
+            })?;
+            let cfg = Self::finish_load(cfg)?;
+            // 启动装配路径：与装配期（bootstrap）同一语义校验提前到写盘前，不合法时
+            // 保持文件原样（运行中读取入口不做这一步，见 [`Self::load_from_dir`]）。
+            if validate_web_search {
+                cfg.web_search_runtime_config()
+                    .map_err(|error| anyhow::anyhow!("web_search 配置非法: {error:#}"))?;
+            }
+            if !changed_keys.is_empty() {
                 // 原子写 + CAS：截断窗口内被杀会让整份 rclaw.toml（含 API key）归零。
                 match rclaw_store::RclawToml::new(&path)
-                    .write_text_expecting(&stripped, Some(&text))
+                    .write_text_expecting(&final_text, Some(&text))
                 {
                     Ok(()) => tracing::info!(
-                        keys = %removed.join(", "),
+                        keys = %changed_keys.join(", "),
                         path = %path.display(),
-                        "已从 rclaw.toml 物理移除已退役配置节"
+                        "已从 rclaw.toml 物理移除已退役配置节并/或补齐默认 DeepSeek 配置（含路径归一化写回）"
                     ),
                     Err(error) if rclaw_store::toml_file::is_cas_conflict(&error) => {
                         tracing::warn!(
-                            keys = %removed.join(", "),
+                            keys = %changed_keys.join(", "),
                             %error,
                             "rclaw.toml 在启动读取期间被修改，重新读取后重试"
                         );
                         text = std::fs::read_to_string(&path).map_err(|error| {
                             anyhow::anyhow!("重新读取 {} 失败: {error}", path.display())
                         })?;
+                        // 冲突重读到空白：编辑器可能正截断文件、还握着旧句柄准备写回。
+                        // 启动入口此刻基于空白文本补默认配置再原子替换，会把对方随后
+                        // 写回的内容挤掉——直接中止；普通读取入口按「无配置」返回默认
+                        // （与首次读取同一分级）。
+                        if text.trim().is_empty() {
+                            if validate_web_search {
+                                return Err(anyhow::anyhow!(
+                                    "rclaw.toml 在启动读取期间被清空，本次启动中止"
+                                ));
+                            }
+                            return Self::finish_load(Config::default());
+                        }
                         continue;
                     }
                     Err(error) => {
@@ -1521,9 +2331,9 @@ impl Config {
                         // 不能用旧文本完成启动。
                         match std::fs::read_to_string(&path) {
                             Ok(current) if current == text => tracing::warn!(
-                                keys = %removed.join(", "),
+                                keys = %changed_keys.join(", "),
                                 %error,
-                                "rclaw.toml 遗留节写回失败（内容未变，按剥离结果加载）"
+                                "rclaw.toml 启动改写失败（内容未变，按本次迁移结果加载）"
                             ),
                             _ => {
                                 return Err(anyhow::anyhow!(
@@ -1534,14 +2344,7 @@ impl Config {
                     }
                 }
             }
-            let cfg = toml::from_str(&stripped).map_err(|error| {
-                anyhow::anyhow!(
-                    "解析 {} 失败: {}",
-                    path.display(),
-                    toml_error_summary(&error)
-                )
-            })?;
-            return Self::finish_load(cfg);
+            return Ok(cfg);
         }
         Err(anyhow::anyhow!(
             "rclaw.toml 在启动读取期间被反复修改，遗留节清理无法取得稳定快照，本次启动中止"
@@ -1563,27 +2366,30 @@ impl Config {
     /// 加载收尾：缺省 provider 注入 + 依赖交叉校验（`load_from_dir` / `from_toml` 共用）。
     fn finish_load(mut cfg: Self) -> Result<Self> {
         // 若配置里没有 providers，注入默认 DeepSeek（保证开箱可用；api_key 留空，
-        // 由用户在 rclaw.toml 中填入）。
+        // 由用户在 rclaw.toml 中填入）。参数与启动迁移写入文件的
+        // [`DEFAULT_DEEPSEEK_ENTRY`] 同源：同一种「未配置」状态不能因文件是否存在
+        // 而得到不同的默认模型。
         if cfg.llm.providers.is_empty() {
             cfg.llm.providers.push(ProviderEntry {
                 name: "deepseek".into(),
                 base_url: "https://api.deepseek.com/v1".into(),
-                model: Some("deepseek-v4-pro".into()),
+                model: Some(DEFAULT_DEEPSEEK_ENTRY.model.into()),
                 api_key: None,
                 auth: "bearer".into(),
                 reasoning_field: "reasoning_content".into(),
                 max_tokens_key: "max_tokens".into(),
                 supports_tool_choice: true,
-                context_length: 0,
-                max_tokens: None,
-                thinking: None,
-                reasoning_effort: None,
-                media_wire: None,
-                flavor: None,
+                context_length: DEFAULT_DEEPSEEK_ENTRY.context_length,
+                max_tokens: Some(DEFAULT_DEEPSEEK_ENTRY.max_tokens),
+                thinking: Some(DEFAULT_DEEPSEEK_ENTRY.thinking.into()),
+                reasoning_effort: Some(DEFAULT_DEEPSEEK_ENTRY.reasoning_effort.into()),
+                media_wire: Some(DEFAULT_DEEPSEEK_ENTRY.media_wire.into()),
+                flavor: Some(DEFAULT_DEEPSEEK_ENTRY.flavor.unwrap_or("deepseek").into()),
             });
         }
 
         validate_provider_names_unique(&cfg)?;
+        validate_provider_output_window(&cfg)?;
         let effective = cfg.effective_provider_name().trim().to_string();
         cfg.llm.provider = effective;
         cfg.llm.review_provider = cfg.effective_review_provider().map(str::to_string);
@@ -1675,12 +2481,83 @@ impl Config {
             .unwrap_or(0)
     }
 
+    /// 压缩预算派生用的输出上限：选中 provider 显式声明了 `max_tokens` 时用它，
+    /// 否则回退全局 `[llm].max_tokens`——1M 窗口 + 128K 输出的小上下文 provider，
+    /// 预算若按全局 4096 派生会在远端拒绝请求之后才触发压缩。
+    pub fn selected_effective_max_tokens(&self) -> u32 {
+        self.llm
+            .providers
+            .iter()
+            .find(|p| p.name.trim() == self.effective_provider_name())
+            .and_then(|p| p.max_tokens)
+            .filter(|v| *v > 0)
+            .unwrap_or(self.llm.max_tokens)
+    }
+
     /// 由选中的 provider 条目 + env key 构造 `ProviderConfig`。
     pub fn build_provider_config(&self) -> Result<ProviderConfig> {
         self.build_provider_config_for(self.effective_provider_name())
     }
 
     /// 按名字构造 provider 配置（评审辅助 provider 复用同一校验路径）。
+    /// 面板保存用：校验一个 provider 条目的思考设置（与构造期同一组规则，但不要求
+    /// api_key 已填——默认 DeepSeek 条目在填 key 之前也要能编辑其它字段）。条目不存在
+    /// 或模型/能力族无法判定时不做判断（其余校验各自负责）。
+    pub fn validate_provider_thinking(&self, provider_name: &str) -> Result<()> {
+        let Some(entry) = self
+            .llm
+            .providers
+            .iter()
+            .find(|p| p.name.trim() == provider_name.trim())
+        else {
+            return Ok(());
+        };
+        let name = entry.name.trim();
+        // 与 build_provider_config_inner 同一来源：空白全局 model 视同未设置。
+        let global_model = self
+            .llm
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty());
+        let default_model = global_model
+            .or_else(|| {
+                entry
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if name == DEFAULT_PROVIDER_NAME {
+                    DEFAULT_DEEPSEEK_ENTRY.model.to_string()
+                } else {
+                    String::new()
+                }
+            });
+        if default_model.is_empty() {
+            return Ok(());
+        }
+        let base_url = entry.base_url.trim().to_string();
+        let flavor = match entry.flavor.as_deref().map(str::trim) {
+            None | Some("") => ProviderFlavor::detect(&base_url),
+            Some(value) => match ProviderFlavor::parse(value) {
+                Some(flavor) => flavor,
+                None => return Ok(()),
+            },
+        };
+        let (thinking, reasoning_effort) =
+            entry_thinking_values(name, flavor, &default_model, entry)?;
+        check_thinking_effort(
+            name,
+            flavor,
+            &default_model,
+            thinking,
+            reasoning_effort.as_deref(),
+        )
+    }
+
     pub fn build_provider_config_for(&self, provider_name: &str) -> Result<ProviderConfig> {
         self.build_provider_config_inner(provider_name, None)
     }
@@ -1735,8 +2612,20 @@ impl Config {
                         .filter(|model| !model.is_empty())
                 })
                 .map(str::to_string)
-                .unwrap_or_else(|| "deepseek-v4-pro".to_string()),
+                // 默认 DeepSeek 条目缺 model 时与注入/迁移/示例同一模型；其他
+                // provider（自定义端点/其他厂商）缺 model 不能猜测模型——猜错会
+                // 静默把请求发给不存在的模型，直接报错要求显式填写。
+                .unwrap_or_else(|| {
+                    if name == DEFAULT_PROVIDER_NAME {
+                        DEFAULT_DEEPSEEK_ENTRY.model.to_string()
+                    } else {
+                        String::new()
+                    }
+                }),
         };
+        if default_model.is_empty() {
+            anyhow::bail!("provider '{name}' 缺少 model（自定义 provider 必须显式填写模型名）");
+        }
 
         // name 非空校验必须在构造 api_key 报错之前：否则空 name 会误报「缺少 api_key」，
         // 掩盖真正的「name 配置为空」问题。
@@ -1929,90 +2818,48 @@ impl Config {
         if max_tokens == 0 {
             anyhow::bail!("provider '{}' 配置非法：max_tokens 必须大于 0", name);
         }
+        // 窗口校验：任何一个被真正构造的 provider（主 / 评审 / bot 用的备用条目）
+        // 都要满足「输出上限 < 模型窗口」——启动期只查主与评审，备用条目在这里
+        // 被启用时报错。模型选择器的整组覆盖（`over`）自带 1M 窗口 + 128K 输出并
+        // 原子写回这一对，由调用方的会话窗口校验负责；此时条目里还是旧窗口，不查。
+        if over.is_none() {
+            check_output_window(&name, entry.context_length, max_tokens)?;
+        }
 
         // 思考模式/强度：缺省 = 服务端默认（保持既有行为）；显式值按能力族 + 模型校验。
-        let thinking = match over {
-            Some(params) => match params.thinking.trim() {
-                "enabled" => Some(true),
-                "disabled" => {
-                    if flavor == ProviderFlavor::Zhipu
-                        && default_model.eq_ignore_ascii_case("glm-5.3-flash")
-                    {
-                        anyhow::bail!(
-                            "provider '{}' 配置非法：glm-5.3-flash 官方强制开启思考，不能关闭",
-                            name
-                        );
+        // 面板保存（[`Self::validate_provider_thinking`]）复用同一组函数，规则只有一份。
+        let (thinking, reasoning_effort) = match over {
+            Some(params) => {
+                let thinking = match params.thinking.trim() {
+                    "enabled" => Some(true),
+                    "disabled" => {
+                        if flavor == ProviderFlavor::Zhipu
+                            && default_model.eq_ignore_ascii_case("glm-5.3-flash")
+                        {
+                            anyhow::bail!(
+                                "provider '{}' 配置非法：glm-5.3-flash 官方强制开启思考，不能关闭",
+                                name
+                            );
+                        }
+                        Some(false)
                     }
-                    Some(false)
-                }
-                other => {
-                    anyhow::bail!("profile thinking 值 '{}' 不识别", other);
-                }
-            },
-            None => match entry.thinking.as_deref().map(str::trim) {
-                None | Some("") | Some("auto") => None,
-                Some("enabled") => Some(true),
-                Some("disabled") => {
-                    if flavor == ProviderFlavor::Zhipu
-                        && default_model.eq_ignore_ascii_case("glm-5.3-flash")
-                    {
-                        anyhow::bail!(
-                            "provider '{}' 配置非法：glm-5.3-flash 官方强制开启思考，不能设置 thinking=\"disabled\"",
-                            name
-                        );
+                    other => {
+                        anyhow::bail!("profile thinking 值 '{}' 不识别", other);
                     }
-                    Some(false)
-                }
-                Some(other) => {
-                    anyhow::bail!(
-                        "provider '{}' thinking 值 '{}' 不识别（支持 auto / enabled / disabled）",
-                        name,
-                        other
-                    );
-                }
-            },
-        };
-        let reasoning_effort = match over {
-            Some(params) => Some(params.reasoning_effort.trim().to_ascii_lowercase())
-                .filter(|value| !value.is_empty()),
-            None => entry
-                .reasoning_effort
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(|value| value.to_ascii_lowercase()),
-        };
-        // 关闭思考与档位互斥：`thinking` 会覆盖 `reasoning_effort`，两者同时配置时
-        // 语义含糊（用户以为关了、服务端仍按 effort 思考），启动期直接拒绝。
-        if thinking == Some(false) && reasoning_effort.is_some() {
-            anyhow::bail!(
-                "provider '{}' 配置非法：thinking=\"disabled\" 时不能同时设置 reasoning_effort",
-                name
-            );
-        }
-        if let Some(effort) = reasoning_effort.as_deref() {
-            let allowed = match flavor {
-                // DeepSeek 官方只确认 none/low/high/max 四项；minimal/medium/xhigh
-                // 会被映射或拒绝，不能作为配置值透传。
-                ProviderFlavor::DeepSeek => matches!(effort, "none" | "low" | "high" | "max"),
-                ProviderFlavor::Zhipu
-                    if default_model.eq_ignore_ascii_case("glm-5.3-flash")
-                        || default_model.eq_ignore_ascii_case("glm-5.4") =>
-                {
-                    matches!(effort, "low" | "high" | "max")
-                }
-                // 其它兼容端点：不代替远端做值域判断，透传。
-                _ => true,
-            };
-            if !allowed {
-                anyhow::bail!(
-                    "provider '{}' reasoning_effort 值 '{}' 超出模型 '{}' 的支持范围",
-                    name,
-                    effort,
-                    default_model
-                );
+                };
+                let reasoning_effort = Some(params.reasoning_effort.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty());
+                (thinking, reasoning_effort)
             }
-        }
+            None => entry_thinking_values(&name, flavor, &default_model, entry)?,
+        };
+        check_thinking_effort(
+            &name,
+            flavor,
+            &default_model,
+            thinking,
+            reasoning_effort.as_deref(),
+        )?;
 
         Ok(ProviderConfig {
             // 全部使用 trim 后的规范化字符串，杜绝「校验过、却把带空白原值发出去」的隐患。

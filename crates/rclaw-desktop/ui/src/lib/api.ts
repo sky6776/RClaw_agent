@@ -46,6 +46,8 @@ export interface ChatMeta {
   title: string;
   updated_at: number;
   archived: boolean;
+  /** 是否置顶（chat_pin 写入，置顶排在列表最前；跟着会话同步）。 */
+  pinned?: boolean;
 }
 
 /** 思考强度的一个选项（label 由后端给出：关闭/低/高/最高）。 */
@@ -1207,6 +1209,11 @@ export const api = {
   chatRename: (chatId: string, title: string) =>
     invoke<void>("chat_rename", { chatId, title }),
 
+  /** 置顶 / 取消置顶会话；置顶的会话在侧栏列表最前（pinned 跟着会话同步）。
+   *  行主键必传：本地空占位不可置顶，同键重建时后端拒绝旧确认。 */
+  chatPin: (chatId: string, pinned: boolean, expectedRecordId: number) =>
+    invoke<void>("chat_pin", { chatId, pinned, expectedRecordId }),
+
   /** 导出完整聊天记录为文档（fmt: "md" / "docx" 含图片 / "html" 折叠块+轮次导航
    *  含图片）：后端读全量 transcript 落盘 output/exports/，返回工作区相对路径；
    *  保存/转发走 saveMedia / shareMedia（旧实现返回 Markdown 字符串经前端 Blob
@@ -1858,7 +1865,8 @@ export const PROVIDER_PRESETS: Record<
     label: "智谱 GLM",
     baseUrl: "https://open.bigmodel.cn/api/paas/v4",
     model: "glm-5.3-flash",
-    contextLength: 131072,
+    // 与会话页模型选择器 / rclaw.toml.example 同口径（1M 原生多模态）。
+    contextLength: 1000000,
   },
   deepseek: {
     label: "DeepSeek",

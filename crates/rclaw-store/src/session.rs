@@ -84,6 +84,20 @@ pub fn session_model_key(channel: &str, chat_id: &str) -> String {
     format!("session-model/{channel}/{chat_id}")
 }
 
+/// 会话置顶的 kv 键。与 `session-title/…` 同一模式：在库里才能随会话同步，
+/// 随会话删除 / 全清一并清理。
+pub fn session_pin_key(channel: &str, chat_id: &str) -> String {
+    format!("session-pin/{channel}/{chat_id}")
+}
+
+/// 会话置顶的「显式操作待登记」标记（值 = `{"v":bool,"w":wall,"c":counter,"at":ms}`，
+/// 带动作值与动作发生时的逻辑时钟 / 墙钟）。chat_pin 写入；同步属性基线修复（升级
+/// 场景）消费并清掉——没有它，基线修复会把扫描前刚写的置顶当旧版残留纠正掉。随
+/// 会话删除 / 全清一并清理。
+pub fn session_pin_pending_key(channel: &str, chat_id: &str) -> String {
+    format!("session-pin-pending/{channel}/{chat_id}")
+}
+
 /// artifact 目录的会话键（与 runtime `turn::artifact` 同一规则，单一事实源在此）：
 /// `[A-Za-z0-9._-]` 之外替换成 `_`（防 chat_id 里的路径分隔符逃出目录），取前 46 字符
 /// 后拼 `-` + 完整原始键的 FNV-1a 64 位摘要（16 hex，总长 ≤63）——纯截断会把只差尾部
@@ -763,6 +777,14 @@ impl SessionStore {
         })
     }
 
+    /// 会话列表用的派生标题：首条非摘要、非工具结果的用户文本，截 60 字。
+    /// 与列表快照同一语义（快照内走连接级 [`first_user_title_from_conn`]）。
+    pub fn session_first_user_title(&self, channel: &str, chat_id: &str) -> String {
+        self.db
+            .with(|conn| first_user_title_from_conn(conn, channel, chat_id))
+            .unwrap_or_default()
+    }
+
     // ---------------------------------------------------------------------
     // 会话管理
     // ---------------------------------------------------------------------
@@ -774,19 +796,7 @@ impl SessionStore {
 
     /// 列出会话（`channel = None` 为全部），按 `updated_at` 降序。
     pub fn list_sessions(&self, channel: Option<&str>) -> Result<Vec<SessionSummary>> {
-        self.db.with(|conn| {
-            let sql = "SELECT s.id, s.channel, s.chat_id, s.archived_at, s.created_at, s.updated_at, \
-                       (SELECT count(*) FROM message m WHERE m.session_id = s.id) \
-                       FROM session s WHERE (?1 IS NULL OR s.channel = ?1) \
-                       ORDER BY s.updated_at DESC, s.id DESC";
-            let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map(params![channel], row_to_summary)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
+        self.db.with(|conn| summaries_from_conn(conn, channel))
     }
 
     /// 单个会话的摘要行（按唯一键直查，不扫整张 session 表）。
@@ -1162,13 +1172,14 @@ impl SessionStore {
                 "DELETE FROM tool_call_meta; DELETE FROM file_checkpoint; DELETE FROM message; \
                  DELETE FROM session; DELETE FROM usage_anchor;",
             )?;
-            // 会话全清，会话级 kv（/goal 目标、fork 血缘、标题、会话模型选择）一并删除——否则 /clear 后旧
+            // 会话全清，会话级 kv（/goal 目标、fork 血缘、标题、会话模型选择、置顶）一并删除——否则 /clear 后旧
             // 目标还挂在 kv 里，goal reminder 会把它注进「全新」的会话；血缘行与标题会让
             // 复用 chat_id 的新会话被当成旧分叉 / 顶着旧标题。plan / workflow 等运行时
             // journal 与其 kv 不属会话，保留。
             tx.execute(
                 "DELETE FROM kv WHERE key LIKE 'session-goal/%' OR key LIKE 'session-fork/%' \
-                 OR key LIKE 'session-title/%' OR key LIKE 'session-model/%'",
+                 OR key LIKE 'session-title/%' OR key LIKE 'session-model/%' \
+                 OR key LIKE 'session-pin/%' OR key LIKE 'session-pin-pending/%'",
                 [],
             )?;
             raw::on_clear_all_sessions(tx)
@@ -1682,6 +1693,56 @@ fn session_id(conn: &Connection, channel: &str, chat_id: &str) -> Result<Option<
 }
 
 /// `session` 摘要行的列映射（`id, channel, chat_id, archived_at, created_at, updated_at, count`）。
+/// 派生标题来源（连接级；列表快照与 [`SessionStore::session_first_user_title`] 共用）：
+/// 首条非摘要、非工具结果的用户文本，截 60 字。
+pub(super) fn first_user_title_from_conn(
+    conn: &Connection,
+    channel: &str,
+    chat_id: &str,
+) -> Result<String> {
+    const CONTEXT_SUMMARY_PREFIX: &str = "[CONTEXT COMPACTION";
+    let Some(sid) = session_id(conn, channel, chat_id)? else {
+        return Ok(String::new());
+    };
+    // 与回放/面板历史同一套 JSON 防护（REPLAYABLE_FILTER_SQL）：旧版兼容的字符串
+    // content（`"plain string"`）与手改坏的行都不会让 json_extract 报错——否则一条
+    // 旧消息就能让整个会话列表加载失败。
+    let messages = query_messages(
+        conn,
+        &format!(
+            "SELECT id, data FROM message WHERE session_id = ?1 AND role = 'user'              AND {REPLAYABLE_FILTER_SQL} ORDER BY id LIMIT ?2"
+        ),
+        params![sid, 8_i64],
+    )?;
+    for msg in messages {
+        for block in &msg.content {
+            if let ContentBlock::Text { text } = block {
+                let text = text.trim();
+                if text.is_empty() || text.starts_with(CONTEXT_SUMMARY_PREFIX) {
+                    continue;
+                }
+                return Ok(text.chars().take(60).collect());
+            }
+        }
+    }
+    Ok(String::new())
+}
+
+/// 会话摘要列表（连接级；[`SessionStore::list_sessions`] 与列表快照共用）。
+pub(super) fn summaries_from_conn(
+    conn: &Connection,
+    channel: Option<&str>,
+) -> Result<Vec<SessionSummary>> {
+    let sql = "SELECT s.id, s.channel, s.chat_id, s.archived_at, s.created_at, s.updated_at,                (SELECT count(*) FROM message m WHERE m.session_id = s.id)                FROM session s WHERE (?1 IS NULL OR s.channel = ?1)                ORDER BY s.updated_at DESC, s.id DESC";
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![channel], row_to_summary)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<SessionSummary> {
     Ok(SessionSummary {
         row_id: row.get(0)?,

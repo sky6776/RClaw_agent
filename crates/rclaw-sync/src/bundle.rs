@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 
 use rclaw_store::session::raw;
+use rclaw_store::session::session_pin_key;
 use rclaw_store::session_title_key;
 use rclaw_store::sync_db::{self, SEAL_LOCAL, SEAL_SEALED};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -36,6 +37,9 @@ pub struct BundleHeader {
     pub title: Option<String>,
     #[serde(default)]
     pub archived: bool,
+    /// 会话是否置顶（旧版包没有该字段，反序列化取 false）。
+    #[serde(default)]
+    pub pinned: bool,
     /// 导出时间（Unix 毫秒）。
     #[serde(default)]
     pub exported_at: i64,
@@ -114,6 +118,9 @@ pub fn branch_header(
     let title = sync_db::kv_get(conn, &session_title_key(&session.channel, &session.chat_id))?
         .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
         .and_then(|title| portable::clean_title(&title));
+    let pinned = sync_db::kv_get(conn, &session_pin_key(&session.channel, &session.chat_id))?
+        .and_then(|raw| serde_json::from_str::<bool>(&raw).ok())
+        .unwrap_or(false);
     let fork_of = map::fork_of(conn, session, &session.channel, &session.chat_id)?;
     Ok(BundleHeader {
         rclaw_bundle: BUNDLE_VERSION,
@@ -123,6 +130,7 @@ pub fn branch_header(
         created_at,
         title,
         archived,
+        pinned,
         exported_at: raw::now_millis(),
         device: device.to_string(),
         origin: session.origin.clone(),
@@ -442,6 +450,9 @@ pub fn import_session(env: &Env, text: &str, options: &ImportOptions) -> Result<
                 &serde_json::Value::String(title).to_string(),
             )?;
         }
+        if header.pinned {
+            sync_db::kv_put(tx, &session_pin_key(&channel, &chat_id), "true")?;
+        }
         apply_fork_lineage(tx, &channel, &chat_id, header.fork_of.as_ref())?;
         Ok(Imported {
             session_id,
@@ -658,6 +669,36 @@ mod tests {
         .unwrap();
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].duration_ms, Some(12));
+    }
+
+    #[test]
+    fn pinned_flag_round_trips_through_the_bundle() {
+        // 会话包要把「置顶」一起带走：导出 header.pinned=true，导入端写回 pin kv；
+        // 未置顶会话导出的 header.pinned=false（旧包缺字段也取 false）。
+        let (_ga, a) = store();
+        let (_gb, b) = store();
+        seed(&a, "c-pin");
+        seed(&a, "c-nopin");
+        a.set_session_pin("desktop", "c-pin", true).unwrap();
+
+        let exported = export_session(&env(&a), "desktop", "c-pin").unwrap();
+        let (header, _) = parse_bundle(&exported, BUNDLE_ARTIFACT_MAX).unwrap();
+        assert!(header.pinned, "导出必须带置顶标记");
+        let plain = export_session(&env(&a), "desktop", "c-nopin").unwrap();
+        let (plain_header, _) = parse_bundle(&plain, BUNDLE_ARTIFACT_MAX).unwrap();
+        assert!(!plain_header.pinned);
+
+        import_session(&env(&b), &exported, &ImportOptions::default()).unwrap();
+        assert!(
+            b.session_pin("desktop", "c-pin").unwrap(),
+            "导入端应恢复置顶"
+        );
+        import_session(&env(&b), &plain, &ImportOptions::default()).unwrap();
+        assert!(!b.session_pin("desktop", "c-nopin").unwrap());
+        // 再导出仍然带着置顶（不会在往返中丢失）。
+        let again = export_session(&env(&b), "desktop", "c-pin").unwrap();
+        let (header_b, _) = parse_bundle(&again, BUNDLE_ARTIFACT_MAX).unwrap();
+        assert!(header_b.pinned);
     }
 
     #[test]

@@ -300,10 +300,12 @@ pub(crate) fn delete_session_checked(
     let published =
         session_map_of(ctx, channel, chat_id)?.is_some_and(|session| session.sealed == SEAL_SEALED);
     if !published {
-        return Ok(ctx
-            .env
-            .sessions
-            .delete_session_with_checked(channel, chat_id, mode, expected_row_id)?);
+        return Ok(ctx.env.sessions.delete_session_with_checked(
+            channel,
+            chat_id,
+            mode,
+            expected_row_id,
+        )?);
     }
     let guard = hold_session(ctx, channel, chat_id)?;
     let existed = delete_held_checked(
@@ -357,11 +359,10 @@ fn delete_held_checked(
             ))
         })?;
     }
-    Ok(ctx
-        .env
+    ctx.env
         .sessions
         .delete_session_with_checked(channel, chat_id, mode, expected_row_id)
-        .map_err(SyncError::from)?)
+        .map_err(SyncError::from)
 }
 
 /// `/clear confirm all`（§7.5）：把参与同步、已经发布的会话逐个按「删除」处理——本机留

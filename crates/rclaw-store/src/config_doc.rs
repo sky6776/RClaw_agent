@@ -656,6 +656,32 @@ mod tests {
             .items
             .iter()
             .any(|i| i.path == "llm.providers.zhipu.api_key" && i.secret));
+        // DeepSeek 默认 provider 段未被注释（启动迁移补的就是这条）：可编辑、
+        // 密钥打码、行内说明进文档。
+        let deepseek = doc
+            .sections
+            .iter()
+            .find(|s| s.path == "llm.providers.deepseek")
+            .expect("deepseek provider 段应作为可编辑段收录");
+        assert!(!deepseek.example_only);
+        assert!(deepseek
+            .items
+            .iter()
+            .any(|i| i.path == "llm.providers.deepseek.api_key" && i.secret));
+        assert!(deepseek
+            .items
+            .iter()
+            .any(|i| i.path == "llm.providers.deepseek.model"
+                && i.default_raw == "\"deepseek-flash\""));
+        let ctx_item = deepseek
+            .items
+            .iter()
+            .find(|i| i.key == "context_length")
+            .expect("deepseek.context_length");
+        assert!(
+            ctx_item.doc.iter().any(|l| l.contains("1M")),
+            "context_length 行内说明应进文档"
+        );
         // gbrain env 的密钥键被收录（is_secret 只识别小写 _key 后缀，环境变量风格
         // 的大写 _KEY 不打码——既有面板行为，非本测试约定）。
         let gbrain_env = doc

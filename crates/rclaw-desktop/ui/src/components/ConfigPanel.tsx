@@ -30,20 +30,37 @@ function baselineOf(item: ConfigItem): string {
   return d;
 }
 
+/** 待保存值：未显式配置的键只要有草稿就提交（哪怕值等于示例值）；已配置的键与
+ *  现值不同才提交。高亮、计数、提交共用这一份判定。 */
+function pendingValue(
+  item: ConfigItem,
+  drafts: Record<string, string>,
+): string | null {
+  const d = drafts[item.path];
+  if (d === undefined) return null;
+  if (item.current === null) return d;
+  return d === baselineOf(item) ? null : d;
+}
+
 function ItemRow({
   item,
   draft,
+  pending,
   onChange,
+  onReset,
   picker,
 }: {
   item: ConfigItem;
   draft: string;
+  /** 该项是否有待保存的改动（与计数/提交同一判定）。 */
+  pending: boolean;
   onChange: (value: string) => void;
+  /** 还原 = 丢弃草稿（回到文件现值 / 未配置时的示例展示）。 */
+  onReset: () => void;
   /** wxbot 白名单点选入口（仅 allow_groups / allow_from 两项非空）。 */
   picker?: { kind: PickerKind; apiBase: string; apiToken: string };
 }) {
-  const baseline = baselineOf(item);
-  const dirty = draft !== baseline;
+  const dirty = pending;
   const options = item.options;
   const [pickerOpen, setPickerOpen] = useState(false);
   const input =
@@ -103,8 +120,8 @@ function ItemRow({
           </div>
           <div className="mt-0.5 text-[10px] text-gray-600">
             {item.current === null ? (
-              <span title="未在 rclaw.toml 中显式配置，当前生效的是默认值">
-                未配置 · 默认 {item.default_raw}
+              <span title="未在 rclaw.toml 中显式配置；这里显示示例值，实际生效值可能是继承值或代码默认">
+                未配置 · 示例 {item.default_raw}
               </span>
             ) : (
               <span>已配置</span>
@@ -118,7 +135,13 @@ function ItemRow({
               <div>
                 <button
                   onClick={() => setPickerOpen(true)}
-                  className="rounded-md border border-[#2a2f3a] px-2 py-1 text-[10px] text-indigo-300 transition hover:border-indigo-500/50 hover:text-indigo-200"
+                  disabled={!picker.apiBase || !picker.apiToken}
+                  title={
+                    !picker.apiBase || !picker.apiToken
+                      ? "先在下方填写 wxbot.api_base 与 api_token（未配置时不能连接 WCX）"
+                      : undefined
+                  }
+                  className="rounded-md border border-[#2a2f3a] px-2 py-1 text-[10px] text-indigo-300 transition hover:border-indigo-500/50 hover:text-indigo-200 disabled:cursor-not-allowed disabled:border-[#252a33] disabled:text-gray-600"
                 >
                   {picker.kind === "groups" ? "从 WCX 选择群" : "从 WCX 选择联系人"}
                 </button>
@@ -141,22 +164,30 @@ function ItemRow({
             </p>
           )}
         </div>
-        {dirty && (
+        {dirty ? (
           <button
-            onClick={() => onChange(baseline)}
+            onClick={onReset}
             title="还原此项"
             className="shrink-0 rounded px-1 text-[10px] text-gray-500 transition hover:text-gray-300"
           >
             还原
           </button>
-        )}
+        ) : item.current === null ? (
+          <button
+            onClick={() => onChange(baselineOf(item))}
+            title="把示例值显式写入配置"
+            className="shrink-0 rounded px-1 text-[10px] text-gray-500 transition hover:text-gray-300"
+          >
+            采用示例
+          </button>
+        ) : null}
       </div>
     </div>
   );
 }
 
 /** wxbot 白名单两项的点选入口：仅 [wxbot] 段的 allow_groups / allow_from 挂 picker，
- *  连接参数（api_base / api_token）取「草稿 ?? 基线」——查询即用表单当前值。 */
+ *  连接参数取「草稿 ?? 当前值」——只认真实配置，示例占位值不能拿去请求。 */
 function wxbotPickerOf(
   section: ConfigSection,
   item: ConfigItem,
@@ -171,7 +202,8 @@ function wxbotPickerOf(
   if (!kind) return undefined;
   const conn = (path: string): string => {
     const it = section.items.find((i) => i.path === path);
-    return it ? (drafts[path] ?? baselineOf(it)) : "";
+    if (!it) return "";
+    return drafts[path] ?? it.current ?? "";
   };
   return { kind, apiBase: conn("wxbot.api_base"), apiToken: conn("wxbot.api_token") };
 }
@@ -421,11 +453,13 @@ function SectionCard({
   section,
   drafts,
   onDraft,
+  onResetDraft,
   defaultOpen,
 }: {
   section: ConfigSection;
   drafts: Record<string, string>;
   onDraft: (path: string, kind: string, value: string) => void;
+  onResetDraft: (path: string) => void;
   defaultOpen: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
@@ -466,7 +500,17 @@ function SectionCard({
                   key={item.path}
                   item={item}
                   draft={drafts[item.path] ?? baselineOf(item)}
-                  onChange={(v) => onDraft(item.path, item.kind, v)}
+                  pending={pendingValue(item, drafts) !== null}
+                  onChange={(v) => {
+                    // 已配置项改回原值 = 没有改动：删草稿，避免外部刷新后
+                    // 旧的无变化草稿突然变成「待保存」覆盖别人的修改。
+                    if (item.current !== null && v === baselineOf(item)) {
+                      onResetDraft(item.path);
+                    } else {
+                      onDraft(item.path, item.kind, v);
+                    }
+                  }}
+                  onReset={() => onResetDraft(item.path)}
                   picker={wxbotPickerOf(section, item, drafts)}
                 />
               ))}
@@ -633,13 +677,21 @@ export default function ConfigPanel({
       state
         ? state.doc.sections
             .flatMap((sec) => sec.items)
-            .filter((it) => (drafts[it.path] ?? baselineOf(it)) !== baselineOf(it)).length
+            .filter((it) => pendingValue(it, drafts) !== null).length
         : 0,
     [state, drafts],
   );
 
   const onDraft = useCallback((path: string, _kind: string, value: string) => {
     setDrafts((prev) => ({ ...prev, [path]: value }));
+  }, []);
+
+  const onResetDraft = useCallback((path: string) => {
+    setDrafts((prev) => {
+      const next = { ...prev };
+      delete next[path];
+      return next;
+    });
   }, []);
 
   const save = useCallback(async () => {
@@ -650,11 +702,10 @@ export default function ConfigPanel({
     }
     const edits: ConfigEdit[] = state.doc.sections
       .flatMap((sec) => sec.items)
-      .filter((it) => {
-        const d = drafts[it.path];
-        return d !== undefined && d !== baselineOf(it);
-      })
-      .map((it) => ({ path: it.path, kind: it.kind, value: drafts[it.path] }));
+      .flatMap((it) => {
+        const value = pendingValue(it, drafts);
+        return value === null ? [] : [{ path: it.path, kind: it.kind, value }];
+      });
     setSaving(true);
     setError(null);
     setReceipt(null);
@@ -939,6 +990,7 @@ export default function ConfigPanel({
               section={sec}
               drafts={drafts}
               onDraft={onDraft}
+              onResetDraft={onResetDraft}
               defaultOpen={!sec.example_only}
             />
           ))}

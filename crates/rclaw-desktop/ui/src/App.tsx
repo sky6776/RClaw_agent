@@ -170,6 +170,20 @@ const THEME_IDS: ThemeId[] = THEMES.map((t) => t.id);
 const CHAT_MENU_ITEM =
   "block w-full px-3 py-1.5 text-left text-xs text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100";
 
+/** 「下一个会话」按最近修改优先（平局行主键新者优先），与侧栏的置顶排序无关——
+ *  启动定位 / 归档与删除后的自动切换共用，避免旧的置顶会话抢先被打开。 */
+const mostRecentChat = (list: ChatMeta[]) =>
+  list.reduce<ChatMeta | null>((best, c) => {
+    if (
+      !best ||
+      c.updated_at > best.updated_at ||
+      (c.updated_at === best.updated_at && (c.record_id ?? -1) > (best.record_id ?? -1))
+    ) {
+      return c;
+    }
+    return best;
+  }, null);
+
 // 侧栏 / 右侧面板拖宽的夹取范围（px）。默认值对齐原 w-56 / w-72。
 const LEFT_WIDTH_MIN = 160;
 const LEFT_WIDTH_MAX = 480;
@@ -710,7 +724,11 @@ ${event.payload.command}
           c.chat_id === activeIdRef.current &&
           localChatIds.current.has(c.chat_id),
       );
-      const next = [...locals, ...backend].sort((a, b) => b.updated_at - a.updated_at);
+      // 置顶优先，其余按最后修改时间倒序（本地占位永远是当前会话，参与同一排序）。
+      const next = [...locals, ...backend].sort(
+        (a, b) =>
+          (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.updated_at - a.updated_at,
+      );
       chatsRef.current = next;
       setChats(next);
       return next;
@@ -1349,7 +1367,10 @@ ${event.payload.command}
     void refreshChats().then(() => {
       setChats((list) => {
         if (!list.some((c) => c.chat_id === activeId) && list.length > 0) {
-          void openChat(list[0].chat_id);
+          // 「最近一个」与侧栏的置顶优先排序无关——启动不该因为某个旧会话被
+          // 置顶而打开它（见 mostRecentChat）。
+          const latest = mostRecentChat(list);
+          if (latest) void openChat(latest.chat_id);
         } else if (!restoredChats.current.has(activeId)) {
           // 初始定位到最近会话；列表为空（全新库）也要初始化默认会话——
           // 否则它的首批消息永远拿不到游标与 fork 锚点。
@@ -1574,7 +1595,7 @@ ${event.payload.command}
       await refreshChats();
           if (chatId === activeIdRef.current) {
             setChats((list) => {
-              const next = list.find((c) => !c.archived);
+              const next = mostRecentChat(list.filter((c) => !c.archived));
               if (next) {
                 void openChat(next.chat_id);
               } else {
@@ -1665,8 +1686,8 @@ ${event.payload.command}
             // 被删会话的草稿不能回存/带入下一条会话。
             chatDraftRef.current = "";
             setChatDraft("");
-            const next = chatsRef.current.find(
-              (c) => !c.archived && c.chat_id !== chatId,
+            const next = mostRecentChat(
+              chatsRef.current.filter((c) => !c.archived && c.chat_id !== chatId),
             );
             if (next) {
               void openChat(next.chat_id);
@@ -1713,7 +1734,9 @@ ${event.payload.command}
       // 远端删除当前会话：草稿随记录失效，不能回存或带入下一条。
       chatDraftRef.current = "";
       setChatDraft("");
-      const next = chatsRef.current.find((c) => !c.archived && c.chat_id !== chatId);
+      const next = mostRecentChat(
+        chatsRef.current.filter((c) => !c.archived && c.chat_id !== chatId),
+      );
       if (next) {
         // 后台失效切换：保持设置/活动前景与文件编辑草稿不动，只换底层会话。
         void openChat(next.chat_id, { keepForeground: true });
@@ -3491,11 +3514,12 @@ ${event.payload.command}
           </div>
         </div>
       )}
-      {/* 会话右键菜单（重命名 / 刷新 / 导出 / 归档 / 删除）。 */}
+      {/* 会话右键菜单（置顶 / 重命名 / 刷新 / 导出 / 归档 / 删除）。视口过矮时
+          菜单内部滚动（定位时也夹了上下界，这里只是极端情况的兜底）。 */}
       {chatMenu && (
         <div
           data-chat-menu
-          className="fixed z-50 min-w-40 rounded-lg border border-[#2a2f3a] bg-[#141821] py-1 shadow-xl"
+          className="fixed z-50 min-w-40 max-h-[calc(100dvh-8px)] overflow-y-auto rounded-lg border border-[#2a2f3a] bg-[#141821] py-1 shadow-xl"
           style={{ left: chatMenu.x, top: chatMenu.y }}
         >
           <button
@@ -3508,6 +3532,31 @@ ${event.payload.command}
           >
             重命名
           </button>
+          {/* 置顶：本地空占位（还没有落库记录）不给这一项。 */}
+          {chatMenu.recordId !== undefined && (
+            <button
+              className={CHAT_MENU_ITEM}
+              onClick={() => {
+                const m = chatMenu;
+                const pinned =
+                  chats.find((c) => c.chat_id === m.chatId)?.pinned ?? false;
+                setChatMenu(null);
+                void (async () => {
+                  try {
+                    await api.chatPin(m.chatId, !pinned, m.recordId!);
+                  } catch (e) {
+                    setErrorToast(String(e));
+                    return;
+                  }
+                  await refreshChats();
+                })();
+              }}
+            >
+              {chats.find((c) => c.chat_id === chatMenu.chatId)?.pinned
+                ? "取消置顶"
+                : "置顶"}
+            </button>
+          )}
           <button
             className={CHAT_MENU_ITEM}
             onClick={() => {

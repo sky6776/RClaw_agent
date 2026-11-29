@@ -94,8 +94,14 @@ fn validate(p: &WizardParams) -> Result<(), String> {
 
 /// 渲染初始 `rclaw.toml`。只写 `deny_unknown_fields` 允许的真实字段；
 /// 自进化开关写显式值（不依赖编译期默认，避免与 CLI 的行为分叉）。
+///
+/// provider 条目显式写 `max_tokens`：输出上限必须小于模型窗口（`context_length`
+/// 是含提示词的总窗口），按窗口派生（`safe_output_for_window`，与启动/导入修复
+/// 同源）。不写的话会继承全局 128000——custom 预设默认窗口就是 128000，顶满窗口
+/// 的配置过不了启动校验，首次配置将无法完成。
 fn render_template(p: &WizardParams) -> String {
     let auto_evolve = if p.auto_evolve { "true" } else { "false" };
+    let provider_max_tokens = rclaw_cli::config::safe_output_for_window(p.context_length);
     format!(
         r#"# RClaw 桌面版 · 首运行向导生成
 # 完整可配置项参考仓库根目录的 rclaw.toml.example。
@@ -115,8 +121,9 @@ console = false
 [llm]
 provider = "{provider}"
 # 不写则默认 4096：推理模型的思考 token 也计入输出上限，4096 会导致
-# turn 频繁以 finish_reason=length 异常中断。128000 为 GLM Coding Plan 实测值。
-max_tokens = 128000
+# turn 频繁以 finish_reason=length 异常中断。按模型窗口一半派生（封顶 128000），
+# 写在全局让条目继承——条目级上限会压过面板里改的全局值。
+max_tokens = {provider_max_tokens}
 
 [[llm.providers]]
 name = "{provider}"
@@ -131,6 +138,7 @@ context_length = {context_length}
         model = p.model.trim(),
         api_key = p.api_key.trim(),
         context_length = p.context_length,
+        provider_max_tokens = provider_max_tokens,
     )
 }
 
@@ -202,13 +210,58 @@ mod tests {
         assert_eq!(entry.api_key.as_deref(), Some("sk-test-123"));
         assert_eq!(entry.context_length, 131_072);
         assert_eq!(
-            cfg.llm.max_tokens, 128_000,
-            "向导应显式写 max_tokens（默认 4096 会被推理模型思考打爆）"
+            cfg.llm.max_tokens, 65_536,
+            "向导按窗口一半派生全局 max_tokens（131072 窗口 → 65536）"
         );
         assert!(cfg.agent.session_compression, "会话自动压缩应默认显式开启");
         assert!(cfg.agent.auto_memory, "自进化记忆应默认开启");
         assert!(cfg.agent.auto_evolve, "自进化应默认开启");
         assert!(cfg.agent.skill_curator, "技能 curator 应默认开启");
+    }
+
+    /// 输出上限必须小于模型窗口（启动校验会拒绝顶满窗口的 provider）。三个预设各自
+    /// 的窗口都要能完成首次配置：写盘 → 启动装配入口读回 → 构造 provider 全程通过。
+    #[test]
+    fn every_preset_window_passes_startup_validation() {
+        for (provider, base_url, model, context_length, expected) in [
+            // 1M 窗口：按窗口一半派生后封顶 128000（与旧模板一致）。
+            (
+                "zhipu",
+                "https://open.bigmodel.cn/api/paas/v4",
+                "glm-5.3-flash",
+                1_000_000u64,
+                128_000u32,
+            ),
+            (
+                "deepseek",
+                "https://api.deepseek.com/v1",
+                "deepseek-flash",
+                1_048_576,
+                128_000,
+            ),
+            // custom 默认窗口 128000：继承全局 128000 会顶满窗口，必须显式派生。
+            ("custom", "https://example.com/v1", "m", 128_000, 64_000),
+            // 窗口未声明：保守值，不让全局 128000 顶满未知窗口。
+            ("custom", "https://example.com/v1", "m", 0, 32_768),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut p = params();
+            p.provider = provider.into();
+            p.base_url = base_url.into();
+            p.model = model.into();
+            p.context_length = context_length;
+            let path = write_config(dir.path(), &p).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&format!("max_tokens = {expected}")), "{text}");
+            assert_eq!(
+                text.matches("max_tokens =").count(),
+                1,
+                "派生上限只写全局一处（条目继承），否则面板改全局不生效: {text}"
+            );
+            let cfg = Config::load_from_dir_for_startup(dir.path()).unwrap();
+            let built = cfg.build_provider_config().unwrap();
+            assert_eq!(built.max_tokens, expected, "provider「{provider}");
+        }
     }
 
     #[test]
