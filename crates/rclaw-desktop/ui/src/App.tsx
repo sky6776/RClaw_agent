@@ -54,6 +54,13 @@ import SyncPanel from "./components/SyncPanel";
 import { SyncConfirm, SyncMarkTags } from "./components/SyncBits";
 import { SyncChatBar, useSyncAttachmentLoader } from "./components/SyncAttachments";
 import { syncTitle } from "./lib/syncUi";
+import {
+  isCancelCommand,
+  menuIdentityStillValid,
+  nextPlaceholderSnapshot,
+  resolveRequestRenameWasLocal,
+  shouldAutoRetryPlaceholderRename,
+} from "./lib/renameLogic";
 import ConfigPanel from "./components/ConfigPanel";
 import TaskOverviewPanel from "./components/TaskOverviewPanel";
 import TaskPanel from "./components/TaskPanel";
@@ -161,6 +168,17 @@ function readStoredChatFont(): number {
     return raw === null ? CHAT_FONT_DEFAULT : clampChatFont(Number.parseInt(raw, 10));
   } catch {
     return CHAT_FONT_DEFAULT;
+  }
+}
+
+/** 长会话名滚动显示：界面偏好，存 localStorage（"0" = 关闭；缺省开启）。 */
+const TITLE_SCROLL_KEY = "rclaw_title_scroll";
+
+function readStoredTitleScroll(): boolean {
+  try {
+    return localStorage.getItem(TITLE_SCROLL_KEY) !== "0";
+  } catch {
+    return true;
   }
 }
 
@@ -563,6 +581,15 @@ ${event.payload.command}
       return clamped;
     });
   }, []);
+  const [titleScroll, setTitleScroll] = useState(readStoredTitleScroll);
+  const applyTitleScroll = useCallback((next: boolean) => {
+    setTitleScroll(next);
+    try {
+      localStorage.setItem(TITLE_SCROLL_KEY, next ? "1" : "0");
+    } catch {
+      // 存不下不影响本次切换。
+    }
+  }, []);
   // 侧栏收放（图标栏）与右侧任务面板开关：界面偏好，存 localStorage。
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => localStorage.getItem("rclaw_sidebar") === "collapsed",
@@ -620,9 +647,15 @@ ${event.payload.command}
       const room = rooms.find((r) => r.id === roomId);
       if (room) return room.name;
     }
-    if (activeId.startsWith("bot-")) return `@${activeId.slice(4)}`;
+    // 先取会话列表里的标题：bot 会话也可能被用户重命名，页头不该永远只显示 @名字。
+    // 占位会话（record_id 为空）的「新对话」不是用户起的名字，回退到 @名字；但占位被
+    // 重命名后（本地标题非默认）要显示自定义名。已落库的会话即使标题恰好是「新对话」
+    // 也尊重它。
     const chat = chats.find((c) => c.chat_id === activeId);
-    if (chat?.title) return chat.title;
+    if (chat?.title && (chat.record_id !== undefined || chat.title !== "新对话")) {
+      return chat.title;
+    }
+    if (activeId.startsWith("bot-")) return `@${activeId.slice(4)}`;
     if (!activeId) return "RClaw";
     return "新对话";
   })();
@@ -651,6 +684,13 @@ ${event.payload.command}
   const snapshotTokens = useRef<Record<string, number>>({});
   // 本地新建、后端尚未确认的会话 id（「+」路径）：其占位标题可被首条消息更新。
   const localChatIds = useRef<Set<string>>(new Set());
+  /** 占位会话（未落库）重命名后的**显式**标题：同步 ref，列表回读按它合并，避免在途回读
+   *  用旧 `chatsRef` 复制占位行时把刚改的标题覆盖回去。
+   *  - `string`：用户自定义标题（发首条消息不派生覆盖，即使叫「新对话」）；
+   *  - `null`：用户清空过标题（恢复派生名，首条消息可派生）；
+   *  - 缺省：从未重命名。
+   *  后端确认该会话后清掉。 */
+  const localTitles = useRef<Record<string, string | null>>({});
   /** 会话记录代次：删除/远端失效/重建（导入、恢复、列表里重新出现）时推进。
    *  确认框和快照请求都带捕获的代次，旧请求不得落到同键的新记录上。 */
   const chatEpoch = useRef<Record<string, number>>({});
@@ -671,6 +711,11 @@ ${event.payload.command}
     delete snapshotTokens.current[chatId];
     delete draftByChat.current[chatId];
     chatEpochLiveRef.current[chatId] = (chatEpochLiveRef.current[chatId] ?? 0) + 1;
+    // 打开中的菜单属于旧记录：即使 record id 未变（删除后重现），旧确认与旧占位快照也作废。
+    setChatMenu((prev) => (prev && prev.chatId === chatId ? null : prev));
+    // 新记录不能继承旧记录的本地占位标题 / 占位快照。
+    delete localTitles.current[chatId];
+    delete renameWasLocal.current[chatId];
     if (activeIdRef.current === chatId) setActiveRecordNonce((n) => n + 1);
     setEntriesByChat((prev) => {
       if (!(chatId in prev)) return prev;
@@ -688,7 +733,10 @@ ${event.payload.command}
     const run = refreshQueue.current.then(async () => {
       const backend = await api.chatList();
       // 后端已确认的会话不再是本地占位（标题此后以服务端为准）。
-      backend.forEach((c) => localChatIds.current.delete(c.chat_id));
+      backend.forEach((c) => {
+        localChatIds.current.delete(c.chat_id);
+        delete localTitles.current[c.chat_id];
+      });
       // 同键重建检测：曾经消失又出现，或 record_id 直接变化，都推进代次。
       const ids = new Set(backend.map((c) => c.chat_id));
       const prev = chatsRef.current;
@@ -717,13 +765,20 @@ ${event.payload.command}
       for (const id of ids) seenChatIds.current.add(id);
       // 后端只列出已有消息记录的会话；本地刚新建、尚未发首条消息的会话还没有记录，
       // 直接整体替换会让空新会话从侧栏消失——只保留仍是当前会话的本地占位。
-      const locals = prev.filter(
-        (c) =>
-          !ids.has(c.chat_id) &&
-          !c.archived &&
-          c.chat_id === activeIdRef.current &&
-          localChatIds.current.has(c.chat_id),
-      );
+      const locals = prev
+        .filter(
+          (c) =>
+            !ids.has(c.chat_id) &&
+            !c.archived &&
+            c.chat_id === activeIdRef.current &&
+            localChatIds.current.has(c.chat_id),
+        )
+        // 占位会话的**显式**标题以本地记账为准：在途回读比 React 提交先返回时，`prev`
+        // 里还是旧标题，直接用会把用户刚改的名字覆盖回去。`null` 标记（用户清空）不覆盖。
+        .map((c) => {
+          const local = localTitles.current[c.chat_id];
+          return typeof local === "string" ? { ...c, title: local } : c;
+        });
       // 置顶优先，其余按最后修改时间倒序（本地占位永远是当前会话，参与同一排序）。
       const next = [...locals, ...backend].sort(
         (a, b) =>
@@ -1207,6 +1262,9 @@ ${event.payload.command}
         void resyncChat(payload.chat_id);
         // 刷新列表，让新会话（bot 收件箱、首次对话）与派生标题及时出现在侧栏。
         void refreshChats();
+        // 命令（/compact 等）与普通 turn 收尾都可能改变上下文占用：当前会话立即补
+        // 一次估算，不用等 5s 轮询——否则 /compact 成功后环形图标最多再挂 5s 旧值。
+        if (payload.chat_id === activeIdRef.current) usageRefreshRef.current?.();
       }
     });
     const unTools = api.onToolCalls(handleToolCalls);
@@ -1385,9 +1443,54 @@ ${event.payload.command}
 
   const busyFor = (chatId: string) => busyByChat[chatId] ?? false;
 
+  /** 已追加到界面、但还在等改名队列结算的待投递消息。停止（/cancel）时先撤销它们：
+   *  此时后端还没有这条 turn，不撤销的话等待结束后仍会发出去。 */
+  const pendingSends = useRef<Set<{ chatId: string; cancelled: boolean }>>(new Set());
+  /** 每会话的发送序号：迟到的失败回执只能收拾**它自己**那一条（不能清掉之后新发送的
+   *  忙碌态 / 工具结算）。 */
+  const sendSeq = useRef<Record<string, number>>({});
+
+  /** 撤销某会话的在途待投递并请后端取消当前 turn（停止按钮与 typed `/cancel` 共用）。 */
+  const cancelChat = useCallback((chatId: string) => {
+    // 还在等改名队列结算、尚未投递的消息：后端此刻还没有这条 turn，/cancel 管不到它，
+    // 必须先在本地撤销（等结算后不会再调用 api.send）。
+    pendingSends.current.forEach((pending) => {
+      if (pending.chatId === chatId) pending.cancelled = true;
+    });
+    void api.cancel(chatId).catch(() => {
+      // 取消确认会以 bus 消息回来；这里静默。
+    });
+  }, []);
+
+  /** 把一条发送中的用户消息标记为失败并撤掉忙碌态（发送异常 / 停止 / 记录换代共用）。 */
+  const failPendingSend = useCallback(
+    (chatId: string, entryId: number, note: string, seq: number) => {
+      appendEntries(chatId, [{ role: "assistant", content: note }]);
+      setEntriesByChat((prev) => ({
+        ...prev,
+        [chatId]: (prev[chatId] ?? []).map((existing) =>
+          existing.id === entryId ? { ...existing, sendFailed: true } : existing,
+        ),
+      }));
+      // 只有「最新一次发送」失败才撤忙碌态 / 结算工具：停止旧发送后用户可能已经发了新的，
+      // 旧回执不能把新任务的停止按钮与队列出队状态一起清掉。
+      if ((sendSeq.current[chatId] ?? 0) === seq) {
+        setBusyByChat((prev) => ({ ...prev, [chatId]: false }));
+        settleRunningTools(chatId);
+      }
+    },
+    [appendEntries, settleRunningTools],
+  );
+
   /** 向指定会话发送消息（排队投递也走它——收尾时用户可能在别的会话/页面）。 */
   const sendTo = useCallback(
     (chatId: string, content: string) => {
+      // typed `/cancel`（精确匹配）等价于点停止：撤销该会话的在途待投递 + 请后端取消
+      // 当前 turn，不走消息投递。`/cancellation` 之类的正文不算。
+      if (isCancelCommand(content)) {
+        cancelChat(chatId);
+        return;
+      }
       const userEntry: Entry = { id: next_entry_id++, role: "user", content };
       appendEntries(chatId, [userEntry]);
       setBusyByChat((prev) => ({ ...prev, [chatId]: true }));
@@ -1410,7 +1513,9 @@ ${event.payload.command}
         if (!localChatIds.current.has(chatId)) {
           return prev;
         }
-        // 仅更新仍是「新对话」占位标题的条目：用户已重命名的不覆盖，
+        // 用户**显式**重命名过（localTitles 是 string，哪怕是「新对话」三个字）就不覆盖；
+        // 只有从未改名（缺省）或清空过（null，恢复派生）时才用首条消息派生。
+        if (typeof localTitles.current[chatId] === "string") return prev;
         // 后续消息也不改写首条消息派生的标题（与后端「首条消息派生」同规则）。
         return prev.map((c) =>
           c.chat_id === chatId && c.title === "新对话"
@@ -1418,22 +1523,76 @@ ${event.payload.command}
             : c,
         );
       });
-      void api.send(chatId, content).catch((e) => {
-        appendEntries(chatId, [{ role: "assistant", content: `发送失败：${String(e)}` }]);
-        // 标记这条用户消息发送失败（未落库）：fork 锚点解析不得把它配到前面同文
-        // 的旧消息上——空闲也不证明它已持久化。
-        setEntriesByChat((prev) => ({
-          ...prev,
-          [chatId]: (prev[chatId] ?? []).map((existing) =>
-            existing.id === userEntry.id ? { ...existing, sendFailed: true } : existing,
-          ),
-        }));
-        setBusyByChat((prev) => ({ ...prev, [chatId]: false }));
-        settleRunningTools(chatId);
-      });
+      // 空会话的首条消息会创建会话行；若同一会话还有在途的重命名写入，先等它结算——
+      // 否则「创建会话行」抢在「写标题 kv」之前，会让标题写入误判身份冲突（会话记录已变化）。
+      // 循环到「此刻」仍无在途改名：提交等待后用户可能又发起了一次改名。
+      const pending = { chatId, cancelled: false };
+      pendingSends.current.add(pending);
+      const seq = (sendSeq.current[chatId] = (sendSeq.current[chatId] ?? 0) + 1);
+      // 提交时的记录身份与代次：等待期间会话被删除/重建（同步合并）就不能再往旧身份投递。
+      const epochAtSend = chatEpochLiveRef.current[chatId] ?? 0;
+      const expectedRecordId = chatsRef.current.find(
+        (c) => c.chat_id === chatId,
+      )?.record_id;
+      void (async () => {
+        try {
+          for (
+            let tail = renameQueues.current.get(chatId);
+            tail;
+            tail = renameQueues.current.get(chatId)
+          ) {
+            await tail.catch(() => {});
+          }
+          if (pending.cancelled) {
+            failPendingSend(
+              chatId,
+              userEntry.id,
+              "已停止：这条消息尚未发送。",
+              seq,
+            );
+            return;
+          }
+          if ((chatEpochLiveRef.current[chatId] ?? 0) !== epochAtSend) {
+            failPendingSend(
+              chatId,
+              userEntry.id,
+              "发送已取消：会话记录已变化（消息未发送），请重新发送。",
+              seq,
+            );
+            return;
+          }
+          // 改名已结算：按最终三态补算占位标题——「清空自定义标题后立刻首发」时，
+          // 提交那一刻看到的还是旧显式标题，派生要等这里才做。
+          if (
+            localChatIds.current.has(chatId) &&
+            typeof localTitles.current[chatId] !== "string"
+          ) {
+            setChats((prev) =>
+              prev.map((c) =>
+                c.chat_id === chatId && c.title === "新对话"
+                  ? { ...c, title: deriveLocalTitle(content), updated_at: Date.now() }
+                  : c,
+              ),
+            );
+          }
+          await api.send(chatId, content, expectedRecordId);
+        } catch (e) {
+          // 标记这条用户消息发送失败（未落库）：fork 锚点解析不得把它配到前面同文
+          // 的旧消息上——空闲也不证明它已持久化。
+          const message = String(e);
+          const note = message.includes("已取消")
+            ? "已停止：这条消息未发送。"
+            : message.includes("会话记录已变化")
+              ? "发送已取消：会话记录已变化（消息未发送），请重新发送。"
+              : `发送失败：${message}`;
+          failPendingSend(chatId, userEntry.id, note, seq);
+        } finally {
+          pendingSends.current.delete(pending);
+        }
+      })();
       void refreshChats();
     },
-    [appendEntries, refreshChats, settleRunningTools],
+    [appendEntries, cancelChat, failPendingSend, refreshChats, settleRunningTools],
   );
 
   const handleSend = useCallback(
@@ -1471,10 +1630,8 @@ ${event.payload.command}
   }, [queueByChat, busyByChat, removeQueued, sendTo]);
 
   const handleCancel = useCallback(() => {
-    void api.cancel(activeId).catch(() => {
-      // 取消确认会以 bus 消息回来；这里静默。
-    });
-  }, [activeId]);
+    cancelChat(activeId);
+  }, [activeId, cancelChat]);
 
   // ---- PlanRun 流程步骤 / todo（第十二轮 · zcode 同款）----
   // plan_status 轮询：有未收尾计划或任一会话忙碌时 2.5s 高频，否则 12s 低频
@@ -1993,37 +2150,226 @@ ${event.payload.command}
     api.openHomeDir().catch((e) => setErrorToast(String(e)));
   };
 
-  // 会话重命名（双击 / 右键菜单的「重命名」触发行内编辑）：Enter 或失焦提交，Esc 取消；
-  // 空标题提交 = 恢复自动派生标题（首条用户消息截断）。
-  // cancelRef 挡住 Esc 卸载 input 时误触发的 onBlur 提交（blur 闭包里的状态是旧的）。
-  const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [renameDraft, setRenameDraft] = useState("");
-  const renameCancelled = useRef(false);
-  const startRename = useCallback((chatId: string, current: string) => {
-    renameCancelled.current = false;
-    setRenamingId(chatId);
-    setRenameDraft(current);
+  // 会话重命名：双击进入行内编辑由 Sidebar 自己持有。右键 / 长按菜单的「重命名」
+  // 在 App 层渲染，只能发一个「请求」给 Sidebar 去进入那一行的编辑态——之前 App
+  // 另存了一份 renamingId/renameDraft，但 Sidebar 从不读它，菜单点了没有任何反应。
+  const [renameRequest, setRenameRequest] = useState<{
+    chatId: string;
+    title: string;
+    /** 打开菜单时那一行的记录主键：提交时带回后端做同事务校验。 */
+    recordId?: number;
+    /** 重试时原样恢复的草稿（可为空串）。 */
+    draft?: string;
+    /** 入队时的编辑代次：消费前代次若已被更新的编辑推进，这次请求作废。 */
+    token: number;
+    /** 入队（菜单打开 / retry 重放）那一刻该 chat 是否本地占位：快照要用它，
+     *  effect 消费时再读 `localChatIds` 可能已被列表刷新清掉。 */
+    wasLocal: boolean;
+    nonce: number;
+  } | null>(null);
+  // 跨挂载的「编辑代次」：抽屉关闭会卸载 Sidebar，本地 seq 管不住旧实例的 retry。
+  // 任何一次编辑开始都推进代次；retry 只有在代次未变（没有更新的一次编辑）时才重放。
+  // ref 供回调即时判断，state 供渲染过滤「已排队的旧请求」。
+  /** 每次编辑开始时该 chat 是否本地占位：失败重试的条件快照（`localChatIds` 会被
+   *  列表刷新清掉，失败时再读会得到 false）。 */
+  const renameWasLocal = useRef<Record<string, boolean>>({});
+  const renameEditEpoch = useRef(0);
+  const [renameEpoch, setRenameEpoch] = useState(0);
+  const bumpRenameEdit = useCallback(() => {
+    const next = renameEditEpoch.current + 1;
+    renameEditEpoch.current = next;
+    setRenameEpoch(next);
+    return next;
   }, []);
-  const commitRename = useCallback(async () => {
-    if (renameCancelled.current) {
-      renameCancelled.current = false;
-      return;
-    }
-    const chatId = renamingId;
-    if (!chatId) return;
-    const title = renameDraft.trim().slice(0, 120);
-    setRenamingId(null);
-    // 乐观更新本地标题，失败时经 refreshChats 以服务端为准纠正。
-    setChats((prev) =>
-      prev.map((c) => (c.chat_id === chatId ? { ...c, title: title || c.title } : c)),
+  const beginRenameEdit = useCallback(
+    (chatId?: string, isRetry = false, wasLocal?: boolean) => {
+      if (chatId) {
+        // 编辑开始时捕获「是否本地占位」：提交前列表刷新可能把 localChatIds 清掉，
+        // 失败时再读会漏掉「占位首建后改名」的重试机会。菜单/fallback 传请求入队时的
+        // 快照；双击没传就实时算（同步进入编辑，不存在刷新窗口）。retry 重入沿用既有
+        // 快照；缺失（已被 bumpChatEpoch 清掉）视为不可证明 → 不自动重试。
+        renameWasLocal.current[chatId] = nextPlaceholderSnapshot(
+          renameWasLocal.current[chatId],
+          isRetry,
+          wasLocal ?? localChatIds.current.has(chatId),
+        );
+      }
+      return bumpRenameEdit();
+    },
+    [bumpRenameEdit],
+  );
+  // 只结束「当前这一次」编辑：旧编辑的迟到回执不能推进代次（否则会把新编辑的 retry
+  // 资格也作废）。
+  const endRenameEdit = useCallback(
+    (token: number) => {
+      if (token === renameEditEpoch.current) bumpRenameEdit();
+    },
+    [bumpRenameEdit],
+  );
+  const requestRename = useCallback(
+    (chatId: string, title: string, recordId?: number, wasLocal?: boolean) => {
+      // 菜单发起新编辑 = 新代次：立刻作废旧编辑的 retry 资格。否则请求已排队、Sidebar
+      // 还没消费的那一小段里，旧编辑的迟到失败仍会被重放并把这次请求覆盖掉。
+      const token = bumpRenameEdit();
+      setRenameRequest((prev) => ({
+        chatId,
+        title,
+        recordId,
+        token,
+        // 菜单打开时的成对快照优先；缺失（其它入口）才看点击时的实时值。
+        wasLocal: resolveRequestRenameWasLocal(
+          wasLocal,
+          localChatIds.current.has(chatId),
+        ),
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+    },
+    [bumpRenameEdit],
+  );
+  const retryRename = useCallback(
+    (chatId: string, title: string, recordId: number | undefined, token: number) => {
+      if (token !== renameEditEpoch.current) return; // 已有更新的一次编辑，旧失败不回填
+      setRenameRequest((prev) => ({
+        chatId,
+        title,
+        recordId,
+        draft: title,
+        token,
+        wasLocal: renameWasLocal.current[chatId] ?? false,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+    },
+    [],
+  );
+  // Sidebar 进入编辑态后清掉请求：否则抽屉开合导致的重挂会重放旧请求。
+  // 只在 token 仍是当前请求时才清（并发的新请求不能被旧消费回执误清）。
+  const clearRenameRequest = useCallback((token?: number) => {
+    setRenameRequest((prev) =>
+      token === undefined || prev?.token === token ? null : prev,
     );
-    try {
-      await api.chatRename(chatId, title);
-    } catch (e) {
-      setErrorToast(String(e));
-    }
-    void refreshChats();
-  }, [renamingId, renameDraft, refreshChats]);
+  }, []);
+  // 消费菜单请求的入口：入队 token 仍是当前代次才开启新编辑（effect 渲染下来后、执行前
+  // 用户可能已双击了另一行）。双击仍走 `beginRenameEdit`（总是开启新编辑）。
+  const beginRenameRequestEdit = useCallback(
+    (
+      requestToken: number,
+      chatId?: string,
+      isRetry = false,
+      wasLocal = false,
+    ) => {
+      if (requestToken !== renameEditEpoch.current) return null;
+      if (chatId) {
+        // 用**请求入队时**捕获的占位快照（菜单点击 / retry 重放那一刻）：
+        // effect 消费时再读 `localChatIds` 可能已被首条消息的列表刷新清掉。
+        // retry 重入沿用既有快照（缺失视为不可证明，不自动重试）。
+        renameWasLocal.current[chatId] = nextPlaceholderSnapshot(
+          renameWasLocal.current[chatId],
+          isRetry,
+          wasLocal,
+        );
+      }
+      return bumpRenameEdit();
+    },
+    [bumpRenameEdit],
+  );
+  // 已排队的请求只有在代次未被更新的编辑推进过时才交给 Sidebar：否则用户刚双击的那一行
+  // 会被旧请求抢占（retry 入队后、Sidebar 消费前又双击了另一行）。
+  const activeRenameRequest =
+    renameRequest && renameRequest.token === renameEpoch ? renameRequest : null;
+  // 两个 Sidebar（桌面 / 安卓抽屉）共用同一保存链路：失败弹提示并把异常抛回行内编辑，
+  // 成功再回读库为准。
+  // 同一会话的**写入**按 chat_id 串成 FIFO：提交后编辑态立即退出，用户可以马上再改再提交，
+  // 两次后台写入若并发，后取得写锁的旧标题会覆盖新标题。列表回读放在队列**之外**：
+  // 一次卡住的 `chat_list` 不能把后续提交挡在写队列里。
+  const renameQueues = useRef(new Map<string, Promise<void>>());
+  const renameChat = useCallback(
+    async (
+      id: string,
+      title: string,
+      recordId?: number,
+    ): Promise<"ok" | "retry" | "stale"> => {
+      const prev = renameQueues.current.get(id) ?? Promise.resolve();
+      // 整个「首次写入 + 占位首建竞态的重试」都在队列里：重试直接调 api 会绕过 FIFO，
+      // 让旧编辑的重试晚于用户新提交的改名 B 落库、把新标题覆盖回去。
+      const run = (async () => {
+        await prev.catch(() => {});
+        try {
+          await api.chatRename(id, title, recordId);
+          return null;
+        } catch (e) {
+          const message = String(e);
+          if (
+            shouldAutoRetryPlaceholderRename(
+              recordId,
+              message,
+              renameWasLocal.current[id] === true,
+            )
+          ) {
+            // 占位会话在提交与回执之间被首条消息建了行（常见：新会话回答期间改名）：
+            // 占位身份过期，但用户要改的就是这个本地新建会话。直接读一次列表拿新行
+            // 主键（不触发全局刷新），带新身份重试一次；仍在队列内，顺序不破。
+            try {
+              // 定向查询单条记录主键（不拉整张列表，减少同 chat 改名队列的阻塞面）。
+              const fresh = await api.chatRecordId(id);
+              if (fresh !== null) {
+                await api.chatRename(id, title, fresh);
+                return null;
+              }
+            } catch (retryErr) {
+              return String(retryErr);
+            }
+          }
+          return message;
+        }
+      })();
+      const tail = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      renameQueues.current.set(id, tail);
+      let failure: string | null;
+      try {
+        failure = await run;
+      } finally {
+        // 写入已结算：立刻放行下一次提交（不等列表回读）。
+        if (renameQueues.current.get(id) === tail) renameQueues.current.delete(id);
+      }
+      // 记录可能已换代（同步删除后同 id 重建）：回读让界面与后续操作基于最新身份。
+      if (failure !== null) {
+        // 只有最终失败才提示（占位重试成功后不再误报失败）。
+        setErrorToast(`重命名失败：${failure}`);
+        // 回读放后台发起：写队列已放行，行内编辑要立刻拿到 retry 以便恢复草稿
+        // （一次卡住的 chat_list 不能把重试也堵住）。
+        void refreshChats();
+        // 身份冲突：不要带着过期 record_id 回到编辑态重试（只会反复失败）。
+        return failure.includes("会话记录已变化") ? "stale" : "retry";
+      }
+      // 未落库的空会话只在 `chats` 占位里，refreshChats 不会带回标题：占位标题同步记到
+      // `localTitles`（列表回读按它合并），并同步更新 `chatsRef`/状态避免闪回旧名。
+      // 空标题记 `null`：表示「恢复派生名」，首条消息仍可派生（与「自定义叫新对话」区分）。
+      // **已落库的会话不做乐观更新**——提交与回执之间同步可能已让同键新记录替换了旧记录，
+      // 旧回执按 chat_id 写标题会污染新行；统一交给随后的回读以库为准。
+      if (recordId === undefined) {
+        localTitles.current[id] = title ? title : null;
+        const displayTitle = title || "新对话";
+        chatsRef.current = chatsRef.current.map((c) =>
+          c.chat_id === id && c.record_id === undefined
+            ? { ...c, title: displayTitle }
+            : c,
+        );
+        setChats((prevChats) =>
+          prevChats.map((c) =>
+            c.chat_id === id && c.record_id === undefined
+              ? { ...c, title: displayTitle }
+              : c,
+          ),
+        );
+      }
+      await refreshChats();
+      return "ok";
+    },
+    [refreshChats],
+  );
 
   // 会话右键菜单：记录目标会话与弹出行位置。
   const [chatMenu, setChatMenu] = useState<{
@@ -2031,6 +2377,9 @@ ${event.payload.command}
     title: string;
     /** 打开菜单时那一行的记录主键/代次：刷新后同键重建时菜单立即失效。 */
     recordId?: number;
+    /** 打开菜单那一刻该 chat 是否本地占位：与 recordId **成对**捕获——点击「重命名」
+     *  之前首条消息可能已建行并清掉 `localChatIds`，点击时再读会丢占位快照。 */
+    wasLocal: boolean;
     epoch: number;
     x: number;
     y: number;
@@ -2042,7 +2391,13 @@ ${event.payload.command}
   useEffect(() => {
     if (!chatMenu) return;
     const current = chats.find((c) => c.chat_id === chatMenu.chatId);
-    if (!current || current.record_id !== chatMenu.recordId) setChatMenu(null);
+    const epoch = chatEpoch.current[chatMenu.chatId] ?? 0;
+    if (
+      !current ||
+      !menuIdentityStillValid(chatMenu, current.record_id, epoch)
+    ) {
+      setChatMenu(null);
+    }
   }, [chatMenu, chats]);
   // 菜单外按下或 Esc 关闭；菜单内点击交给菜单项自己的 onClick。
   // 在会话行上右键时不关闭——行处理器会把菜单移到新位置。
@@ -2222,6 +2577,13 @@ ${event.payload.command}
   const [mobileUsage, setMobileUsage] = useState<UsageSnapshot | null>(null);
   // 轮询单飞：下一次估算在上一次返回后才安排；序号再挡一次乱序/旧响应。
   const usageSeq = useRef(0);
+  // 单飞与「待补跑」状态放在组件级：切换会话会重建轮询 effect，但后端估算锁是进程级
+  // 单飞的——新 effect 直接发请求会撞上旧请求持有的锁（返回「仍在进行」），旧请求结束时
+  // 又因为实例已 stopped 不会补跑新会话。这里让旧请求结束后交给「当前最新 effect」的函数。
+  const usageInFlight = useRef(false);
+  const usagePending = useRef(false);
+  /** 立即补一次估算（turn / 命令收尾、跨会话切换后补跑）：指向当前 effect 的单次估算。 */
+  const usageRefreshRef = useRef<(() => void) | null>(null);
   // 会话输入草稿（App 持有：Chat 随页面切换卸载重挂载时未发送内容不丢，
   // 分享/采集预填也直接写入这里）。
   const [chatDraft, setChatDraft] = useState("");
@@ -2268,24 +2630,63 @@ ${event.payload.command}
     if (agentState !== "ready") return;
     let stopped = false;
     let usageTimer: number | undefined;
+    let usageRetryTimer: number | undefined;
+    // 连续短补跑次数上限：后端估算锁可能被超时任务长时间占着，无限快速重试只会空转。
+    let usageRetryCount = 0;
     // 切会话先清掉上一会话的百分比，避免环形按钮最多 5s 显示错数据。
     setMobileUsage(null);
-    const tickUsage = async () => {
+    const tickOnce = async (): Promise<void> => {
+      if (usageInFlight.current) {
+        // 估算在途：只登记待补跑。直接并发会撞后端的单飞守卫（返回「仍在进行」），
+        // 新序号还会把在途的成功结果丢掉，环形反而要多等一轮。
+        usagePending.current = true;
+        return;
+      }
+      usageInFlight.current = true;
       const seq = ++usageSeq.current;
       try {
         const snapshot = await api.usageSnapshot(activeId);
         if (!stopped && seq === usageSeq.current) setMobileUsage(snapshot);
-      } catch {
-        // agent 未启动等瞬时错误：保留上次快照。
+        usageRetryCount = 0;
+        if (usageRetryTimer !== undefined) {
+          window.clearTimeout(usageRetryTimer);
+          usageRetryTimer = undefined;
+        }
+      } catch (e) {
+        // agent 未启动等瞬时错误：保留上次快照。可重试的两类：
+        // - 「仍在进行」：上一个估算超过 20s IPC 超时、后台任务仍持锁；
+        // - 「上下文估算超时」：本次估算超时，锁可能马上释放。
+        // 短延迟补跑（连续次数有上限），定时轮询继续兜底。
+        const text = String(e);
+        const retryable = text.includes("仍在进行") || text.includes("上下文估算超时");
+        if (!stopped && retryable && usageRetryTimer === undefined && usageRetryCount < 3) {
+          usageRetryCount += 1;
+          usageRetryTimer = window.setTimeout(() => {
+            usageRetryTimer = undefined;
+            if (!stopped) usageRefreshRef.current?.();
+          }, 1500);
+        }
       } finally {
-        // 单飞：上一次估算结束才排下一次；估算超过 5s 时不会堆叠在途请求。
-        if (!stopped) usageTimer = window.setTimeout(tickUsage, 5000);
+        usageInFlight.current = false;
+        if (usagePending.current) {
+          usagePending.current = false;
+          // 交给「当前最新 effect」的估算函数：跨会话切换时旧请求结束后立即补跑新会话。
+          usageRefreshRef.current?.();
+        }
       }
     };
+    const tickUsage = async () => {
+      await tickOnce();
+      // 单飞：上一次估算结束才排下一次；估算超过 5s 时不会堆叠在途请求。
+      if (!stopped) usageTimer = window.setTimeout(tickUsage, 5000);
+    };
+    usageRefreshRef.current = () => void tickOnce();
     void tickUsage();
     return () => {
       stopped = true;
+      if (usageRefreshRef.current) usageRefreshRef.current = null;
       if (usageTimer !== undefined) window.clearTimeout(usageTimer);
+      if (usageRetryTimer !== undefined) window.clearTimeout(usageRetryTimer);
     };
   }, [agentState, activeId]);
 
@@ -3059,6 +3460,7 @@ ${event.payload.command}
                 chats={chats}
                 rooms={rooms}
                 activeId={activeId}
+                activeRoomId={roomId ?? undefined}
                 busyByChat={busyByChat}
                 syncMarks={syncMarks}
                 syncOn={syncOn}
@@ -3066,6 +3468,10 @@ ${event.payload.command}
                 activityCount={liveCounts.active}
                 activityPulse={liveCounts.running > 0}
                 usage={mobileUsage}
+                titleScroll={titleScroll}
+                renameRequest={activeRenameRequest}
+                onRenameRequestConsumed={clearRenameRequest}
+                onRenameRequestStart={beginRenameRequestEdit}
                 homePath={status?.home}
                 onOpenChat={openChatChecked}
                 onOpenRoom={(id) => leaveSettings(() => openRoom(id))}
@@ -3074,6 +3480,7 @@ ${event.payload.command}
                     chatId,
                     title,
                     recordId,
+                    wasLocal: localChatIds.current.has(chatId),
                     epoch: chatEpoch.current[chatId] ?? 0,
                     x,
                     y,
@@ -3081,10 +3488,10 @@ ${event.payload.command}
                   })
                 }
                 onRoomMenu={(room, x, y) => setRoomMenu({ room, x, y })}
-                onRename={async (id, title) => {
-                  await api.chatRename(id, title);
-                  await refreshChats();
-                }}
+                onRename={renameChat}
+                onRenameRetry={retryRename}
+                onRenameEditStart={beginRenameEdit}
+                onRenameEditEnd={endRenameEdit}
                 onArchive={(id, recordId) => void archiveChat(id, recordId)}
                 onRestore={(id, recordId) => void restoreChat(id, recordId)}
                 onDeleteChat={(id, title, recordId) => setDeleteConfirm({ chatId: id, title, epoch: chatEpoch.current[id] ?? 0, recordId })}
@@ -3117,6 +3524,7 @@ ${event.payload.command}
               chats={chats}
               rooms={rooms}
               activeId={activeId}
+              activeRoomId={roomId ?? undefined}
               busyByChat={busyByChat}
               syncMarks={syncMarks}
               syncOn={syncOn}
@@ -3124,6 +3532,10 @@ ${event.payload.command}
               activityCount={liveCounts.active}
               activityPulse={liveCounts.running > 0}
               usage={mobileUsage}
+              titleScroll={titleScroll}
+              renameRequest={activeRenameRequest}
+              onRenameRequestConsumed={clearRenameRequest}
+              onRenameRequestStart={beginRenameRequestEdit}
               homePath={status?.home}
               onOpenChat={openChatChecked}
               onOpenRoom={(id) => leaveSettings(() => openRoom(id))}
@@ -3132,6 +3544,7 @@ ${event.payload.command}
                     chatId,
                     title,
                     recordId,
+                    wasLocal: localChatIds.current.has(chatId),
                     epoch: chatEpoch.current[chatId] ?? 0,
                     x,
                     y,
@@ -3139,10 +3552,10 @@ ${event.payload.command}
                   })
                 }
               onRoomMenu={(room, x, y) => setRoomMenu({ room, x, y })}
-              onRename={async (id, title) => {
-                await api.chatRename(id, title);
-                await refreshChats();
-              }}
+              onRename={renameChat}
+              onRenameRetry={retryRename}
+              onRenameEditStart={beginRenameEdit}
+              onRenameEditEnd={endRenameEdit}
               onArchive={(id, recordId) => void archiveChat(id, recordId)}
               onRestore={(id, recordId) => void restoreChat(id, recordId)}
               onDeleteChat={(id, title, recordId) => setDeleteConfirm({ chatId: id, title, epoch: chatEpoch.current[id] ?? 0, recordId })}
@@ -3204,6 +3617,9 @@ ${event.payload.command}
                 onCapture={isAndroidDevice() ? handleCaptureAction : undefined}
                 onForwardToChat={forwardToChat}
                 sessionKey={activeId}
+                sessionTitle={activeChatTitle}
+                titleHeader={!compactLayout}
+                titleScroll={titleScroll}
                 usage={mobileUsage}
                 fontScale={chatFont}
                 onFontScale={applyChatFont}
@@ -3227,6 +3643,7 @@ ${event.payload.command}
                   key={roomId}
                   id={roomId}
                   bots={botsForRoom}
+                  titleScroll={titleScroll}
                   onError={(msg) => {
                     if (msg) setErrorToast(msg);
                   }}
@@ -3247,6 +3664,8 @@ ${event.payload.command}
                 fontMin={CHAT_FONT_MIN}
                 fontMax={CHAT_FONT_MAX}
                 fontDefault={CHAT_FONT_DEFAULT}
+                titleScroll={titleScroll}
+                onTitleScroll={applyTitleScroll}
                 slogans={slogans}
                 sloganInterval={sloganInterval}
                 onSlogansSaved={(prefs) => {
@@ -3340,6 +3759,7 @@ ${event.payload.command}
       {compactLayout && status && !status.wizard_needed && (
         <MobileTopBar
           title={activeChatTitle}
+          titleScroll={titleScroll}
           activityCount={liveCounts.active}
           activityPulse={liveCounts.running > 0}
           activityHint={activityHint}
@@ -3527,7 +3947,7 @@ ${event.payload.command}
             onClick={() => {
               const m = chatMenu;
               setChatMenu(null);
-              startRename(m.chatId, m.title);
+              requestRename(m.chatId, m.title, m.recordId, m.wasLocal);
             }}
           >
             重命名

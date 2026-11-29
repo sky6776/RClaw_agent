@@ -1,4 +1,4 @@
-/** 设置 → 通用与外观：主题与会话文字大小（从原主题弹层迁移）。 */
+/** 设置 → 通用与外观：主题、会话文字大小、长会话名滚动显示（从原主题弹层迁移）。 */
 import type { ThemeId } from "../lib/themeTypes";
 
 export interface ThemeChoice {
@@ -18,6 +18,8 @@ export default function AppearanceSection({
   fontMin,
   fontMax,
   fontDefault,
+  titleScroll,
+  onTitleScroll,
 }: {
   themes: ThemeChoice[];
   theme: ThemeId;
@@ -27,6 +29,9 @@ export default function AppearanceSection({
   fontMin: number;
   fontMax: number;
   fontDefault: number;
+  /** 长会话名是否滚动显示（会话列表 + 会话页标题）。 */
+  titleScroll: boolean;
+  onTitleScroll: (value: boolean) => void;
 }) {
   return (
     <div className="mx-auto w-full max-w-2xl space-y-5 p-4">
@@ -87,6 +92,22 @@ export default function AppearanceSection({
         </div>
         <p className="mt-1.5 text-[10px] leading-relaxed text-gray-500">
           桌面上还可以 Ctrl + 鼠标滚轮；手机在会话里双指捏合。只影响消息文字，不动图片/视频。
+        </p>
+      </section>
+      <section className="border-t border-[#2a2f3a] pt-4">
+        <h3 className="mb-1.5 text-sm font-semibold text-gray-100">长会话名滚动显示</h3>
+        <label className="flex cursor-pointer items-center gap-2 text-xs text-gray-300">
+          <input
+            type="checkbox"
+            checked={titleScroll}
+            onChange={(e) => onTitleScroll(e.target.checked)}
+            className="h-3.5 w-3.5 accent-indigo-500"
+          />
+          会话名放不下时滚动显示全名
+        </label>
+        <p className="mt-1.5 text-[10px] leading-relaxed text-gray-500">
+          会话列表里只有当前会话常驻滚动，其他会话在悬停（桌面）时滚动；会话页标题常驻滚动。
+          到两端会停顿再原路返回。关闭后长标题恢复为省略号（悬停仍可看完整提示）。
         </p>
       </section>
     </div>

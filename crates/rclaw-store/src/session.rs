@@ -36,6 +36,42 @@ pub struct SessionStore {
     layout: Layout,
 }
 
+/// [`SessionStore::preview_compaction_view`] 的结果：同一 boundary 视图的两种读法。
+#[derive(Debug, Clone)]
+pub struct CompactionPreview {
+    /// 对应 `load_active`：parse → 去头部孤儿载体 → 工具链修复（开启压缩时环形读这个）。
+    pub active: Vec<Message>,
+    /// 对应 `load_history`：先按条数/字节裁剪再修复（关闭压缩时环形读这个形态）。
+    pub trimmed: Vec<Message>,
+}
+
+/// [`SessionStore::append_compaction_guarded`] 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionAppend {
+    /// 已写入 boundary 行（返回行 id）。
+    Inserted(i64),
+    /// 写事务内发现已取消（一行都没写）。
+    Cancelled,
+    /// 水位变化（摘要计划之后有新的行写入），本次放弃、一行没写。
+    Superseded,
+    /// 会话行在落库前已被删除（或同键重建，行主键已变）：一行都没写。
+    SessionMissing,
+}
+
+/// 会话身份 + 消息水位：`/compact` 的计划快照与落库守卫共用。
+///
+/// `row_id` 区分「同键删除后重建」——只比消息水位的话，重建后的首条消息看起来就像
+/// 普通的新消息写入，会把「会话已被替换」误报成「有新消息，请重试」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionWatermark {
+    /// `session.id`（行主键）。
+    pub row_id: i64,
+    /// `MAX(message.id)`（只算本会话）。
+    pub max_message_id: i64,
+    /// `COUNT(*)`（只算本会话）。
+    pub message_count: i64,
+}
+
 /// 会话列表条目（桌面版多会话管理 / `/export all` / 交接）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
@@ -492,6 +528,72 @@ impl SessionStore {
         head_until: Option<i64>,
         tail_from: i64,
     ) -> Result<i64> {
+        match self.append_compaction_guarded(
+            channel,
+            chat_id,
+            summary,
+            head_until,
+            tail_from,
+            None,
+            &|| false,
+        )? {
+            CompactionAppend::Inserted(id) => Ok(id),
+            CompactionAppend::Cancelled | CompactionAppend::Superseded => Err(StoreError::Other(
+                "compaction 写入被拒：未传取消/水位却发生对应变化".to_string(),
+            )),
+            CompactionAppend::SessionMissing => Err(StoreError::Other(format!(
+                "compaction 锚点非法：会话 {channel}/{chat_id} 不存在"
+            ))),
+        }
+    }
+
+    /// [`Self::append_compaction`] 的取消感知版本：**进入写事务后**、插入 boundary 前调用一次
+    /// `cancelled()`；为真时不写入任何行并返回 `Ok(None)`。
+    ///
+    /// `/compact` 用它把「/cancel 承诺历史不动」的截止点放到提交边界上：检查与插入在同一
+    /// 事务里，取消不会再从那里被漏过。
+    pub fn append_compaction_unless(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        summary: &Message,
+        head_until: Option<i64>,
+        tail_from: i64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<i64>> {
+        match self.append_compaction_guarded(
+            channel, chat_id, summary, head_until, tail_from, None, cancelled,
+        )? {
+            CompactionAppend::Inserted(id) => Ok(Some(id)),
+            CompactionAppend::Cancelled => Ok(None),
+            CompactionAppend::Superseded => Err(StoreError::Other(
+                "compaction 写入被拒：未传水位却发生水位变化".to_string(),
+            )),
+            CompactionAppend::SessionMissing => Err(StoreError::Other(format!(
+                "compaction 锚点非法：会话 {channel}/{chat_id} 不存在"
+            ))),
+        }
+    }
+
+    /// 取消 + 水位双重守卫的落库：全部检查与插入在**同一写事务**里。
+    ///
+    /// - `expected_watermark`：生成摘要计划时那一快照的 [`SessionWatermark`]
+    ///   （见 [`Self::load_active_with_watermark`]）。事务内先比会话行主键（同键重建 →
+    ///   [`CompactionAppend::SessionMissing`]），再比消息水位（计划之后又有行写入，例如
+    ///   用户新消息 / 别的进程 / 同步合并 → [`CompactionAppend::Superseded`]），一行不写。
+    /// - `cancelled`：进入事务后检查一次、**插入前再检查一次**（水位 / 锚点校验期间收到
+    ///   的取消也不能漏过）；为真返回 [`CompactionAppend::Cancelled`]。
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_compaction_guarded(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        summary: &Message,
+        head_until: Option<i64>,
+        tail_from: i64,
+        expected_watermark: Option<SessionWatermark>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<CompactionAppend> {
         if head_until.is_some_and(|h| h >= tail_from) {
             return Err(StoreError::Other(format!(
                 "compaction 锚点非法：head_until={head_until:?} >= tail_from={tail_from}"
@@ -503,13 +605,37 @@ impl SessionStore {
         }
         .to_json();
         self.db.transaction(|tx| {
+            if cancelled() {
+                return Ok(CompactionAppend::Cancelled);
+            }
             let Some(sid) = session_id(tx, channel, chat_id)? else {
-                return Err(StoreError::Other(format!(
-                    "compaction 锚点非法：会话 {channel}/{chat_id} 不存在"
-                )));
+                return Ok(CompactionAppend::SessionMissing);
             };
+            if let Some(expected) = expected_watermark {
+                if sid != expected.row_id {
+                    // 同键删除后重建：锚点与计划都属于旧记录，不能落到新会话上。
+                    return Ok(CompactionAppend::SessionMissing);
+                }
+                let (max_id, count): (i64, i64) = tx.query_row(
+                    "SELECT IFNULL(MAX(id), 0), COUNT(*) FROM message WHERE session_id = ?1",
+                    params![sid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if (max_id, count) != (expected.max_message_id, expected.message_count) {
+                    return Ok(CompactionAppend::Superseded);
+                }
+            }
             validate_compaction_anchors(tx, sid, head_until, tail_from)?;
-            insert_message(tx, sid, summary, Some(&meta))
+            // 水位 / 锚点校验同样要读库：这期间收到的取消也不能漏过。
+            if cancelled() {
+                return Ok(CompactionAppend::Cancelled);
+            }
+            Ok(CompactionAppend::Inserted(insert_message(
+                tx,
+                sid,
+                summary,
+                Some(&meta),
+            )?))
         })
     }
 
@@ -556,16 +682,137 @@ impl SessionStore {
             };
             load_active_raw(conn, sid, None)
         })?;
-        let mut msgs = parse_rows(raw);
-        while msgs.first().is_some_and(|m| m.is_tool_result_carrier()) {
-            msgs.remove(0);
-        }
-        Ok(repair_tool_chains(msgs))
+        Ok(finish_active_view(parse_rows(raw)))
+    }
+
+    /// 活动视图 + **同一读快照**下的会话身份与消息水位。
+    ///
+    /// `/compact` 用它把「摘要计划的底本」与「落库守卫」钉在同一个快照上：写事务里复核
+    /// 会话行主键与水位，摘要期间任何新写入（别的进程 / 同步合并 / 用户新消息）或同键重建
+    /// 都会让本次压缩放弃，而不是拿过期计划覆盖新状态。会话不存在时水位为 `None`。
+    pub fn load_active_with_watermark(
+        &self,
+        channel: &str,
+        chat_id: &str,
+    ) -> Result<(Vec<Message>, Option<SessionWatermark>)> {
+        let (raw, watermark) = self.db.read_snapshot(|conn| {
+            let Some(sid) = session_id(conn, channel, chat_id)? else {
+                return Ok((Vec::new(), None));
+            };
+            let (max_message_id, message_count): (i64, i64) = conn.query_row(
+                "SELECT IFNULL(MAX(id), 0), COUNT(*) FROM message WHERE session_id = ?1",
+                params![sid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let watermark = SessionWatermark {
+                row_id: sid,
+                max_message_id,
+                message_count,
+            };
+            Ok((load_active_raw(conn, sid, None)?, Some(watermark)))
+        })?;
+        Ok((finish_active_view(parse_rows(raw)), watermark))
+    }
+
+    /// 会话当前的身份 + 水位。`/compact` 用它判断收益估算期间有没有新行写入或同键重建
+    /// （与计划期水位对比；不一致时给「请重试 / 会话已重建」而不是「收益不足」这种误导结论）。
+    /// 会话不存在时返回 `None`。会话行与消息水位在**同一读快照**里取：两次查询之间被
+    /// 删除并重建时不会拼出「旧 row_id + 新（空）水位」的假组合。
+    pub fn session_watermark(
+        &self,
+        channel: &str,
+        chat_id: &str,
+    ) -> Result<Option<SessionWatermark>> {
+        self.db.read_snapshot(|conn| {
+            let Some(sid) = session_id(conn, channel, chat_id)? else {
+                return Ok(None);
+            };
+            let (max_message_id, message_count): (i64, i64) = conn.query_row(
+                "SELECT IFNULL(MAX(id), 0), COUNT(*) FROM message WHERE session_id = ?1",
+                params![sid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok(Some(SessionWatermark {
+                row_id: sid,
+                max_message_id,
+                message_count,
+            }))
+        })
     }
 
     /// [`Self::load_active`] 的别名（runtime 语义压缩流程沿用此名）。
     pub fn load_all(&self, channel: &str, chat_id: &str) -> Result<Vec<Message>> {
         self.load_active(channel, chat_id)
+    }
+
+    /// 预览「追加一条 compaction boundary 之后的活动视图」：**只读**，不落任何行。
+    ///
+    /// 与 `load_active` / `load_history` 用同一套拼接规则（head / tail 都按
+    /// [`MODEL_VISIBLE_ROW`] 取模型可见行 + 摘要行），并同时给出两种读法，供 `/compact`
+    /// 的收益门按「落库后读回来是什么」估算：
+    /// - `active`：`parse → 去头部孤儿载体 → repair`（= `load_active`，开启压缩时的环形读取）；
+    /// - `trimmed`：`parse → trim_history`（= `load_history`，关闭压缩时的环形读取；先裁后修）。
+    ///
+    /// 摘要行按 `insert_message` 的序列化口径构造（`data` 里不存 id、ts 缺省写秒级时间戳），
+    /// 避免 `max_history_bytes` 口径偏离。
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_compaction_view(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        summary: &Message,
+        head_until: Option<i64>,
+        tail_from: i64,
+        max_msgs: usize,
+        max_bytes: usize,
+    ) -> Result<CompactionPreview> {
+        let raw = self.db.read_snapshot(|conn| {
+            let Some(sid) = session_id(conn, channel, chat_id)? else {
+                return Ok(Vec::new());
+            };
+            let mut rows: Vec<(i64, String)> = Vec::new();
+            if let Some(head_until) = head_until {
+                rows.extend(query_raw(
+                    conn,
+                    &format!(
+                        "SELECT id, data FROM message WHERE session_id = ?1 AND id <= ?2 AND \
+                         {MODEL_VISIBLE_ROW} ORDER BY id"
+                    ),
+                    params![sid, head_until],
+                )?);
+            }
+            // 真实 boundary 行的 data 不含 id（`insert_message` 会清零）且 ts 缺省写秒级；
+            // 行 id 用于解析出的 Message.id（与真实回读一致），取 AUTOINCREMENT 的下一个值。
+            let next_id: i64 = conn.query_row(
+                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'message'), \
+                 (SELECT IFNULL(MAX(id), 0) FROM message)) + 1",
+                [],
+                |row| row.get(0),
+            )?;
+            let mut summary_row = summary.clone();
+            summary_row.id = 0;
+            if summary_row.ts == 0 {
+                summary_row.ts = Utc::now().timestamp();
+            }
+            let summary_data = serde_json::to_string(&summary_row)
+                .map_err(|e| crate::StoreError::Other(e.to_string()))?;
+            rows.push((next_id, summary_data));
+            rows.extend(query_raw(
+                conn,
+                &format!(
+                    "SELECT id, data FROM message WHERE session_id = ?1 AND id >= ?2 AND \
+                     {MODEL_VISIBLE_ROW} ORDER BY id"
+                ),
+                params![sid, tail_from],
+            )?);
+            Ok(rows)
+        })?;
+        let parsed = parse_rows(raw);
+        // active：与 load_active 同序（去头部孤儿 → 修复）。
+        let active = finish_active_view(parsed.clone());
+        // trimmed：与 load_history 同序（store 的 trim_history：裁剪 + 孤儿清理 + 修复）。
+        let trimmed = trim_history(parsed, max_msgs, max_bytes);
+        Ok(CompactionPreview { active, trimmed })
     }
 
     /// 读取历史：活动视图裁剪到最近 `max_msgs` 条、跳过开头孤儿 tool_result，
@@ -2099,11 +2346,27 @@ fn parse_rows(rows: Vec<(i64, String)>) -> Vec<Message> {
         .collect()
 }
 
+/// 活动视图的收尾：去头部孤儿 tool_result 载体 → 全历史工具链修复。
+/// `load_active` 与 `/compact` 的写前预览共用同一口径。
+fn finish_active_view(mut msgs: Vec<Message>) -> Vec<Message> {
+    while msgs.first().is_some_and(|m| m.is_tool_result_carrier()) {
+        msgs.remove(0);
+    }
+    repair_tool_chains(msgs)
+}
+
+/// 压缩视图里「模型可见行」的过滤条件：普通行 + 分叉告知（`fork_notice`）。
+///
+/// 分叉告知按设计是要给模型看的（见 [`SessionStore::append_fork_notice`]），只排除
+/// boundary 行等内部 meta——否则告知会随第一次压缩从模型上下文里消失。
+const MODEL_VISIBLE_ROW: &str = "(meta IS NULL OR meta LIKE '%\"fork_notice\"%')";
+
 /// 活动视图的原始行：按最后一个 compaction boundary 拼接 `head ++ [B] ++ kept ++ after`。
 ///
-/// `head` / `kept` 两段只取普通行（`meta IS NULL`）：更早的 boundary 行若落在区间内会被
-/// 当成一条普通 user 消息混进视图——它的摘要会连同当前 boundary 一起进入 prompt，
-/// 还会让运行时把它当「最新摘要」误判。`after` 段按定义不含 boundary（B 是最后一个）。
+/// `head` / `kept` 两段只取模型可见行（普通行 + 分叉告知，见 [`MODEL_VISIBLE_ROW`]）：
+/// 更早的 boundary 行若落在区间内会被当成一条普通 user 消息混进视图——它的摘要会连同
+/// 当前 boundary 一起进入 prompt，还会让运行时把它当「最新摘要」误判。`after` 段按定义
+/// 不含 boundary（B 是最后一个）。
 ///
 /// `limit = Some(n)`：调用方只要视图末尾 n 行（`load_history` 的条数裁剪）——没有 boundary
 /// 时直接 `ORDER BY id DESC LIMIT n`；有 boundary 时先取 `after` 段末尾 n 行，够数就不再
@@ -2151,8 +2414,10 @@ fn load_active_raw(
     if let Some(head_until) = meta.head_until {
         view.extend(query_raw(
             conn,
-            "SELECT id, data FROM message WHERE session_id = ?1 AND id <= ?2 AND meta IS NULL \
-             ORDER BY id",
+            &format!(
+                "SELECT id, data FROM message WHERE session_id = ?1 AND id <= ?2 AND \
+                 {MODEL_VISIBLE_ROW} ORDER BY id"
+            ),
             params![sid, head_until],
         )?);
     }
@@ -2163,8 +2428,10 @@ fn load_active_raw(
     )?);
     view.extend(query_raw(
         conn,
-        "SELECT id, data FROM message WHERE session_id = ?1 AND id >= ?2 AND id < ?3 \
-         AND meta IS NULL ORDER BY id",
+        &format!(
+            "SELECT id, data FROM message WHERE session_id = ?1 AND id >= ?2 AND id < ?3 AND \
+             {MODEL_VISIBLE_ROW} ORDER BY id"
+        ),
         params![sid, meta.tail_from, boundary_id],
     )?);
     view.extend(after);

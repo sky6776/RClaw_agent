@@ -454,6 +454,45 @@ impl SessionStore {
         })
     }
 
+    /// 带记录代次校验的设置标题：标题写入与「这条会话仍是界面看到的那条」在同一事务里。
+    ///
+    /// `expected_row_id`：
+    /// - `Some(id)`：会话必须存在且行主键 == id（打开菜单/进入编辑时记下的身份），
+    ///   否则拒绝——同步删除后同 chat_id 重建的记录不会被这次编辑误改；
+    /// - `None`：界面上的本地占位（还没落库的空会话）。允许标题先落 kv（首条消息落库后
+    ///   会话出现即带上它），但若此时已有真实记录行（占位期间别处已建会话），说明身份
+    ///   已变化，同样拒绝。
+    pub fn set_session_title_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        title: &str,
+        expected_row_id: Option<i64>,
+    ) -> Result<()> {
+        let key = session_title_key(channel, chat_id);
+        self.db.transaction(|tx| {
+            let actual = session_id(tx, channel, chat_id)?;
+            let changed = match expected_row_id {
+                Some(expected) => actual != Some(expected),
+                None => actual.is_some(),
+            };
+            if changed {
+                return Err(StoreError::Other(
+                    "会话记录已变化，请刷新列表后再试".to_string(),
+                ));
+            }
+            if title.is_empty() {
+                sync_db::kv_del(tx, &key)
+            } else {
+                sync_db::kv_put(
+                    tx,
+                    &key,
+                    &serde_json::Value::String(title.to_string()).to_string(),
+                )
+            }
+        })
+    }
+
     /// 一个通道下全部自定义标题：`chat_id → 标题`（会话列表用，一次范围查询）。
     pub fn session_titles(&self, channel: &str) -> Result<HashMap<String, String>> {
         self.db.with(|conn| titles_from_conn(conn, channel))

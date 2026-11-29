@@ -13,6 +13,10 @@ import { api, type LlmState, type PermissionMode, type PlanStatus, type UsageSna
 import type { ToolCallView } from "../lib/toolCalls";
 import { createLongPressGuard, type LongPressGuard } from "../lib/longPress";
 import { isAndroidDevice } from "../lib/useIsMobile";
+import {
+  isCancelCommand,
+  uploadReceiptStillApplies,
+} from "../lib/renameLogic";
 import { useCompactLayout } from "../lib/compactLayout";
 import { useBackClose } from "../lib/backNav";
 import MediaPreviews, { mentionsPath, parseMediaItems } from "./MediaPreviews";
@@ -32,6 +36,7 @@ import MediaGallery, { type GalleryItem, type GallerySeed } from "./MediaGallery
 import ToolBatchRows from "./ToolCallRow";
 import ModelThinkingPicker from "./ModelThinkingPicker";
 import ContextUsageRing from "./ContextUsageRing";
+import ScrollingTitle from "./ScrollingTitle";
 import { RoundNavButton, RoundNavSheet, RoundRail, useWidePointer, type RoundNavItem } from "./RoundNav";
 import { CheckIcon, CopyIcon, ForkIcon, GearIcon, PencilIcon, QuoteIcon, ShieldIcon } from "./icons";
 
@@ -90,6 +95,12 @@ interface Props {
   onFontScale: (next: number) => void;
   /** 当前会话 id：变化时重置滚动跟随并直达新会话底部（Chat 不随会话重挂载）。 */
   sessionKey: string;
+  /** 当前会话标题：桌面端在消息区上方渲染一条细标题栏（紧凑布局已有顶栏标题）。 */
+  sessionTitle?: string;
+  /** 是否显示顶部标题条（桌面 true；安卓/紧凑布局顶栏已显示，传 false 避免重复）。 */
+  titleHeader?: boolean;
+  /** 长标题是否滚动显示（设置 → 通用与外观）；缺省视为开启。 */
+  titleScroll?: boolean;
   /** 当前会话记录代次：换代时上传回执等异步结果必须丢弃。 */
   recordEpoch: number;
   /** 从该消息锚点分叉出新会话（复制可见历史 + 自动回滚之后的文件改动，原会话不动）。 */
@@ -666,6 +677,9 @@ export default function Chat({
   onCapture,
   onForwardToChat,
   sessionKey,
+  sessionTitle,
+  titleHeader = false,
+  titleScroll = true,
   recordEpoch,
   onFork,
   plans,
@@ -750,6 +764,9 @@ export default function Chat({
   }, [busy, sessionKey]);
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  /** 上传代次：`/cancel`（或新一次选择文件）推进它，旧上传的回执据此丢弃，
+   *  避免取消后附件又被在途上传“复活”。 */
+  const uploadGeneration = useRef(0);
   // 输入历史（当前会话已发送的用户消息，按发送序）：↑↓ 遍历回填到输入框。
   // historyIndex 指向正在浏览的历史条目（null = 未在浏览）；draftRef 保存进入
   // 浏览前的草稿，↓ 越过最新一条时恢复。
@@ -1540,6 +1557,21 @@ export default function Chat({
   const send = () => {
     const content = draft.trim();
     if (!content && attachments.length === 0 && !quote) return;
+    // typed `/cancel`：忙碌/上传中也必须立即生效——不能走下面的 `uploading` 提前返回或
+    // 入队分支（那会等 turn 结束才出队，等于停不掉当前任务）。精确匹配，
+    // `/cancellation` 之类的正文照常发送。附件与普通发送一致地清空；同时推进上传代次，
+    // 让在途上传的回执不再挂回界面。
+    if (isCancelCommand(content)) {
+      uploadGeneration.current += 1;
+      setUploading(false);
+      if (fileRef.current) fileRef.current.value = "";
+      onDraftChange("");
+      setAttachments([]);
+      setHistoryIndex(null);
+      setQuote(null);
+      onCancel();
+      return;
+    }
     if (uploading) return;
     // 运行中：入队等待（不再丢弃输入）；空闲：直接发送。
     if (busy) {
@@ -1606,6 +1638,9 @@ export default function Chat({
 
   const onFilesPicked = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
+    // 每次选择文件推进代次：`/cancel` 或更新的选择都会让本次回执失效。
+    const generation = uploadGeneration.current + 1;
+    uploadGeneration.current = generation;
     const keyAtPick = sessionKeyRef.current;
     const epochAtPick = recordEpochRef.current;
     setUploading(true);
@@ -1619,20 +1654,38 @@ export default function Chat({
         });
         const base64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
         const uploaded = await api.uploadFile(file.name, base64);
-        // 上传期间切了会话：回执属于旧会话，不能挂到新会话的附件上。
+        // 上传期间点了停止 / 又选了新一批：回执作废（不能把附件挂回清空后的列表）。
+        if (!uploadReceiptStillApplies(generation, uploadGeneration.current)) {
+          break;
+        }
+        // 上传期间切了会话/记录：旧批次整体作废（不挂附件、也不再继续上传剩余文件）。
         if (sessionKeyRef.current !== keyAtPick || recordEpochRef.current !== epochAtPick) {
-          continue;
+          break;
         }
         setAttachments((prev) => [
           ...prev,
           { rel: uploaded.rel_path, abs: uploaded.abs_path, name: file.name },
         ]);
       } catch (e) {
+        // 已被 /cancel（或新一批选择）作废的上传：失败也不再打扰用户。
+        if (!uploadReceiptStillApplies(generation, uploadGeneration.current)) {
+          break;
+        }
+        // 上传期间切了会话/记录：旧批次的失败不在新会话弹错（整批作废）。
+        if (
+          sessionKeyRef.current !== keyAtPick ||
+          recordEpochRef.current !== epochAtPick
+        ) {
+          break;
+        }
         onError?.(String(e));
       }
     }
-    setUploading(false);
-    if (fileRef.current) fileRef.current.value = "";
+    // 只有「仍是当前这次上传」才收尾：被取消时 /cancel 已经清过 uploading 与文件选择框。
+    if (uploadReceiptStillApplies(generation, uploadGeneration.current)) {
+      setUploading(false);
+      if (fileRef.current) fileRef.current.value = "";
+    }
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -2772,6 +2825,18 @@ export default function Chat({
 
   return (
     <div className="chat-bg flex h-full flex-col">
+      {/* 桌面会话页顶部细标题栏：会话名只出现在侧栏时，"这一页是哪条会话"要靠高亮
+          去猜；细条常驻显示并可对长标题滚动（设置 → 通用与外观可关）。紧凑布局由
+          MobileTopBar 显示标题，titleHeader=false 不重复。 */}
+      {titleHeader && sessionTitle && (
+        <div className="flex h-8 shrink-0 items-center border-b border-[#2a2f3a]/70 bg-[#12151d]/50 px-4">
+          <ScrollingTitle
+            text={sessionTitle}
+            enabled={titleScroll}
+            className="min-w-0 flex-1 text-xs text-gray-400"
+          />
+        </div>
+      )}
       {/* 消息流 wrapper：rail / fab 的定位基准必须是消息列表视口（rail 的
           top-1/2 若挂在 chat-bg 上会居中到整个聊天列、压到输入区）。 */}
       <div className="relative flex min-h-0 flex-1 flex-col">

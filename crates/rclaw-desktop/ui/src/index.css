@@ -608,3 +608,26 @@ html.theme-light #root {
     animation: 0.18s ease-out rclaw-turn-navigator-enter;
   }
 }
+
+/* ---- 长会话名滚动显示（ScrollingTitle）：溢出时 ping-pong，两端各停一下 ---- */
+@keyframes rclaw-title-marquee {
+  0%,
+  12% {
+    transform: translateX(0);
+  }
+  88%,
+  100% {
+    transform: translateX(var(--rclaw-marquee-shift, 0px));
+  }
+}
+.rclaw-title-marquee {
+  display: inline-block;
+  white-space: nowrap;
+  animation: rclaw-title-marquee var(--rclaw-marquee-duration, 10s) ease-in-out infinite
+    alternate;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rclaw-title-marquee {
+    animation: none;
+  }
+}

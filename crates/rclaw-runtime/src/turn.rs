@@ -1823,15 +1823,36 @@ impl TurnManager {
             .as_ref()
             .and_then(|p| p.provider.clone())
             .unwrap_or_else(|| self.provider.clone());
-        let full = match self.session.load_all(channel, chat_id) {
-            Ok(history) => fold_compaction_view(history),
+        // 摘要计划的底本与落库守卫的水位来自**同一读快照**：摘要期间任何新行写入
+        // （用户新消息 / 别的进程 / 同步合并）都会让落库放弃，而不是拿过期计划覆盖新状态。
+        let (full, plan_watermark) = match self.session.load_active_with_watermark(channel, chat_id)
+        {
+            Ok((history, Some(watermark))) => (fold_compaction_view(history), watermark),
+            Ok((_, None)) => {
+                return "会话不存在（或已被删除），无法压缩。".to_string();
+            }
             Err(e) => return format!("读取会话历史失败：{e}"),
         };
-        let keep_recent = self.opts.compression_keep_recent.max(8);
-        // 门槛与 load 期 / 轮内同一口径（按尾窗策略推导，见 history_too_short_to_compress）：
-        // 几十条巨型工具输出撑爆窗口的会话也要能用 /compact 救回来，而不是只能 /clear。
-        let policy = self.history.tail_policy(keep_recent);
-        if history_too_short_to_compress(full.len(), &policy) {
+        // 手动压缩是用户明确的「立刻腾出上下文」：尾窗按最小保留条数
+        // （`compression_tail_min_floor`，默认 8）保留，而不是自动压缩的
+        // `compression_keep_recent`（默认 80）。否则压完仍是最近 80 条原文，环形用量
+        // 几乎不动——用户看到的「/compact 后还是 27%」正是这个：手动与自动共用同一
+        // 尾窗策略，重复压缩只是在同一稳态附近来回。token 预算仍用同一上限，
+        // 巨型尾消息由 `compute_tail_start_after_head` 继续收，但不少于该下限。
+        let tail_floor = self.opts.compression_tail_min_floor.max(2);
+        let policy = TailPolicy {
+            protect_first: self.opts.compression_protect_first,
+            keep_recent: tail_floor,
+            token_budget: self.opts.compression_tail_token_budget,
+            min_floor: tail_floor,
+        };
+        // 门槛直接用真实装配结果判断，而不是 `history_too_short_to_compress` 的粗算：
+        // 已有旧摘要时实际受保护头部为 0（旧摘要必须进被摘要区），按 protect_first 粗算
+        // 会把本可压缩的短会话挡掉；反过来，切不出被摘要区时也不该花一次摘要 LLM 调用。
+        // 注意这里只判断「有没有可摘要区」：条数不减（相等）仍可能省 token，交给落库前的
+        // 视图口径收益门判断（见下方 Completed 分支）。
+        let plan = assemble_compressed_history(&full, &policy);
+        if plan.to_summarize.is_empty() {
             return format!("会话只有 {} 条消息，没有可压缩的窗口。", full.len());
         }
         // 与 load 期同一套便宜预剪枝（剥离旧媒体、摘要化 / 去重旧 tool result、裁剪大
@@ -1872,7 +1893,12 @@ impl TurnManager {
                 &msg,
                 &cancel,
                 policy,
-                SummaryExtras::default(),
+                // 手动压缩允许「条数不减」的计划：条数可能与原历史相等而 token 明显更少
+                // （中间只有一条大消息时尤其明显），由下面的收益门决定是否落库。
+                SummaryExtras {
+                    allow_count_equal_plan: true,
+                    ..SummaryExtras::default()
+                },
                 &sink,
             )
             .await
@@ -1880,6 +1906,99 @@ impl TurnManager {
             SummaryLoad::Completed(completed) => {
                 // 摘要已回来、boundary 还没落库的窗口里 /cancel 到达：承诺是「历史不动」，
                 // 这里仍可兑现。
+                if cancel.is_cancelled() {
+                    return "压缩已取消。".to_string();
+                }
+                // 摘要本身也要进请求：十几条短消息时「摘要 + 保头 + 保尾」可能比被替换的
+                // 内容还大——落库只会让环形用量不降反升。两侧都按**环形同口径**取视图：
+                // - before：`load_request_view_uncompressed`（环形与 /context 用的同一个函数）；
+                // - after：store 的只读预览（与 `load_active` 同一套拼接 + 工具链修复）再走
+                //   fold + 请求裁剪。
+                // 用内存里（已预剪枝）的视图比较会低估收益（大 tool 输出被剪成一行），也会
+                // 漏掉旧 boundary 过滤与工具链修复带来的差异。
+                let before_view = history::load_request_view_uncompressed(
+                    &self.session,
+                    &self.opts,
+                    channel,
+                    chat_id,
+                );
+                let after_view = self
+                    .session
+                    .preview_compaction_view(
+                        channel,
+                        chat_id,
+                        &completed.summary_message,
+                        completed.head_until,
+                        completed.tail_from,
+                        self.opts.max_history,
+                        self.opts.max_history_bytes,
+                    )
+                    .map(|preview| {
+                        if self.opts.session_compression_enabled {
+                            // 开启压缩：环形 = load_all（active 形态）→ fold → trim_request_view。
+                            history::trim_request_view(
+                                fold_compaction_view(preview.active),
+                                &self.opts,
+                            )
+                            .messages
+                        } else {
+                            // 关闭压缩：环形 = store 的 load_history（先裁后修）→ fold；store
+                            // 预览直接给出 trimmed 形态，顺序与读回完全一致。
+                            fold_compaction_view(preview.trimmed)
+                        }
+                    });
+                match (before_view, after_view) {
+                    (Ok(before_view), Ok(after_view)) => {
+                        let before_tokens = estimate_history_tokens(&before_view);
+                        let after_tokens = estimate_history_tokens(&after_view);
+                        if after_tokens >= before_tokens {
+                            // 估算期间收到 /cancel：取消优先于「收益不足」的结论。
+                            if cancel.is_cancelled() {
+                                return "压缩已取消。".to_string();
+                            }
+                            // before / after 是两次读：若这期间会话有新行写入，两边的底本
+                            // 不同，结论可能是「新消息把 after 撑大了」而不是压缩本身无收益。
+                            // 这时给重试提示（落库本来也会被水位守卫拦下）。
+                            match self.session.session_watermark(channel, chat_id) {
+                                // 会话在压缩期间被删除：不是「有新消息」。
+                                Ok(None) => {
+                                    return "该会话已被删除（或已重建），本次压缩未落库。"
+                                        .to_string();
+                                }
+                                // 同键删除后重建（行主键变化）：旧计划的锚点不能落到新记录上。
+                                Ok(Some(now)) if now.row_id != plan_watermark.row_id => {
+                                    return "该会话已被删除（或已重建），本次压缩未落库。"
+                                        .to_string();
+                                }
+                                Ok(Some(now)) if now != plan_watermark => {
+                                    return "压缩期间该会话有新消息写入（收益估算已过期），本次压缩已放弃（历史未改动）；请重试。"
+                                        .to_string();
+                                }
+                                _ => {}
+                            }
+                            return format!(
+                                "压缩收益不足（压缩后约 {after_tokens} token ≥ 原 {before_tokens} token），会话保持不变。"
+                            );
+                        }
+                    }
+                    (before_view, after_view) => {
+                        // 视图读失败时无法证明收益为正：不落库（fail closed），历史保持不变。
+                        let why = match (&before_view, &after_view) {
+                            (Err(e), _) => e.clone(),
+                            (_, Err(e)) => e.to_string(),
+                            _ => "视图读取异常".to_string(),
+                        };
+                        tracing::warn!(
+                            "/compact 收益校验失败：{why}（before_ok={} after_ok={}）( {channel}:{chat_id} )",
+                            before_view.is_ok(),
+                            after_view.is_ok()
+                        );
+                        return format!(
+                            "压缩收益校验失败（{why}），本次压缩未落库，会话保持不变。"
+                        );
+                    }
+                }
+                // 收益门要做两次读库 + 估算：期间收到 /cancel 仍承诺「历史不动」。
                 if cancel.is_cancelled() {
                     return "压缩已取消。".to_string();
                 }
@@ -1898,7 +2017,25 @@ impl TurnManager {
                 let used_fallback = completed.used_fallback;
                 let summary = completed.summary.clone();
                 // 手动压缩没有内存视图：落库失败什么都没生效，不作废 / 不挂起 usage 锚点。
-                match self.history.persist_compaction(&key, completed, false) {
+                // 取消检查放进 store 的写事务（提交边界）：事务里发现取消则一行都不写。
+                let cancel_check = || cancel.is_cancelled();
+                match self.history.persist_compaction_cancellable(
+                    &key,
+                    completed,
+                    Some(plan_watermark),
+                    &cancel_check,
+                ) {
+                    (_, Some(reason)) if reason == history::COMPACTION_CANCELLED => {
+                        "压缩已取消。".to_string()
+                    }
+                    (_, Some(reason)) if reason == history::COMPACTION_SUPERSEDED => {
+                        "压缩期间该会话有新消息写入（收益估算已过期），本次压缩已放弃（历史未改动）；\
+                         请重试。"
+                            .to_string()
+                    }
+                    (_, Some(reason)) if reason == history::COMPACTION_SESSION_MISSING => {
+                        "该会话已被删除（或已重建），本次压缩未落库。".to_string()
+                    }
                     (compressed, None) => {
                         // 与自动压缩同源：fallback 记冷却、低效记防抖计数。只在落库成功后记——
                         // 写失败时什么都没生效（手动压缩不像 load / 轮内那样还会用内存视图），

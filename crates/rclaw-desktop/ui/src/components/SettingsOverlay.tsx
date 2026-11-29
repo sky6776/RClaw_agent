@@ -60,7 +60,7 @@ const SECTION_META: Array<{
   desc: string;
   icon: () => ReactNode;
 }> = [
-  { id: "appearance", label: "通用与外观", desc: "主题、会话文字大小", icon: PaletteIcon },
+  { id: "appearance", label: "通用与外观", desc: "主题、会话文字大小、会话名滚动", icon: PaletteIcon },
   { id: "models", label: "模型与配置", desc: "provider、模型、搜索、压缩与主配置", icon: SlidersIcon },
   { id: "bots", label: "智能体", desc: "bot 花名册与群聊管理", icon: BotIcon },
   { id: "tools", label: "工具", desc: "工具开关与说明", icon: WrenchIcon },
@@ -84,6 +84,8 @@ export default function SettingsOverlay({
   fontMin,
   fontMax,
   fontDefault,
+  titleScroll,
+  onTitleScroll,
   slogans,
   sloganInterval,
   onSlogansSaved,
@@ -116,6 +118,9 @@ export default function SettingsOverlay({
   fontMin: number;
   fontMax: number;
   fontDefault: number;
+  /** 长会话名滚动显示开关（设置 → 通用与外观）。 */
+  titleScroll: boolean;
+  onTitleScroll: (value: boolean) => void;
   slogans: string[];
   sloganInterval: number;
   onSlogansSaved: (prefs: SloganPrefs) => void;
@@ -156,6 +161,8 @@ export default function SettingsOverlay({
             fontMin={fontMin}
             fontMax={fontMax}
             fontDefault={fontDefault}
+            titleScroll={titleScroll}
+            onTitleScroll={onTitleScroll}
           />
           </div>
         );

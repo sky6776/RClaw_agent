@@ -1,11 +1,13 @@
 import type { ReactNode } from "react";
 
 import { ActivityIcon, ChatsIcon, GearIcon } from "./NavIcons";
+import ScrollingTitle from "./ScrollingTitle";
 
 /** 移动端顶栏：会话列表入口 + 标题 + 活动 + 设置。
  * Android 无自绘窗控（系统提供返回/主页），标题栏不可拖拽移动窗口。 */
 export default function MobileTopBar({
   title,
+  titleScroll,
   activityCount,
   activityPulse,
   activityHint,
@@ -15,6 +17,8 @@ export default function MobileTopBar({
   onOpenSettings,
 }: {
   title: string;
+  /** 长标题是否滚动显示（设置 → 通用与外观）。 */
+  titleScroll: boolean;
   activityCount: number;
   activityPulse: boolean;
   activityHint?: string;
@@ -37,9 +41,15 @@ export default function MobileTopBar({
         <ChatsIcon />
       </button>
       {/* 品牌图标不放在顶栏（用户偏好）：桌面 TitleBar 不受影响 */}
-      <span className="min-w-0 flex-1 truncate px-1.5 text-[14px] font-medium text-gray-200">
-        {title}
-      </span>
+      {/* 左右留白放在外层：ScrollingTitle 用节点 clientWidth 量可滚动宽度，padding 若在
+          它自己身上会被算进「可见宽度」，轻微溢出就不滚、滚到终点也差一截。 */}
+      <div className="min-w-0 flex-1 px-1.5">
+        <ScrollingTitle
+          text={title}
+          enabled={titleScroll}
+          className="text-[14px] font-medium text-gray-200"
+        />
+      </div>
       <button
         onClick={onOpenActivity}
         title={activityHint || "活动"}

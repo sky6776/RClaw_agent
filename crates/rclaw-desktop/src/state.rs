@@ -3,8 +3,10 @@
 //! 前端经 command 只能拿到句柄的克隆（sender / cron 快照接口），永远拿不到
 //! 核心组件本身——「前端只经 command/event 说话」的边界由类型保证。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rclaw_core::{BusMessage, RuntimeChannelInfo};
 use rclaw_runtime::{AgentOptions, AgentToolRuntime, BotRegistry, BotRouter, SessionLifecycle};
@@ -60,6 +62,80 @@ pub struct RunningAgent {
     pub sync: rclaw_sync::SyncEngine,
 }
 
+/// 桌面「发送」命令的待投递登记：`send_message` 在 presend（同步预拉取，最多 1.5s）之前
+/// 登记一次；用户点「停止」（`cancel` 命令）把该会话当前所有在途发送标记取消。presend
+/// 结束后复核：已取消就不把内容交给 runtime——否则 /cancel 早于内容入队时会被「没有正在
+/// 运行的任务」吃掉，原消息随后照常发出。
+///
+/// 用 `(chat_id, token)` 双键：同一会话可能连续发多条，取消只作用于登记时已在途的那些，
+/// 之后的新发送不受影响。
+#[derive(Default)]
+pub struct PendingSends {
+    active: Mutex<HashSet<(String, u64)>>,
+    cancelled: Mutex<HashSet<(String, u64)>>,
+    next: AtomicU64,
+}
+
+impl PendingSends {
+    /// 登记一条待投递发送，返回 token。
+    pub fn begin(&self, chat_id: &str) -> u64 {
+        let token = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        self.active
+            .lock()
+            .expect("PendingSends.active 锁未被毒化")
+            .insert((chat_id.to_string(), token));
+        token
+    }
+
+    /// 取消该会话当前所有在途发送（之后 `begin` 的新发送不受影响）。
+    pub fn cancel(&self, chat_id: &str) {
+        let active = self.active.lock().expect("PendingSends.active 锁未被毒化");
+        let mut cancelled = self
+            .cancelled
+            .lock()
+            .expect("PendingSends.cancelled 锁未被毒化");
+        for entry in active.iter().filter(|(chat, _)| chat == chat_id) {
+            cancelled.insert(entry.clone());
+        }
+    }
+
+    /// 该 token 是否仍应投递（未被取消）。
+    pub fn still_wanted(&self, chat_id: &str, token: u64) -> bool {
+        !self
+            .cancelled
+            .lock()
+            .expect("PendingSends.cancelled 锁未被毒化")
+            .contains(&(chat_id.to_string(), token))
+    }
+
+    /// 测试用：两个登记集合都已清空（没有残留 token）。
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.active
+            .lock()
+            .expect("PendingSends.active 锁未被毒化")
+            .is_empty()
+            && self
+                .cancelled
+                .lock()
+                .expect("PendingSends.cancelled 锁未被毒化")
+                .is_empty()
+    }
+
+    /// 投递结束（成功 / 失败 / 取消）后清理登记，避免集合无限增长。
+    pub fn end(&self, chat_id: &str, token: u64) {
+        let key = (chat_id.to_string(), token);
+        self.active
+            .lock()
+            .expect("PendingSends.active 锁未被毒化")
+            .remove(&key);
+        self.cancelled
+            .lock()
+            .expect("PendingSends.cancelled 锁未被毒化")
+            .remove(&key);
+    }
+}
+
 /// Tauri managed state。
 pub struct AppState {
     /// 用户数据目录（rclaw.toml + agent/ 都在这里）。
@@ -71,6 +147,8 @@ pub struct AppState {
     pub start_error: RwLock<Option<String>>,
     /// Bot Mode：进行中的群聊编排登记（group_id → 取消令牌）。
     pub group_runs: crate::groups::GroupRuns,
+    /// 桌面发送命令的待投递登记（见 [`PendingSends`]）。
+    pub pending_sends: PendingSends,
 }
 
 impl AppState {
@@ -80,6 +158,7 @@ impl AppState {
             agent: RwLock::new(None),
             start_error: RwLock::new(None),
             group_runs: crate::groups::GroupRuns::new(),
+            pending_sends: PendingSends::default(),
         }
     }
 
@@ -240,5 +319,40 @@ impl AppState {
             .expect("AppState.agent 锁未被毒化")
             .as_ref()
             .map(|a| a.sync.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PendingSends;
+
+    #[test]
+    fn pending_sends_cancel_is_per_chat_and_new_sends_survive() {
+        let pending = PendingSends::default();
+        let a = pending.begin("c1");
+        let b = pending.begin("c1");
+        let other = pending.begin("c2");
+        assert!(pending.still_wanted("c1", a));
+        assert!(pending.still_wanted("c1", b));
+
+        pending.cancel("c1");
+        assert!(!pending.still_wanted("c1", a));
+        assert!(!pending.still_wanted("c1", b));
+        assert!(pending.still_wanted("c2", other), "其它会话不受影响");
+
+        // 取消之后的新发送不受影响（token 单调，不复用旧条目）。
+        let c = pending.begin("c1");
+        assert!(pending.still_wanted("c1", c));
+
+        pending.end("c1", a);
+        pending.end("c1", b);
+        pending.end("c1", c);
+        pending.end("c2", other);
+        assert!(pending.is_empty(), "end 必须同时清 active 与 cancelled");
+        // 清理后再登记同名会话：不会被旧取消状态误伤。
+        let d = pending.begin("c1");
+        assert!(pending.still_wanted("c1", d));
+        pending.end("c1", d);
+        assert!(pending.is_empty());
     }
 }

@@ -179,6 +179,7 @@ pub fn run() {
             commands::chat_restore,
             commands::chat_delete,
             commands::chat_rename,
+            commands::chat_record_id,
             commands::chat_pin,
             commands::chat_export_full,
             commands::agents_list,

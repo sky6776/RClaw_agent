@@ -1074,9 +1074,11 @@ export const api = {
       autoEvolve: input.autoEvolve,
     }),
 
-  /** 发送对话消息到指定会话；以 `/` 开头即斜杠命令（/search、/context、/cancel…）。 */
-  send: (chatId: string, content: string) =>
-    invoke<void>("send_message", { chatId, content }),
+  /** 发送对话消息到指定会话；以 `/` 开头即斜杠命令（/search、/context、/cancel…）。
+   *  `expectedRecordId` 是提交那一刻的会话行主键：后端在 presend 前拉取后复核，
+   *  记录已删除/重建时拒绝投递；占位会话（未落库）传 undefined。 */
+  send: (chatId: string, content: string, expectedRecordId?: number) =>
+    invoke<void>("send_message", { chatId, content, expectedRecordId }),
 
   cancel: (chatId: string) => invoke<void>("cancel", { chatId }),
 
@@ -1206,8 +1208,12 @@ export const api = {
     invoke<void>("chat_delete", { chatId, purge, expectedRecordId }),
 
   /** 重命名会话；标题去空白后为空 = 恢复自动派生标题（首条用户消息截断）。 */
-  chatRename: (chatId: string, title: string) =>
-    invoke<void>("chat_rename", { chatId, title }),
+  chatRename: (chatId: string, title: string, expectedRecordId?: number) =>
+    invoke<void>("chat_rename", { chatId, title, expectedRecordId }),
+
+  /** 会话行主键（不存在 → null）：占位改名竞态的重试用它做定向查询。 */
+  chatRecordId: (chatId: string) =>
+    invoke<number | null>("chat_record_id", { chatId }),
 
   /** 置顶 / 取消置顶会话；置顶的会话在侧栏列表最前（pinned 跟着会话同步）。
    *  行主键必传：本地空占位不可置顶，同键重建时后端拒绝旧确认。 */

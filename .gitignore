@@ -7,6 +7,13 @@
 
 # 本地配置与密钥（勿提交）
 rclaw.toml
+# ZCode 金融 MCP 凭据快照（scripts/zcode_tokens.py --snapshot 生成，含明文令牌）
+docs/zhipu-mcp-credentials.toml
+# 同一脚本的原子写临时文件（正常路径会替换/清理；兜底不入库，避免中断残留被 add -A 收走）
+.zcode-tokens-*
+# 本地临时工作区（诊断脚本、测试 home 等，可能含凭据副本或大文件；不入库）
+/work_tmp/
+/tmp_record/
 
 # OMC 本地运行态（会话 / 回放 / 调度状态等，运行时生成，勿提交）
 .omc/

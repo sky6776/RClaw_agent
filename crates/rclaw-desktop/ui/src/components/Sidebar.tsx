@@ -9,6 +9,7 @@ import type { BotEntry, ChatMeta, GroupRoom, SyncSessionMark, UsageSnapshot } fr
 import { useBackClose } from "../lib/backNav";
 import { syncTitle } from "../lib/syncUi";
 import { SyncMarkTags } from "./SyncBits";
+import ScrollingTitle from "./ScrollingTitle";
 import { ActivityIcon, BotIcon, GlobeIcon, ImportIcon, PlusIcon, SearchIcon, UsersIcon } from "./NavIcons";
 
 export interface SidebarProps {
@@ -18,6 +19,8 @@ export interface SidebarProps {
   chats: ChatMeta[];
   rooms: GroupRoom[];
   activeId: string;
+  /** 当前打开的群聊房间（侧栏对应行常驻滚动；没有打开时为 undefined）。 */
+  activeRoomId?: string;
   busyByChat: Record<string, boolean>;
   syncMarks: Record<string, SyncSessionMark>;
   syncOn: boolean;
@@ -26,11 +29,59 @@ export interface SidebarProps {
   activityPulse: boolean;
   usage: UsageSnapshot | null;
   homePath?: string;
+  /** 长会话名是否滚动显示（设置 → 通用与外观）。 */
+  titleScroll: boolean;
+  /** 外部（右键菜单「重命名」）发起的行内编辑请求：nonce 变化即进入该行的编辑态。 */
+  renameRequest?: {
+    chatId: string;
+    title: string;
+    /** 打开菜单时那一行的记录主键：提交时带回后端做同事务校验。 */
+    recordId?: number;
+    /** 重试时原样恢复的草稿（可为空串 = 用户清空了标题、要恢复派生标题）。 */
+    draft?: string;
+    /** 入队时的编辑代次：消费时若已被更新的编辑推进，这次请求作废。 */
+    token: number;
+    /** 入队那一刻该 chat 是否本地占位（消费时 `localChatIds` 可能已被刷新清掉）。 */
+    wasLocal?: boolean;
+    nonce: number;
+  } | null;
+  /** 请求已消费：App 只在 token 仍是当前请求时清掉它（避免误清新请求）。 */
+  onRenameRequestConsumed?: (token: number) => void;
+  /**
+   * 消费菜单请求的专属入口：入队 token 仍是当前代次才分配新 token（否则返回 null）。
+   * 与双击入口 `onRenameEditStart` 分开——双击总是开启新编辑。
+   */
+  onRenameRequestStart?: (
+    requestToken: number,
+    chatId?: string,
+    isRetry?: boolean,
+    wasLocal?: boolean,
+  ) => number | null;
   onOpenChat: (id: string) => void;
   onOpenRoom: (id: string) => void;
   onChatMenu: (chatId: string, title: string, recordId: number | undefined, x: number, y: number, trigger: HTMLElement) => void;
   onRoomMenu: (room: GroupRoom, x: number, y: number) => void;
-  onRename: (chatId: string, title: string) => Promise<void>;
+  /** 保存标题：ok=成功；retry=瞬时失败（可带着草稿重试）；stale=记录已换代（别再用旧身份重试）。 */
+  onRename: (
+    chatId: string,
+    title: string,
+    recordId?: number,
+  ) => Promise<"ok" | "retry" | "stale">;
+  /** 瞬时失败后重新发起编辑：交给 App 持有（抽屉关闭卸载本实例后，重开时仍能恢复草稿）。 */
+  onRenameRetry?: (
+    chatId: string,
+    title: string,
+    recordId: number | undefined,
+    token: number,
+  ) => void;
+  /** 开始一次编辑：App 记录跨挂载代次，旧的 retry 不能覆盖新编辑。返回本次编辑的 token。 */
+  onRenameEditStart: (
+    chatId?: string,
+    isRetry?: boolean,
+    wasLocal?: boolean,
+  ) => number;
+  /** 编辑结束（成功 / 记录换代 / Esc 取消）：按 token 让旧 retry 失效。 */
+  onRenameEditEnd: (token: number) => void;
   onArchive: (chatId: string, recordId: number | undefined) => void;
   onRestore: (chatId: string, recordId: number | undefined) => void;
   onDeleteChat: (chatId: string, title: string, recordId: number | undefined) => void;
@@ -65,6 +116,7 @@ export default function Sidebar({
   chats,
   rooms,
   activeId,
+  activeRoomId,
   busyByChat,
   syncMarks,
   syncOn,
@@ -73,11 +125,18 @@ export default function Sidebar({
   activityPulse,
   usage,
   homePath,
+  titleScroll,
+  renameRequest,
+  onRenameRequestConsumed,
+  onRenameRequestStart,
   onOpenChat,
   onOpenRoom,
   onChatMenu,
   onRoomMenu,
   onRename,
+  onRenameRetry,
+  onRenameEditStart,
+  onRenameEditEnd,
   onArchive,
   onRestore,
   onDeleteChat,
@@ -99,6 +158,56 @@ export default function Sidebar({
   const [botsError, setBotsError] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  /** 进入编辑时那一行的记录主键：提交时交给后端做「同一条记录」校验。 */
+  const [renamingRecord, setRenamingRecord] = useState<number | undefined>(undefined);
+  /** 编辑代次：提交失败时只有代次未变才回填，避免覆盖用户刚打开的另一行编辑。 */
+  const renameSeq = useRef(0);
+  /** 键盘聚焦的行（chat_id 或 `room:<id>`）：标题 span 收不到父按钮的焦点事件，由行驱动。 */
+  const [focusedRow, setFocusedRow] = useState<string | null>(null);
+  /** 本次编辑在 App 的跨挂载代次 token：retry 时带回，App 据此拒绝覆盖更新的编辑。 */
+  const editToken = useRef<number | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  // 右键 / 长按菜单的「重命名」由 App 发起（菜单在 App 层渲染）：请求到达即进入
+  // 对应行的编辑态。依赖整个请求对象：同一行连续重命名（nonce 递增）也会重新进入。
+  useEffect(() => {
+    if (!renameRequest) return;
+    const token = renameRequest.token;
+    // 消费时再校验一次代次：请求已渲染下来、effect 还没跑的间隙里，用户可能双击了
+    // 另一行（代次已推进）——此时旧请求作废，不能把编辑态抢回来。
+    const granted = onRenameRequestStart
+      ? onRenameRequestStart(
+          token,
+          renameRequest.chatId,
+          renameRequest.draft !== undefined,
+          renameRequest.wasLocal === true,
+        )
+      : onRenameEditStart(
+          renameRequest.chatId,
+          renameRequest.draft !== undefined,
+          renameRequest.wasLocal === true,
+        );
+    onRenameRequestConsumed?.(token);
+    if (granted === null) return;
+    renameSeq.current += 1;
+    editToken.current = granted;
+    setRenamingId(renameRequest.chatId);
+    // draft 存在时原样恢复（含空串：用户在清空标题、retry 不能变成会话 ID）。
+    setRenameDraft(
+      renameRequest.draft !== undefined
+        ? renameRequest.draft
+        : renameRequest.title || renameRequest.chatId,
+    );
+    setRenamingRecord(renameRequest.recordId);
+  }, [
+    renameRequest,
+    onRenameRequestConsumed,
+    onRenameRequestStart,
+    onRenameEditStart,
+  ]);
+  // 输入框挂载后滚进可见区（长列表里菜单可能贴着屏幕边缘弹出）。
+  useEffect(() => {
+    if (renamingId) renameInputRef.current?.scrollIntoView({ block: "nearest" });
+  }, [renamingId]);
   const [archivedOpen, setArchivedOpen] = useState(
     () => localStorage.getItem("rclaw_sidebar_archived_open") === "1",
   );
@@ -182,19 +291,42 @@ export default function Sidebar({
     : rooms;
 
   const startRename = (chat: ChatMeta) => {
+    renameSeq.current += 1;
+    editToken.current = onRenameEditStart(chat.chat_id);
     setRenamingId(chat.chat_id);
     setRenameDraft(chat.title || chat.chat_id);
+    setRenamingRecord(chat.record_id);
   };
   const commitRename = async () => {
     const id = renamingId;
     if (!id) return;
-    const title = renameDraft.trim();
+    // 空标题交给后端「恢复自动派生标题」（chat_rename 的空串语义），不再当成取消。
+    // 重试带回**原始草稿**（只在提交时 trim）：空白差异不能在重试里被吞掉。
+    const rawDraft = renameDraft;
+    const title = rawDraft.trim();
+    const recordId = renamingRecord;
+    const token = editToken.current ?? -1;
+    const seq = ++renameSeq.current;
     setRenamingId(null);
-    if (!title) return;
-    try {
-      await onRename(id, title);
-    } catch {
-      /* App 已提示 */
+    setRenamingRecord(undefined);
+    const result = await onRename(id, title, recordId).catch(() => "retry" as const);
+    if (result !== "retry" || seq !== renameSeq.current) {
+      // 成功 / 记录已换代（App 已回读列表并提示）/ 用户已开始另一行编辑：都不回填。
+      if (result !== "retry") {
+        // 只清理仍是本次编辑的本地 token（用户已开新编辑时别动它）。
+        if (editToken.current === token) editToken.current = null;
+        onRenameEditEnd(token);
+      }
+      return;
+    }
+    // 瞬时失败：带着原始草稿重新发起编辑。交给 App（抽屉可能已卸载本实例，重开时要恢复；
+    // 且 App 会核对编辑代次，旧的 retry 不会覆盖抽屉重开后的新编辑）。
+    if (onRenameRetry) {
+      onRenameRetry(id, rawDraft, recordId, token);
+    } else {
+      setRenamingId(id);
+      setRenameDraft(rawDraft);
+      setRenamingRecord(recordId);
     }
   };
 
@@ -219,13 +351,21 @@ export default function Sidebar({
           ))}
         {renamingId === chat.chat_id ? (
           <input
+            ref={renameInputRef}
             autoFocus
             value={renameDraft}
             onChange={(e) => setRenameDraft(e.target.value)}
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
               if (e.key === "Enter") void commitRename();
-              else if (e.key === "Escape") setRenamingId(null);
+              else if (e.key === "Escape") {
+                const token = editToken.current;
+                if (token !== null) {
+                  if (editToken.current === token) editToken.current = null;
+                  onRenameEditEnd(token);
+                }
+                setRenamingId(null);
+              }
             }}
             onBlur={() => void commitRename()}
             maxLength={120}
@@ -236,6 +376,8 @@ export default function Sidebar({
           <button
             onClick={() => onOpenChat(chat.chat_id)}
             onDoubleClick={() => startRename(chat)}
+            onFocus={() => setFocusedRow(chat.chat_id)}
+            onBlur={() => setFocusedRow(null)}
             onContextMenu={(e) => {
               e.preventDefault();
               onChatMenu(
@@ -263,7 +405,13 @@ export default function Sidebar({
                     <BotIcon />
                   </span>
                 )}
-                <span className="min-w-0 truncate">{title}</span>
+                <ScrollingTitle
+                  text={title}
+                  enabled={titleScroll}
+                  active={!activeRoomId && activeId === chat.chat_id}
+                  engaged={focusedRow === chat.chat_id}
+                  className="min-w-0 flex-1"
+                />
               </span>
               <SyncMarkTags mark={syncMarks[chat.chat_id]} />
             </div>
@@ -312,6 +460,8 @@ export default function Sidebar({
       />
       <button
         onClick={() => onOpenRoom(room.id)}
+        onFocus={() => setFocusedRow(`room:${room.id}`)}
+        onBlur={() => setFocusedRow(null)}
         className="min-w-0 flex-1 px-2 py-1.5 text-left max-md:py-2.5"
         title={`${room.name}（${room.members.length} 个成员）`}
       >
@@ -319,7 +469,13 @@ export default function Sidebar({
           <span className="shrink-0 text-gray-500">
             <UsersIcon />
           </span>
-          <span className="min-w-0 truncate">{room.name}</span>
+          <ScrollingTitle
+            text={room.name}
+            enabled={titleScroll}
+            active={room.id === activeRoomId}
+            engaged={focusedRow === `room:${room.id}`}
+            className="min-w-0 flex-1"
+          />
         </span>
       </button>
       <button
@@ -707,9 +863,14 @@ export default function Sidebar({
               <div className="space-y-0.5">
                 {visible(archived).map((chat) => (
                   <div key={chat.chat_id} className={rowClass(false)}>
-                    <span className="min-w-0 flex-1 truncate px-2 py-1.5 text-xs" title={chat.title || chat.chat_id}>
-                      {chat.title || chat.chat_id}
-                    </span>
+                    <div className="min-w-0 flex-1 px-2 py-1.5">
+                      <ScrollingTitle
+                        text={chat.title || chat.chat_id}
+                        enabled={titleScroll}
+                        active={false}
+                        className="text-xs text-gray-400"
+                      />
+                    </div>
                     <button
                       onClick={() => onRestore(chat.chat_id, chat.record_id)}
                       title="恢复此会话"

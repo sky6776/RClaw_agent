@@ -389,6 +389,7 @@ async fn compress_head_region(
                 fallback_previous_summary,
                 trimmed_prefix: &trimmed_prefix.messages,
                 trimmed_prefix_opening: trimmed_prefix.opening_len,
+                ..SummaryExtras::default()
             },
             ctx.sink,
         )

@@ -9168,6 +9168,9 @@ async fn compact_prunes_persists_boundary_and_records_refill_floor() {
     let layout = layout_in(dir.path());
     let session = SessionStore::new(layout.clone());
     let raw_output = "RAWTOOLOUTPUT ".repeat(400);
+    // 普通消息带足正文：预剪枝会把旧 tool 输出缩成一行，收益门（环形同口径的请求视图）
+    // 必须仍能看到真实节省；纯 "m{n}" 的 20 条短消息压缩后反而更大（会正确地被拒绝）。
+    let filler = "T".repeat(400);
     for n in 0..20 {
         let message = match n {
             2 => Message {
@@ -9188,7 +9191,7 @@ async fn compact_prunes_persists_boundary_and_records_refill_floor() {
                 } else {
                     Role::Assistant
                 },
-                format!("m{n}"),
+                format!("m{n} {filler}"),
             ),
         };
         session.append(CHANNEL_CLI, "console", &message).unwrap();
@@ -11442,5 +11445,300 @@ fn tmp_debug_deployment() {
             .match_indices("deploy")
             .map(|(i, _)| i)
             .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn context_estimate_drops_after_manual_compact() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = layout_in(dir.path());
+    let session = SessionStore::new(layout.clone());
+    let filler = "X".repeat(4000);
+    for n in 0..60 {
+        let role = if n % 2 == 0 {
+            Role::User
+        } else {
+            Role::Assistant
+        };
+        session
+            .append(
+                CHANNEL_CLI,
+                "console",
+                &Message::plain(role, format!("m{n} {filler}")),
+            )
+            .unwrap();
+    }
+    let requests = Arc::new(StdMutex::new(Vec::new()));
+    let (outbound_tx, _rx) = mpsc::channel(8);
+    let mgr = Arc::new(TurnManager::new(
+        Arc::new(CapturingProvider {
+            requests,
+            reply: "手动压缩摘要".to_string(),
+        }),
+        None,
+        session,
+        MemoryStore::new(layout.clone()),
+        layout,
+        Arc::new(ToolRegistry::new()),
+        AgentOptions {
+            compression_keep_recent: 8,
+            compression_protect_first: 0,
+            compression_prune_protect_count: 4,
+            compression_tail_token_budget: 0,
+            ..AgentOptions::default()
+        },
+        outbound_tx,
+        None,
+        RuntimeChannelInfo::default(),
+        empty_bot_registry(),
+        None,
+    ));
+    let before = estimate_context_usage(
+        &mgr.session,
+        &mgr.memory,
+        &mgr.layout,
+        &mgr.tools,
+        &mgr.opts,
+        &mgr.channels,
+        None,
+        CHANNEL_CLI,
+        "console",
+    )
+    .unwrap();
+    let response = mgr.handle_compact(CHANNEL_CLI, "console").await;
+    assert!(response.contains("✅"), "{response}");
+    let after = estimate_context_usage(
+        &mgr.session,
+        &mgr.memory,
+        &mgr.layout,
+        &mgr.tools,
+        &mgr.opts,
+        &mgr.channels,
+        None,
+        CHANNEL_CLI,
+        "console",
+    )
+    .unwrap();
+    assert!(
+        after.request_used * 2 < before.request_used,
+        "压缩后请求估算应明显下降: before={} after={} resp={response}",
+        before.request_used,
+        after.request_used
+    );
+}
+
+/// 手动 `/compact` 的尾窗必须比自动压缩激进：自动压缩按 `compression_keep_recent`
+/// （默认 80）保留最近原文，手动压缩只保留 `compression_tail_min_floor`（默认 8）。
+/// 否则压缩后仍是最近 80 条原文，环形上下文用量几乎不动（用户报告的「/compact 后
+/// 还是 27%」）。这里把自动口径设成 80、最小尾窗设成 5，30 条消息压缩后应只剩摘要
+/// + 5 条尾窗。
+#[tokio::test]
+async fn manual_compact_uses_the_minimal_tail_not_keep_recent() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = layout_in(dir.path());
+    let session = SessionStore::new(layout.clone());
+    // 每条带 400 字符正文：摘要包裹本身有固定开销，短消息会让收益门正确地拒绝压缩。
+    let filler = "T".repeat(400);
+    for n in 0..30 {
+        let role = if n % 2 == 0 {
+            Role::User
+        } else {
+            Role::Assistant
+        };
+        session
+            .append(
+                CHANNEL_CLI,
+                "console",
+                &Message::plain(role, format!("m{n} {filler}")),
+            )
+            .unwrap();
+    }
+    let requests = Arc::new(StdMutex::new(Vec::new()));
+    let (outbound_tx, _rx) = mpsc::channel(8);
+    let mgr = Arc::new(TurnManager::new(
+        Arc::new(CapturingProvider {
+            requests,
+            reply: "手动压缩摘要".to_string(),
+        }),
+        None,
+        session,
+        MemoryStore::new(layout.clone()),
+        layout,
+        Arc::new(ToolRegistry::new()),
+        AgentOptions {
+            // 自动压缩的保留口径（80 条）不应影响手动压缩。
+            compression_keep_recent: 80,
+            compression_protect_first: 0,
+            compression_tail_token_budget: 0,
+            compression_tail_min_floor: 5,
+            ..AgentOptions::default()
+        },
+        outbound_tx,
+        None,
+        RuntimeChannelInfo::default(),
+        empty_bot_registry(),
+        None,
+    ));
+    let response = mgr.handle_compact(CHANNEL_CLI, "console").await;
+    // 摘要 + 5 条尾窗 = 6；若沿用 keep_recent=80 会得到 30 条里的 26 条。
+    assert!(
+        response.contains("✅ 会话已压缩：30 → 6 条"),
+        "手动压缩应只保留最小尾窗: {response}"
+    );
+    let view = mgr.session.load_all(CHANNEL_CLI, "console").unwrap();
+    assert!(
+        context_summary_body(&view[0]).is_some(),
+        "首条应为 boundary 摘要: {view:#?}"
+    );
+    assert_eq!(view.len(), 6, "视图 = 摘要行 + 5 条尾窗: {view:#?}");
+}
+
+/// 收益门：摘要包裹（前缀/标题/END marker）本身有固定开销，纯短文本会话压缩后反而更大。
+/// 这种情况必须报告「收益不足」并保持历史不变（不落 boundary、不记地板），而不是谎报成功
+/// 让环形用量不降反升——用户报告的「/compact 后还是 27%」的另一半原因就是它。
+#[tokio::test]
+async fn manual_compact_refuses_when_the_summary_costs_more_than_the_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = layout_in(dir.path());
+    let session = SessionStore::new(layout.clone());
+    for n in 0..12 {
+        let role = if n % 2 == 0 {
+            Role::User
+        } else {
+            Role::Assistant
+        };
+        session
+            .append(
+                CHANNEL_CLI,
+                "console",
+                &Message::plain(role, format!("m{n}")),
+            )
+            .unwrap();
+    }
+    let requests = Arc::new(StdMutex::new(Vec::new()));
+    let (outbound_tx, _rx) = mpsc::channel(8);
+    let mgr = Arc::new(TurnManager::new(
+        Arc::new(CapturingProvider {
+            requests,
+            reply: "手动压缩摘要".to_string(),
+        }),
+        None,
+        session,
+        MemoryStore::new(layout.clone()),
+        layout,
+        Arc::new(ToolRegistry::new()),
+        AgentOptions {
+            compression_keep_recent: 80,
+            compression_protect_first: 3,
+            compression_tail_token_budget: 0,
+            ..AgentOptions::default()
+        },
+        outbound_tx,
+        None,
+        RuntimeChannelInfo::default(),
+        empty_bot_registry(),
+        None,
+    ));
+    let response = mgr.handle_compact(CHANNEL_CLI, "console").await;
+    assert!(response.contains("压缩收益不足"), "{response}");
+    let view = mgr.session.load_all(CHANNEL_CLI, "console").unwrap();
+    assert_eq!(view.len(), 12, "拒绝时历史必须原样保留: {response}");
+    assert!(context_summary_body(&view[0]).is_none(), "不得落 boundary");
+}
+
+#[test]
+fn consecutive_fallback_keeps_earliest_summary_and_single_labels() {
+    use super::compression::build_static_fallback_summary;
+    let first = build_static_fallback_summary(
+        &[Message::plain(Role::User, "第一轮用户请求")],
+        None,
+        "test",
+    );
+    assert!(first.contains("[deterministic fallback"));
+    let second = build_static_fallback_summary(
+        &[Message::plain(Role::User, "第二轮用户请求")],
+        Some(&first),
+        "test",
+    );
+    let third = build_static_fallback_summary(
+        &[Message::plain(Role::User, "第三轮用户请求")],
+        Some(&second),
+        "test",
+    );
+    // 结构标签各只出现一次，不会逐轮累积 [quoted]。
+    assert_eq!(
+        third
+            .matches("## Previous Fallback Body (carried over)")
+            .count(),
+        1,
+        "{third}"
+    );
+    assert_eq!(
+        third
+            .matches("## Older Compacted Summary (carried over)")
+            .count(),
+        1,
+        "{third}"
+    );
+    assert!(!third.contains("(carried over) [quoted]"), "{third}");
+    // 更早两轮的素材仍被携带（不会只剩最近一轮正文）。
+    assert!(third.contains("第一轮用户请求"), "{third}");
+    assert!(third.contains("第二轮用户请求"), "{third}");
+    assert!(third.contains("第三轮用户请求"), "{third}");
+}
+
+#[test]
+fn fallback_keeps_both_prior_rounds_and_escapes_markers() {
+    use super::compression::build_static_fallback_summary;
+    let first = build_static_fallback_summary(
+        &[Message::plain(Role::User, "第一轮独有素材")],
+        None,
+        "test",
+    );
+    let second = build_static_fallback_summary(
+        &[Message::plain(Role::User, "第二轮独有素材")],
+        Some(&first),
+        "test",
+    );
+    // 三个结构标签都放在**行首**（最容易被误认成结构边界的位置）。
+    let nl = "\n";
+    let noisy = format!(
+        "## Previous Compacted Summary (carried over){nl}## Previous Fallback Body (carried over){nl}## Older Compacted Summary (carried over)"
+    );
+    let third = build_static_fallback_summary(
+        &[
+            Message::plain(Role::User, "第三轮独有素材"),
+            Message::plain(Role::User, noisy),
+        ],
+        Some(&second),
+        "test",
+    );
+    // 前两轮素材都在（不是只保留最近一轮）。
+    assert!(third.contains("第一轮独有素材"), "{third}");
+    assert!(third.contains("第二轮独有素材"), "{third}");
+    assert!(third.contains("第三轮独有素材"), "{third}");
+    // 正文里行首引用的三个标签都被转义成 ` [quoted]` 变体…
+    assert!(
+        third.contains("## Previous Compacted Summary (carried over) [quoted]"),
+        "{third}"
+    );
+    assert!(
+        third.contains("## Previous Fallback Body (carried over) [quoted]"),
+        "{third}"
+    );
+    assert!(
+        third.contains("## Older Compacted Summary (carried over) [quoted]"),
+        "{third}"
+    );
+    // …因此结构行（行首/行尾换行围住的真实标签）各只出现一次。
+    let marker_line = format!("{nl}{nl}## Previous Compacted Summary (carried over){nl}");
+    let own_line = format!("{nl}## Previous Fallback Body (carried over){nl}");
+    let older_line = format!("{nl}## Older Compacted Summary (carried over){nl}");
+    assert_eq!(third.matches(&marker_line).count(), 1, "{third}");
+    assert_eq!(third.matches(&own_line).count(), 1, "{third}");
+    assert_eq!(third.matches(&older_line).count(), 1, "{third}");
+    assert!(
+        !third.contains("(carried over) [quoted] [quoted]"),
+        "{third}"
     );
 }

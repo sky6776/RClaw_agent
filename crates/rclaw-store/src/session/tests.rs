@@ -2385,11 +2385,13 @@ fn fork_notice_reaches_model_context_but_stays_out_of_replay() {
     // 受保护头部 = 告知行（child[3]）；尾窗 m4（child[4]）。
     s.append_compaction("cli", "c-fork", &summary, Some(child[3].id), child[4].id)
         .unwrap();
-    // 告知行随压缩退出视图（meta 行不进保留窗口）。
-    assert_eq!(
-        texts(&s.load_all("cli", "c-fork").unwrap()),
-        vec!["m0", "m1", "m2", "[CONTEXT COMPACTION] summary", "m4"]
-    );
+    // 告知行是「普通行」（与 plain_message_exists 同口径，见 MODEL_VISIBLE_ROW）：落在
+    // 受保护头部时继续留在模型视图里；压缩视图只排除 boundary 等内部 meta 行。
+    let view = texts(&s.load_all("cli", "c-fork").unwrap());
+    assert_eq!(view.len(), 6, "{view:?}");
+    assert!(view[3].contains("【会话分叉】"), "{view:?}");
+    assert_eq!(view[4], "[CONTEXT COMPACTION] summary", "{view:?}");
+    assert_eq!(view[5], "m4", "{view:?}");
     // tail_from 回退到上一 boundary 尾窗之前 → 被拒（告知行不得让校验被静默跳过）。
     let err = s
         .append_compaction("cli", "c-fork", &summary, Some(child[0].id), child[1].id)
@@ -2597,4 +2599,172 @@ fn delta_page_fullness_counts_raw_rows_not_parsed_messages() {
     let third = s.load_chat_delta("cli", "c", second.cursor, 2).unwrap();
     assert!(third.messages.is_empty() && !third.more);
     assert_eq!(third.cursor, v3);
+}
+
+#[test]
+fn compaction_guarded_covers_cancel_watermark_and_session_identity() {
+    let (_g, s) = store();
+    let ids = chat_sequence(&s, 6);
+    let summary = Message::plain(Role::User, "[CONTEXT COMPACTION] S");
+    let (view, watermark) = s.load_active_with_watermark("cli", "c").unwrap();
+    assert_eq!(view.len(), 6);
+    let watermark = watermark.expect("会话存在");
+
+    // 取消：一行不写。
+    let out = s
+        .append_compaction_guarded(
+            "cli",
+            "c",
+            &summary,
+            Some(ids[1]),
+            ids[3],
+            Some(watermark),
+            &|| true,
+        )
+        .unwrap();
+    assert_eq!(out, CompactionAppend::Cancelled);
+    assert_eq!(s.load_all("cli", "c").unwrap().len(), 6);
+
+    // 水位不一致：Superseded（一行不写）。
+    let stale = SessionWatermark {
+        max_message_id: watermark.max_message_id + 1,
+        ..watermark
+    };
+    let out = s
+        .append_compaction_guarded(
+            "cli",
+            "c",
+            &summary,
+            Some(ids[1]),
+            ids[3],
+            Some(stale),
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(out, CompactionAppend::Superseded);
+    assert_eq!(s.load_all("cli", "c").unwrap().len(), 6);
+
+    // 行主键不同（同键删除后重建）：SessionMissing。
+    let replaced = SessionWatermark {
+        row_id: watermark.row_id + 99,
+        ..watermark
+    };
+    let out = s
+        .append_compaction_guarded(
+            "cli",
+            "c",
+            &summary,
+            Some(ids[1]),
+            ids[3],
+            Some(replaced),
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(out, CompactionAppend::SessionMissing);
+
+    // 正常：写入 boundary，视图 = 受保护头部 + 摘要 + 尾窗。
+    let out = s
+        .append_compaction_guarded(
+            "cli",
+            "c",
+            &summary,
+            Some(ids[1]),
+            ids[3],
+            Some(watermark),
+            &|| false,
+        )
+        .unwrap();
+    match out {
+        CompactionAppend::Inserted(id) => assert!(id > ids[5], "boundary id={id}"),
+        other => panic!("期望 Inserted，得到 {other:?}"),
+    }
+    assert_eq!(
+        texts(&s.load_all("cli", "c").unwrap()),
+        vec!["m0", "m1", "[CONTEXT COMPACTION] S", "m3", "m4", "m5"]
+    );
+}
+
+#[test]
+fn title_checked_distinguishes_placeholder_record_and_rebuild() {
+    let (_g, s) = store();
+    // 占位（无 session 行）：允许先写 kv（首条消息落库后会话出现即带上它）。
+    s.set_session_title_checked("cli", "ghost", "先起的名字", None)
+        .unwrap();
+    assert_eq!(
+        s.session_titles("cli")
+            .unwrap()
+            .get("ghost")
+            .map(String::as_str),
+        Some("先起的名字")
+    );
+
+    // 行出现后，占位身份过期：expected=None 被拒（同键重建不能误改）。
+    s.append("cli", "ghost", &Message::plain(Role::User, "首条"))
+        .unwrap();
+    let err = s
+        .set_session_title_checked("cli", "ghost", "再改", None)
+        .unwrap_err();
+    assert!(err.to_string().contains("会话记录已变化"), "{err}");
+
+    // 带正确行主键：允许；带旧/错行主键：拒绝。
+    let row = s.session_row_id("cli", "ghost").unwrap().expect("会话存在");
+    s.set_session_title_checked("cli", "ghost", "已落库", Some(row))
+        .unwrap();
+    assert_eq!(
+        s.session_titles("cli")
+            .unwrap()
+            .get("ghost")
+            .map(String::as_str),
+        Some("已落库")
+    );
+    let err = s
+        .set_session_title_checked("cli", "ghost", "错代", Some(row + 1))
+        .unwrap_err();
+    assert!(err.to_string().contains("会话记录已变化"), "{err}");
+}
+
+#[test]
+fn compaction_guarded_rechecks_cancel_after_anchor_validation() {
+    let (_g, s) = store();
+    let ids = chat_sequence(&s, 6);
+    let summary = Message::plain(Role::User, "[CONTEXT COMPACTION] S");
+    let (_, watermark) = s.load_active_with_watermark("cli", "c").unwrap();
+    let watermark = watermark.expect("会话存在");
+    // 第一次（进入事务）返回 false，第二次（锚点校验后、插入前）返回 true：必须 Cancelled。
+    let calls = std::cell::Cell::new(0u32);
+    let out = s
+        .append_compaction_guarded(
+            "cli",
+            "c",
+            &summary,
+            Some(ids[1]),
+            ids[3],
+            Some(watermark),
+            &|| {
+                let n = calls.get();
+                calls.set(n + 1);
+                n > 0
+            },
+        )
+        .unwrap();
+    assert_eq!(out, CompactionAppend::Cancelled);
+    assert_eq!(calls.get(), 2, "应执行两次取消检查");
+    assert_eq!(s.load_all("cli", "c").unwrap().len(), 6);
+}
+
+#[test]
+fn session_row_id_unknown_chat_is_none() {
+    let (_g, s) = store();
+    // 未落库的占位：没有会话行。
+    assert_eq!(s.session_row_id("cli", "ghost").unwrap(), None);
+    let (_view, watermark) = s.load_active_with_watermark("cli", "ghost").unwrap();
+    assert!(watermark.is_none());
+    // 有消息后返回行主键（水位里的 row_id 与之一致）。
+    chat_sequence(&s, 1);
+    let (_view, watermark) = s.load_active_with_watermark("cli", "c").unwrap();
+    let watermark = watermark.expect("会话存在");
+    assert_eq!(
+        s.session_row_id("cli", "c").unwrap(),
+        Some(watermark.row_id)
+    );
 }

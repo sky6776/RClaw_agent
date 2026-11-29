@@ -751,19 +751,64 @@ pub async fn send_message(
     state: State<'_, AppState>,
     chat_id: String,
     content: String,
+    expected_record_id: Option<i64>,
 ) -> Result<(), String> {
+    // typed `/cancel`（精确匹配）走同一条命令时也要撤销在途待投递（后端兜底；前端已把
+    // typed `/cancel` 路由到停止入口）。`/cancellation` 之类的正文不算。
+    if content.trim() == "/cancel" {
+        state.pending_sends.cancel(&chat_id);
+    }
+    // 用户「停止」可能早于内容入队：先登记待投递，presend 结束再复核是否已被取消
+    // （否则 /cancel 会被 runtime 当成「没有正在运行的任务」，原消息随后照常发出）。
+    let token = state.pending_sends.begin(&chat_id);
     // 多端同步：这个会话在别的设备上刚写的内容先拉下来，尽量不分叉。不是每次发送都拉：
     // 同步没开或暂停、会话不参与同步、五秒内刚拉过、斜杠命令、上次访问存储失败都直接
     // 跳过；真要拉的时候最多等 `presend_pull_wait_ms`（默认 1.5 秒），到点照常发送。
     if let Some(engine) = state.sync() {
         engine.presend(CHANNEL_DESKTOP, &chat_id, &content).await;
     }
-    agent::send(&app, chat_id, content).await
+    if !state.pending_sends.still_wanted(&chat_id, token) {
+        state.pending_sends.end(&chat_id, token);
+        return Err("发送已取消（消息未发送）".to_string());
+    }
+    // 等待（presend / 改名）期间同键记录可能被删除或重建：按提交时的记录主键复核，
+    // 不把消息投到替代记录上。占位会话（expected=None）不受此限——首条消息会创建记录。
+    if let (Some(expected), Some(session)) = (expected_record_id, state.session()) {
+        let chat = chat_id.clone();
+        let actual = match run_blocking("校验会话记录", move || {
+            session
+                .session_row_id(CHANNEL_DESKTOP, &chat)
+                .map_err(|e| format!("校验会话记录失败：{e}"))
+        })
+        .await
+        {
+            Ok(actual) => actual,
+            Err(e) => {
+                // 提前返回也要清理登记，避免集合泄漏。
+                state.pending_sends.end(&chat_id, token);
+                return Err(e);
+            }
+        };
+        if actual != Some(expected) {
+            state.pending_sends.end(&chat_id, token);
+            return Err("会话记录已变化，消息未发送".to_string());
+        }
+    }
+    let result = agent::send(&app, chat_id.clone(), content).await;
+    state.pending_sends.end(&chat_id, token);
+    result
 }
 
 /// 取消指定会话的 running turn（复用 /cancel 语义：路由层立即回执）。
 #[tauri::command]
-pub async fn cancel(app: AppHandle, chat_id: String) -> Result<(), String> {
+pub async fn cancel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    chat_id: String,
+) -> Result<(), String> {
+    // 还在 presend 里排队的待投递：runtime 此时还没有 turn，/cancel 管不到它，
+    // 必须先按会话撤销（见 `PendingSends`）。
+    state.pending_sends.cancel(&chat_id);
     agent::send(&app, chat_id, "/cancel".to_string()).await
 }
 
@@ -847,11 +892,15 @@ pub async fn chat_list(state: State<'_, AppState>) -> Result<Vec<ChatDto>, Strin
 
 /// 重命名会话（双击 / 右键菜单触发行内编辑）。标题去空白后为空 = 恢复自动派生标题。
 /// 标题存在库里（`kv`），不动会话记录本身；参与同步的会话，新名字随后传到其他设备。
+///
+/// `expected_record_id`：界面进入编辑时那一行的记录主键（本地占位为空）。写入事务内
+/// 校验「这条会话仍是界面看到的那条」，防止同步删除后同 chat_id 重建的记录被误改。
 #[tauri::command]
 pub async fn chat_rename(
     state: State<'_, AppState>,
     chat_id: String,
     title: String,
+    expected_record_id: Option<i64>,
 ) -> Result<(), String> {
     if !is_valid_chat_id(&chat_id) {
         return Err(format!("非法会话 id: {chat_id}"));
@@ -862,12 +911,44 @@ pub async fn chat_rename(
     let session = state.session().ok_or("agent 尚未启动")?;
     run_blocking("重命名会话", move || {
         session
-            .set_session_title(CHANNEL_DESKTOP, &chat_id, title.trim())
+            .set_session_title_checked(CHANNEL_DESKTOP, &chat_id, title.trim(), expected_record_id)
             .map_err(|e| format!("重命名会话失败: {e}"))
     })
     .await?;
     notify_sync_local_change(&state);
     Ok(())
+}
+
+/// 会话行主键查询的实现：命令层只做参数注入（非法 id / agent 未启动 / 正常查询
+/// 都在这里判定，便于单测；Tauri 命令本身不持有可构造的 State）。
+async fn chat_record_id_impl(
+    session: Option<rclaw_store::session::SessionStore>,
+    chat_id: String,
+) -> Result<Option<i64>, String> {
+    if !is_valid_chat_id(&chat_id) {
+        return Err(format!("非法会话 id: {chat_id}"));
+    }
+    let session = session.ok_or("agent 尚未启动")?;
+    run_blocking("查询会话记录", move || {
+        session
+            .session_row_id(CHANNEL_DESKTOP, &chat_id)
+            .map_err(|e| format!("查询会话记录失败：{e}"))
+    })
+    .await
+}
+
+/// 会话行主键（不存在 → `None`）。占位改名竞态的重试用它做**定向**查询；不拉整张
+/// 会话列表，避免一次慢 `chat_list` 把同会话后续改名挡在写队列里。
+///
+/// 命令层只做 `State` 注入与一行转发，**没有独立逻辑，故不单独测试**（Tauri 的
+/// `State` 无法在单测里构造）；参数校验/查询/错误文案都在 `chat_record_id_impl`
+/// （`chat_record_id_tests` 覆盖 impl、闭包结果与 JoinError）。把逻辑搬回这里前请补测试。
+#[tauri::command]
+pub async fn chat_record_id(
+    state: State<'_, AppState>,
+    chat_id: String,
+) -> Result<Option<i64>, String> {
+    chat_record_id_impl(state.session(), chat_id).await
 }
 
 /// 置顶 / 取消置顶会话（侧栏右键/长按菜单）。置顶存在库里（`kv`），跟着会话同步；
@@ -10922,5 +11003,74 @@ mod history_entries_tests {
         assert!(paired[0].is_none());
         assert_eq!(paired[1].map(|cp| cp.id), Some(1));
         assert_eq!(paired[2].map(|cp| cp.id), Some(3));
+    }
+}
+
+#[cfg(test)]
+mod chat_record_id_tests {
+    use super::{chat_record_id_impl, CHANNEL_DESKTOP};
+    use rclaw_core::{Message, Role};
+    use rclaw_store::fs::Layout;
+    use rclaw_store::session::SessionStore;
+
+    #[tokio::test]
+    async fn rejects_invalid_id_and_missing_agent() {
+        let err = chat_record_id_impl(None, "bad/id".to_string())
+            .await
+            .unwrap_err();
+        assert!(err.contains("非法会话 id"), "{err}");
+        let err = chat_record_id_impl(None, "ok-id".to_string())
+            .await
+            .unwrap_err();
+        assert!(err.contains("agent 尚未启动"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_blocking_propagates_closure_result() {
+        let ok = super::run_blocking("测试", || Ok::<i32, String>(7))
+            .await
+            .unwrap();
+        assert_eq!(ok, 7);
+        let err = super::run_blocking("测试", || Err::<i32, String>("boom".to_string()))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "boom");
+    }
+
+    #[tokio::test]
+    async fn run_blocking_reports_join_error_without_panicking_caller() {
+        let err = super::run_blocking("测试查询", || -> Result<i32, String> {
+            panic!("boom in blocking task")
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("测试查询任务失败"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unknown_chat_is_none_and_existing_chat_returns_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(Layout::new(dir.path().join("agent")));
+        assert_eq!(
+            chat_record_id_impl(Some(store.clone()), "ghost".to_string())
+                .await
+                .unwrap(),
+            None
+        );
+        store
+            .append(CHANNEL_DESKTOP, "c1", &Message::plain(Role::User, "hi"))
+            .unwrap();
+        let row = chat_record_id_impl(Some(store.clone()), "c1".to_string())
+            .await
+            .unwrap()
+            .expect("会话应已落库");
+        assert!(row > 0);
+        // 再查一次稳定返回同一行主键。
+        assert_eq!(
+            chat_record_id_impl(Some(store), "c1".to_string())
+                .await
+                .unwrap(),
+            Some(row)
+        );
     }
 }

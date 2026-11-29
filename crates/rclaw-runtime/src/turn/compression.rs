@@ -892,10 +892,129 @@ pub(super) fn numbered(items: &[String], limit: usize) -> String {
 
 /// LLM 摘要失败时，本地提取 user asks / actions / blockers / files 拼成 handoff。
 ///
+/// 把内容里引用到的结构标记替换成 `[quoted]` 变体；**幂等**：已带后缀的不再追加，
+/// 避免连续 fallback 逐轮累积 `[quoted] [quoted]` 并吃掉携带块预算。
+fn escape_structure_marker(text: &str, marker: &str) -> String {
+    let quoted = format!("{marker} [quoted]");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(marker) {
+        out.push_str(&rest[..idx]);
+        let after = idx + marker.len();
+        if rest[after..].starts_with(" [quoted]") {
+            out.push_str(marker);
+        } else {
+            out.push_str(&quoted);
+        }
+        rest = &rest[after..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 先按预算截断、再对结构标记做幂等转义：截断在前，避免预算切在 ` [quoted]` 中间时
+/// 留下一条裸标记（会被下一轮/当前摘要当成结构行）。转义会加长文本，按截断结果里
+/// 的标记出现次数预留 ` [quoted]`（9 字符）/处，保证输出仍不超过 `budget`。
+fn truncate_body_and_escape(text: &str, budget: usize, markers: &[&str]) -> String {
+    const SUFFIX: usize = 9; // len(" [quoted]")
+    if budget == 0 {
+        return String::new();
+    }
+    /// 只数「尚未带 ` [quoted]`」的出现：已转义的内容不会被再次加长。
+    fn unquoted_occurrences(text: &str, marker: &str) -> usize {
+        let mut count = 0;
+        let mut rest = text;
+        while let Some(idx) = rest.find(marker) {
+            let after = idx + marker.len();
+            if !rest[after..].starts_with(" [quoted]") {
+                count += 1;
+            }
+            rest = &rest[after..];
+        }
+        count
+    }
+    /// 与 `truncate_chars(text, keep)` 同口径的切片（保留前缀、超长时末尾加省略号）。
+    fn slice_keep(text: &str, total: usize, keep: usize) -> String {
+        if keep >= total {
+            return text.to_string();
+        }
+        let mut out: String = text.chars().take(keep - 1).collect();
+        out.push('…');
+        out
+    }
+
+    let total = text.chars().count();
+    let max_keep = budget.min(total);
+    // 需要 = 实际输出长度 + 9×未转义标记数；它随 keep 单调不减，二分找最大的可行 keep。
+    let need = |keep: usize| -> usize {
+        let raw = slice_keep(text, total, keep);
+        raw.chars().count()
+            + markers
+                .iter()
+                .map(|marker| unquoted_occurrences(&raw, marker))
+                .sum::<usize>()
+                * SUFFIX
+    };
+    let (mut lo, mut hi) = (1usize, max_keep);
+    let mut best = 1usize;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        if need(mid) <= budget {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out = slice_keep(text, total, best);
+    for marker in markers {
+        out = escape_structure_marker(&out, marker);
+    }
+    out
+}
+
+/// 保留文本**末尾** `max_chars` 个字符（前面加省略号）：按「旧→新」排序的合并内容被
+/// 限长时先丢最旧的一段，保留最近上下文（与 `truncate_chars` 的保留前缀方向相反）。
+fn truncate_chars_tail(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    match max_chars {
+        0 => String::new(),
+        // 只允许 1 个字符时别无选择：返回最后一个字符本身（省略号会占掉全部额度）。
+        1 => text.chars().last().map(String::from).unwrap_or_default(),
+        _ => {
+            let skip = total - (max_chars - 1);
+            let mut out = String::from("…");
+            out.extend(text.chars().skip(skip));
+            out
+        }
+    }
+}
+
 /// 输入是即将被丢弃的中间窗口消息（`to_summarize`）。结果喂给
 /// [`apply_summary_to_compressed_history`]，与 LLM 摘要走同一条装配路径。
-pub(crate) fn build_static_fallback_summary(messages: &[Message], reason: &str) -> String {
+///
+/// `previous_summary`：二次压缩时活动视图里已有的旧摘要正文。它在本轮被摘要区之外
+/// （只通过 prompt 交给 LLM），确定性 fallback 必须**原样带上**——否则新 boundary 会把
+/// 旧摘要独有的上下文从活动视图移除（fallback 只认识本轮素材）。
+pub(crate) fn build_static_fallback_summary(
+    messages: &[Message],
+    previous_summary: Option<&str>,
+    reason: &str,
+) -> String {
     const MAX: usize = 8;
+    /// 旧摘要整段带入的上限：连续 fallback 压缩时摘要会链式累积，必须有硬上限。
+    const CARRIED_MAX_CHARS: usize = 6_000;
+    /// fallback 摘要里「携带旧摘要」段的标题（连续 fallback 时据此剥掉更老的一层）。
+    const FALLBACK_CARRIED_MARKER: &str = "## Previous Compacted Summary (carried over)";
+    /// 携带块内「上一轮正文」的来源标签（连续 fallback 时与更早摘要分段）。
+    const FALLBACK_CARRIED_OWN_LABEL: &str = "## Previous Fallback Body (carried over)\n";
+    /// 携带块内「更早摘要」的来源标签。第三代连续 fallback 用它在嵌套块里定位最早的摘要。
+    const FALLBACK_CARRIED_OLDER_LABEL: &str = "## Older Compacted Summary (carried over)\n";
+    /// fallback 摘要首行的固定前缀：只有它说明上一轮摘要也是 fallback（才需要剥离携带块）。
+    const FALLBACK_HEADER_PREFIX: &str = "[deterministic fallback";
     let mut user_asks: Vec<String> = Vec::new();
     let mut actions: Vec<String> = Vec::new();
     let mut blockers: Vec<String> = Vec::new();
@@ -965,8 +1084,110 @@ pub(crate) fn build_static_fallback_summary(messages: &[Message], reason: &str) 
     let actions_b = numbered(&actions, 8);
     let blockers_b = bullets(&blockers, 5);
     let files_b = bullets(&files, 10);
+    // 旧摘要整段带上（它在下一份活动视图里是【唯一】保留旧上下文的载体）。放在
+    // **末尾**并带固定标记：下一轮只需按标记位置截取「上一轮自己的正文」，不必再猜
+    // 哪一行 `## Active Task` 才是真的（旧摘要里引用到的用户文本也可能含同名标题）。
+    let previous_b = previous_summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            // 只有「上一轮也是 fallback 摘要」才需要拆出它末尾的携带块；LLM 摘要里即使
+            // 引用了同名标题也原样保留（不做任何基于文本的切分）。
+            let (own, prev_carried) = if s.starts_with(FALLBACK_HEADER_PREFIX) {
+                // 我们生成的携带块固定是 `\n\n<marker>\n<body>\n`，且位于末尾：取最后一个
+                // 完整分隔序列之前的内容为「上一轮正文」，之后为「更早携带的旧摘要」。
+                let separator = format!("\n\n{FALLBACK_CARRIED_MARKER}\n");
+                match s.rfind(&separator) {
+                    Some(idx) => (s[..idx].trim_end(), s[idx + separator.len()..].trim_end()),
+                    None => (s, ""),
+                }
+            } else {
+                (s, "")
+            };
+            // 先解析上一轮携带块（**在**转义之前：真实标签必须原样可定位），再对两段
+            // 各自转义——内容里引用到的分隔标题 / 来源标签都换成带后缀的变体，保证整份
+            // 摘要里只有我们写的那些行是真正的结构边界。
+            //
+            // 上一轮的块是「上一轮正文 + 更早摘要」两段；更早摘要段本身还含更早的若干轮。
+            // 新一轮的「旧摘要」段 = 更早摘要 + 上一轮正文（旧摘要在前），两段合并后再统一
+            // 限长——中间轮次独有的上下文不会因为只取 `Older` 段而整段消失。
+            let (prev_own, prev_old) = match prev_carried.find(FALLBACK_CARRIED_OLDER_LABEL) {
+                Some(idx) => {
+                    let own_part = prev_carried[..idx].trim_end();
+                    let own_part = own_part
+                        .strip_prefix(FALLBACK_CARRIED_OWN_LABEL)
+                        .unwrap_or(own_part)
+                        .trim_start();
+                    (
+                        own_part,
+                        prev_carried[idx + FALLBACK_CARRIED_OLDER_LABEL.len()..].trim_end(),
+                    )
+                }
+                None => (
+                    prev_carried
+                        .strip_prefix(FALLBACK_CARRIED_OWN_LABEL)
+                        .unwrap_or(prev_carried)
+                        .trim(),
+                    "",
+                ),
+            };
+            let oldest_raw = if prev_own.is_empty() {
+                prev_old.to_string()
+            } else if prev_old.is_empty() {
+                prev_own.to_string()
+            } else {
+                // 「旧摘要」在前、「上一轮正文」在后：两者合计被限长时保留尾部（较新）。
+                format!("{prev_old}\n\n{prev_own}")
+            };
+            let quoted = |text: &str| {
+                let mut out = escape_structure_marker(text, FALLBACK_CARRIED_MARKER);
+                for label in [FALLBACK_CARRIED_OWN_LABEL, FALLBACK_CARRIED_OLDER_LABEL] {
+                    out = escape_structure_marker(&out, label.trim_end());
+                }
+                out
+            };
+            let own = quoted(own);
+            let oldest = quoted(&oldest_raw);
+            if oldest.is_empty() {
+                // 单段：固定开销 = 前缀 `\n\n<marker>\n` + 结尾换行。
+                let fixed = 2 + FALLBACK_CARRIED_MARKER.chars().count() + 1 + 1;
+                let budget = CARRIED_MAX_CHARS.saturating_sub(fixed);
+                format!(
+                    "\n\n{FALLBACK_CARRIED_MARKER}\n{}\n",
+                    truncate_chars(&own, budget)
+                )
+            } else {
+                // 双段：固定开销按**实际拼接格式**扣除（前缀 + 两段标签 + 段间空行 + 结尾），
+                // 保证整个携带块（含外层分隔标题）不超 CARRIED_MAX_CHARS。
+                let fixed = 2
+                    + FALLBACK_CARRIED_MARKER.chars().count()
+                    + 1
+                    + FALLBACK_CARRIED_OWN_LABEL.chars().count()
+                    + 2
+                    + FALLBACK_CARRIED_OLDER_LABEL.chars().count()
+                    + 1;
+                let budget = CARRIED_MAX_CHARS.saturating_sub(fixed);
+                // 按两段**实际长度**分配，允许借用对方余量（旧摘要很短时正文可用满额度）；
+                // 只有合计超限时才各让一步：正文先拿一半，剩余给更早摘要，旧摘要用不完的
+                // 额度再回补正文。这样「更早摘要占满 1/3 配额、正文整段消失」不会发生。
+                let own_need = own.chars().count();
+                let oldest_need = oldest.chars().count();
+                let mut own_budget = own_need.min(budget / 2);
+                let oldest_budget = oldest_need.min(budget - own_budget);
+                own_budget += (budget - own_budget - oldest_budget).min(own_need - own_budget);
+                format!(
+                    "\n\n{FALLBACK_CARRIED_MARKER}\n{FALLBACK_CARRIED_OWN_LABEL}{}\n\n{FALLBACK_CARRIED_OLDER_LABEL}{}\n",
+                    truncate_chars(&own, own_budget),
+                    truncate_chars_tail(&oldest, oldest_budget)
+                )
+            }
+        })
+        .unwrap_or_default();
 
-    let body = format!(
+    // 本轮正文（结构化部分）里若原样出现分隔标题（用户摘录 / 工具输出），下一轮剥离携带块
+    // 的 `rfind` 会把它当成自己写的分隔行，把后面的正文当携带块截掉。先替换成带后缀的
+    // 变体：保证整份摘要里只有末尾那一行是真正的分隔序列。
+    let body_core = format!(
         "[deterministic fallback — LLM 摘要不可用：{reason}]\n\n\
          ## Active Task\n{active_task}\n\n\
          ## Goal\n未知（确定性 fallback 无法推断；请参考下方最近用户请求与当前文件/状态）。\n\n\
@@ -977,7 +1198,28 @@ pub(crate) fn build_static_fallback_summary(messages: &[Message], reason: &str) 
          ## Critical Context\n本摘要为本地确定性 fallback，未经过 LLM 总结；请优先用工具核实当前文件/状态，\
          而非假设被压缩轮次的细节。"
     );
-    truncate_chars(&body, 8_000)
+    // 正文与携带块各自限长后再拼接：否则正文吃满上限时，末尾的携带块会被整体截掉
+    // （正文的单项虽然各自截断，但条数多时总和仍可能超预算）。
+    let cap = if previous_b.is_empty() {
+        8_000
+    } else {
+        8_000 + CARRIED_MAX_CHARS
+    };
+    let carry_chars = previous_b.chars().count();
+    let core_budget = cap.saturating_sub(carry_chars).max(1_000);
+    // 先截断再转义（见 `truncate_body_and_escape`）：结构标记/来源标签在正文里的引用
+    // 不会因截断点切掉 ` [quoted]` 而留下裸结构行。
+    let body_core = truncate_body_and_escape(
+        &body_core,
+        core_budget,
+        &[
+            FALLBACK_CARRIED_MARKER,
+            FALLBACK_CARRIED_OWN_LABEL.trim_end(),
+            FALLBACK_CARRIED_OLDER_LABEL.trim_end(),
+        ],
+    );
+    let body = format!("{body_core}{previous_b}");
+    truncate_chars(&body, cap)
 }
 
 pub(super) fn assemble_compressed_history(
@@ -1008,6 +1250,20 @@ pub(super) fn assemble_compressed_history(
         }
     }
     if tail_start <= head_end || tail_start >= history.len() {
+        return CompressionPlan {
+            protected_head: head_end,
+            to_summarize: Vec::new(),
+            compressed: history.to_vec(),
+            previous_summary: None,
+        };
+    }
+    // 所有切点调整（预算收缩 / 载体避让 / 工具链对齐 / 锚点回拉）完成后统一校验尾窗下限：
+    // 任一路径都可能让尾窗少于 min_floor（例如对齐点正好是受保护头部后的工具结果，或旧摘要
+    // 载体占掉名额）。宁可放弃本次计划（不调 LLM、不落 boundary），也不要悄悄少留最近原文。
+    let min_tail = policy.min_floor.max(1);
+    // 无条件校验：可提交的计划必须给最近 min_floor 条留出原文位置；历史不够长时就该放弃
+    // 压缩（而不是用「还有空间吗」把不足的尾窗放过去）。
+    if history.len().saturating_sub(tail_start) < min_tail {
         return CompressionPlan {
             protected_head: head_end,
             to_summarize: Vec::new(),
@@ -1122,9 +1378,10 @@ pub(super) fn compute_tail_start_after_head(
     let n = history.len();
     let min_tail = policy.min_floor.max(1);
     let mut start = n.saturating_sub(policy.keep_recent.max(1)).max(head_end);
-    while start < n && history[start].is_tool_result_carrier() {
-        start += 1;
-    }
+    // 切点落在 tool_result 载体上时优先【回退】到它所属的 assistant(tool_use) 头部，
+    // 让工具链整体留在尾窗：只向前跳过会凭空少留一条原文（手动压缩的最小尾窗对条数最
+    // 敏感），而回退只多带一条 message，不破坏角色配对。
+    start = align_tail_start(history, start, head_end, n);
     // soft ceiling：允许超预算至 1.5× 再停止丢弃，避免为压到预算而丢掉近期整条消息
     // 避免切在超大 tool result/图片边界后还继续硬丢。
     let soft_ceiling = policy.token_budget + policy.token_budget / 2;
@@ -1166,11 +1423,40 @@ pub(super) fn compute_tail_start_after_head(
     if policy.token_budget > 0 && start <= head_end && n > head_end + min_tail {
         start = n.saturating_sub(min_tail).max(head_end + 1);
     }
-    // 锚点回拉后再次避免落在 tool_result 载体上（仅向前跳，不破坏锚点）。
-    while start < n && history[start].is_tool_result_carrier() {
-        start += 1;
+    // 所有移动之后再做一次工具链对齐：预算收缩/锚点回拉都可能让切点落在 tool_result 上，
+    // 此时回退到工具链头（尾窗更多、链路完整），退不动才向前跳过。
+    start = align_tail_start(history, start, head_end, n);
+    // 条数下限是硬约束、soft ceiling 是软的：任一步都可能让尾窗少于 min_floor 条。回退到
+    // n - min_tail 并再对齐一次工具链，保证最近 min_floor 条原文仍在尾窗里。
+    if n > head_end + min_tail && n.saturating_sub(start) < min_tail {
+        let candidate = align_tail_start(history, n.saturating_sub(min_tail), head_end, n);
+        if candidate > head_end {
+            start = start.min(candidate);
+        }
     }
     start
+}
+
+/// 尾窗切点的工具链对齐：落在 `tool_result` 载体上时回退到所属 assistant(tool_use) 头部
+/// （只允许退到 `head_end` 之后——退到 `head_end` 本身会让 `tail_start <= head_end`，装配
+/// 阶段判定「没有可压缩窗口」）；退不动（前面是 user / 已到头部边界）才向前跳过载体。
+fn align_tail_start(history: &[Message], start: usize, head_end: usize, n: usize) -> usize {
+    if start >= n || !history[start].is_tool_result_carrier() {
+        return start;
+    }
+    let mut aligned = start;
+    while aligned > head_end && history[aligned - 1].is_tool_result_carrier() {
+        aligned -= 1;
+    }
+    if aligned > head_end && aligned - 1 > head_end && history[aligned - 1].role == Role::Assistant
+    {
+        return aligned - 1;
+    }
+    let mut forward = start;
+    while forward < n && history[forward].is_tool_result_carrier() {
+        forward += 1;
+    }
+    forward
 }
 
 /// 最近一条「真实 user」消息（role=User 且非 tool_result 载体、也非 context summary）的下标。
@@ -1388,6 +1674,10 @@ pub(super) struct SummaryExtras<'a> {
     /// `trimmed_prefix` 开头属于上一 boundary 受保护头部的条数：这几条从未被摘要过，本次
     /// boundary 落库后也不再在活动视图里，并入素材时优先于其余前缀占预算。
     pub(super) trimmed_prefix_opening: usize,
+    /// 计划条数与原历史相等时也继续（手动 `/compact` 专用）。摘要 + 保头 + 保尾的条数
+    /// 可能不比原文少（中间只有一条大消息时尤其明显），但 token 收益仍可能为正；
+    /// 是否落库由调用方按同一视图口径的 token 收益门决定。
+    pub(super) allow_count_equal_plan: bool,
 }
 
 /// [`merge_prefix_into_summary_material`] 的结果。
@@ -1680,20 +1970,43 @@ pub(super) fn context_summary_body(message: &Message) -> Option<String> {
     // 注意：绝不只看「含 HEADING」——普通用户消息若引用了 `## Compacted Session Summary`
     //   字面量就会被误判成上一轮 summary，进而让 [`find_latest_context_summary`] 把普通消息
     //   当成 handoff；因此只检查 delimiter 之后是否以已知 summary prefix 开头。
-    let summary_region: &str = match trimmed.split_once(MERGED_SUMMARY_DELIMITER) {
-        Some((_, after)) => after.trim_start(),
-        None => trimmed,
+    let summary_region: &str = if trimmed.starts_with(CONTEXT_SUMMARY_PREFIX) {
+        trimmed
+    } else {
+        // merge 形态：原 user 正文在前、摘要块在分隔符之后。分隔符可能被用户正文**或**
+        // 摘要正文自身引用（用户摘录），所以从末尾往前找第一个「其后紧跟 PREFIX」的分隔符。
+        let mut cursor = trimmed;
+        let mut found: Option<&str> = None;
+        while let Some((before, after)) = cursor.rsplit_once(MERGED_SUMMARY_DELIMITER) {
+            let candidate = after.trim_start();
+            if candidate.starts_with(CONTEXT_SUMMARY_PREFIX) {
+                found = Some(candidate);
+                break;
+            }
+            cursor = before;
+        }
+        found.unwrap_or(trimmed)
     };
     if !summary_region.starts_with(CONTEXT_SUMMARY_PREFIX) {
         return None;
     }
     // 提取正文 body：`PREFIX(...说明...)HEADING\n\n<body>\n\nEND`。
-    // 用稳定前缀匹配 END marker（[`CONTEXT_SUMMARY_END_PREFIX`]），兼容新旧两种完整 marker 串。
+    // 结束标记按**独立整行**匹配（行首前缀 + 行尾 `---` + 行长上限，兼容新旧 marker 串）：
+    // 正文里行内引用 / 带解释的同前缀文本不会被当成边界，后面的正文与携带块不会被截掉；
+    // 老格式无 END 时整段保留。
     let body = if let Some((_, after_heading)) = summary_region.split_once(CONTEXT_SUMMARY_HEADING)
     {
-        match after_heading.find(CONTEXT_SUMMARY_END_PREFIX) {
-            Some(idx) => &after_heading[..idx],
-            None => after_heading,
+        let trimmed_end = after_heading.trim_end();
+        let raw_last = trimmed_end.rsplit('\n').next().unwrap_or(trimmed_end);
+        let last_line = raw_last.trim();
+        if last_line.starts_with(CONTEXT_SUMMARY_END_PREFIX)
+            && last_line.ends_with("---")
+            && last_line.chars().count() <= 200
+        {
+            // 去掉整行结束标记（保留其前的换行，最终统一 trim）。
+            &trimmed_end[..trimmed_end.len() - raw_last.len()]
+        } else {
+            trimmed_end
         }
     } else {
         summary_region
@@ -1701,4 +2014,92 @@ pub(super) fn context_summary_body(message: &Message) -> Option<String> {
             .unwrap_or(summary_region)
     };
     Some(body.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{escape_structure_marker, truncate_body_and_escape, truncate_chars_tail};
+
+    #[test]
+    fn tail_truncation_keeps_requested_char_count() {
+        assert_eq!(truncate_chars_tail("abcdef", 0), "");
+        assert_eq!(truncate_chars_tail("abcdef", 1), "f");
+        assert_eq!(truncate_chars_tail("abcdef", 2), "…f");
+        assert_eq!(truncate_chars_tail("abcdef", 6), "abcdef");
+        assert_eq!(truncate_chars_tail("abcdef", 9), "abcdef");
+        // 全多字节：按字符计数，不切片 panic。
+        assert_eq!(truncate_chars_tail("甲乙丙丁", 1), "丁");
+        assert_eq!(truncate_chars_tail("甲乙丙丁", 3), "…丙丁");
+    }
+
+    #[test]
+    fn truncate_body_escape_never_leaves_bare_marker() {
+        const MARKER: &str = "## Mark";
+        let text = "甲".repeat(20) + MARKER + &"乙".repeat(20);
+        let quoted = format!("{MARKER} [quoted]");
+        for budget in 18..=60 {
+            let out = truncate_body_and_escape(&text, budget, &[MARKER]);
+            assert!(
+                out.chars().count() <= budget,
+                "budget={budget} 超出：{}",
+                out.chars().count()
+            );
+            if out.contains(MARKER) {
+                assert!(out.contains(&quoted), "budget={budget}: {out}");
+            }
+        }
+        // 0 / 1 预算：不 panic、不超长。
+        assert_eq!(truncate_body_and_escape(&text, 0, &[MARKER]), "");
+        assert!(
+            truncate_body_and_escape(&text, 1, &[MARKER])
+                .chars()
+                .count()
+                <= 1
+        );
+        // 跨截断点不再过度预留：预算内能保留多少就保留多少。
+        for budget in [7usize, 8, 27] {
+            let out = truncate_body_and_escape(&text, budget, &[MARKER]);
+            assert_eq!(out.chars().count(), budget, "budget={budget}: {out}");
+        }
+        // 预算 28 会把完整标记纳入前缀、需 9 字符转义后缀 → 只能保留 27 字符。
+        assert_eq!(
+            truncate_body_and_escape(&text, 28, &[MARKER])
+                .chars()
+                .count(),
+            27
+        );
+        // 预算足够容纳「标记 + 转义后缀」时，标记被转义且输出正好用满预算。
+        let out = truncate_body_and_escape(&text, 40, &[MARKER]);
+        assert_eq!(out.chars().count(), 40, "{out}");
+        assert!(out.contains(&quoted), "{out}");
+        assert!(out.starts_with('甲'), "{out}");
+    }
+
+    #[test]
+    fn truncate_body_escape_does_not_overreserve_for_quoted_markers() {
+        const MARKER: &str = "## Mark";
+        // 已转义的历史标记不占预留额度：预算全部用于截断，输出长度应正好等于预算。
+        let text = ("甲".repeat(5) + MARKER + " [quoted]").repeat(4) + &"乙".repeat(80);
+        let out = truncate_body_and_escape(&text, 50, &[MARKER]);
+        assert_eq!(out.chars().count(), 50, "{out}");
+        assert!(
+            !out.contains(&format!("{MARKER} [quoted] [quoted]")),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn structure_marker_escape_is_idempotent() {
+        const MARKER: &str = "## Mark";
+        let once = escape_structure_marker("引用 ## Mark 结束", MARKER);
+        assert_eq!(once, "引用 ## Mark [quoted] 结束");
+        assert_eq!(
+            escape_structure_marker(&once, MARKER),
+            once,
+            "已带 [quoted] 的不再追加"
+        );
+        let mixed = escape_structure_marker("## Mark 与 ## Mark [quoted]", MARKER);
+        assert_eq!(mixed, "## Mark [quoted] 与 ## Mark [quoted]");
+        assert_eq!(escape_structure_marker(&mixed, MARKER), mixed);
+    }
 }

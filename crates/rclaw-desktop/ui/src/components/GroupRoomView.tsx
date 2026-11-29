@@ -4,6 +4,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type BotEntry, type GroupRoom, type LlmState } from "../lib/api";
+import ScrollingTitle from "./ScrollingTitle";
 import ModelThinkingPicker from "./ModelThinkingPicker";
 
 const PANEL =
@@ -30,11 +31,14 @@ const ACTIVITY_LABEL: Record<string, string> = {
 export default function GroupRoomView({
   id,
   bots,
+  titleScroll,
   onError,
   onClose,
 }: {
   id: string;
   bots: BotEntry[];
+  /** 长群名是否滚动显示（设置 → 通用与外观，与侧栏同一开关）。 */
+  titleScroll: boolean;
   onError: (msg: string | null) => void;
   onClose: () => void;
 }) {
@@ -212,9 +216,12 @@ export default function GroupRoomView({
             ←
           </button>
           <div className="min-w-0">
-          <div className="truncate text-sm font-medium text-gray-100">
-            👥 {room.name}
-            {room.running && <span className="ml-2 text-xs text-emerald-400">编排进行中…</span>}
+          <div className="flex min-w-0 items-center gap-1 text-sm font-medium text-gray-100">
+            <span className="shrink-0">👥</span>
+            <ScrollingTitle text={room.name} enabled={titleScroll} className="min-w-0 flex-1" />
+            {room.running && (
+              <span className="shrink-0 text-xs text-emerald-400">编排进行中…</span>
+            )}
           </div>
           <div className="truncate text-[11px] text-gray-500">
             {room.members.map((m) => `@${m}`).join("  ")}

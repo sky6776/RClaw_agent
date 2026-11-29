@@ -16,8 +16,15 @@ use rclaw_llm::Provider;
 use rclaw_store::fs::Layout;
 use rclaw_store::memory::MemoryStore;
 use rclaw_store::redact_sensitive_text;
-use rclaw_store::session::{SessionStore, UsageAnchorRecord};
+use rclaw_store::session::{CompactionAppend, SessionStore, SessionWatermark, UsageAnchorRecord};
 use tokio::sync::Semaphore;
+
+/// `/compact` 在写事务里发现取消时的哨兵原因（与真实落库失败区分）。
+pub(crate) const COMPACTION_CANCELLED: &str = "compaction cancelled";
+/// 计划之后会话有新行写入（水位变化）时的哨兵原因：本次 /compact 放弃落库。
+pub(crate) const COMPACTION_SUPERSEDED: &str = "compaction superseded";
+/// 落库时会话行已被删除 / 重建（锚点不再可用）：本次 /compact 未写入任何行。
+pub(crate) const COMPACTION_SESSION_MISSING: &str = "compaction session missing";
 use tokio_util::sync::CancellationToken;
 
 use crate::context;
@@ -761,6 +768,30 @@ impl HistoryLoader {
         completed: CompletedCompaction,
         memory_switched: bool,
     ) -> (Vec<Message>, Option<String>) {
+        self.persist_compaction_inner(key, completed, memory_switched, None, None)
+    }
+
+    /// `/compact` 专用落库：进入 store 写事务后先复核**会话水位**（生成摘要计划之后有没有
+    /// 新行写入），再复查取消；任一不满足都不写入任何行，分别返回
+    /// `(compressed, Some(COMPACTION_SUPERSEDED | COMPACTION_CANCELLED))`。
+    pub(crate) fn persist_compaction_cancellable(
+        &self,
+        key: &TurnKey,
+        completed: CompletedCompaction,
+        expected_watermark: Option<SessionWatermark>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> (Vec<Message>, Option<String>) {
+        self.persist_compaction_inner(key, completed, false, expected_watermark, Some(cancelled))
+    }
+
+    fn persist_compaction_inner(
+        &self,
+        key: &TurnKey,
+        completed: CompletedCompaction,
+        memory_switched: bool,
+        expected_watermark: Option<SessionWatermark>,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> (Vec<Message>, Option<String>) {
         let CompletedCompaction {
             mut compressed,
             summary_message,
@@ -790,14 +821,44 @@ impl HistoryLoader {
             diverged(&reason);
             return (compressed, Some(reason));
         }
-        match self.session.append_compaction(
-            &key.channel,
-            &key.chat_id,
-            &summary_message,
-            head_until,
-            tail_from,
-        ) {
-            Ok(boundary_id) => {
+        let appended = match cancelled {
+            Some(cancelled) => self.session.append_compaction_guarded(
+                &key.channel,
+                &key.chat_id,
+                &summary_message,
+                head_until,
+                tail_from,
+                expected_watermark,
+                cancelled,
+            ),
+            None => self
+                .session
+                .append_compaction(
+                    &key.channel,
+                    &key.chat_id,
+                    &summary_message,
+                    head_until,
+                    tail_from,
+                )
+                .map(CompactionAppend::Inserted),
+        };
+        match appended {
+            Ok(CompactionAppend::Cancelled) => {
+                // 进入提交阶段后收到取消：事务里没有写入任何行，历史保持一致。
+                diverged("compaction cancelled");
+                (compressed, Some(COMPACTION_CANCELLED.to_string()))
+            }
+            Ok(CompactionAppend::Superseded) => {
+                // 计划之后有新的消息行写入：收益估算的底本已变，不拿旧结论落库。
+                diverged("compaction superseded");
+                (compressed, Some(COMPACTION_SUPERSEDED.to_string()))
+            }
+            Ok(CompactionAppend::SessionMissing) => {
+                // 会话行在落库前被删除 / 重建：不是「写入失败」，按具体原因回报。
+                diverged("compaction session missing");
+                (compressed, Some(COMPACTION_SESSION_MISSING.to_string()))
+            }
+            Ok(CompactionAppend::Inserted(boundary_id)) => {
                 if let Some(summary) = compressed
                     .iter_mut()
                     .find(|m| m.id == 0 && context_summary_body(m).is_some())
@@ -843,9 +904,14 @@ impl HistoryLoader {
             fallback_previous_summary,
             trimmed_prefix,
             trimmed_prefix_opening,
+            allow_count_equal_plan,
         } = extras;
         let plan = assemble_compressed_history(history, &policy);
-        if plan.to_summarize.is_empty() || plan.compressed.len() >= history.len() {
+        // 条数不减（相等）不等于没收益：摘要 + 保头 + 保尾的条数可能与原历史相同，而 token
+        // 可能明显更少。手动 /compact 放开这条，交给调用方的 token 收益门判断。
+        if plan.to_summarize.is_empty()
+            || (!allow_count_equal_plan && plan.compressed.len() >= history.len())
+        {
             return SummaryLoad::IneffectivePlan;
         }
         tracing::debug!(
@@ -903,6 +969,9 @@ impl HistoryLoader {
             .as_deref()
             .or(fallback_previous_summary);
         let prompt = build_session_summary_prompt(&to_summarize, msg, previous_summary);
+        // fallback 也要带上旧摘要（它在本轮被摘要区之外，只通过 prompt 交给 LLM）：
+        // 否则 LLM 失败时新 boundary 会把旧摘要独有的上下文一并丢掉。
+        let previous_summary_for_fallback = previous_summary.map(str::to_string);
         let mut status =
             Run::new_with_base("压缩当前会话历史并保留关键上下文", 1, &self.layout.base);
         status.begin_iteration(1);
@@ -986,7 +1055,14 @@ impl HistoryLoader {
                         format!("LLM 调用失败: {e}")
                     }
                 };
-                (build_static_fallback_summary(&to_summarize, &reason), true)
+                (
+                    build_static_fallback_summary(
+                        &to_summarize,
+                        previous_summary_for_fallback.as_deref(),
+                        &reason,
+                    ),
+                    true,
+                )
             }
         };
         SummaryLoad::Completed(CompletedCompaction {
