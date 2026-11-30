@@ -1305,6 +1305,8 @@ struct ProcessSpawnSpec<'a> {
 /// 原有 spawn 执行路径（Command 构造 → 限时读取 → 截断解码）原样搬入；
 /// 错误形态化后由调用方渲染文案。
 async fn spawn_and_collect(spec: ProcessSpawnSpec<'_>) -> Result<ScriptOutcome, ScriptFailure> {
+    // 从 scrub 到 spawn 持有 env 读锁，与宿主注入凭据的写锁互斥。
+    let spawn_guard = crate::env_guard::spawn_read_guard();
     let mut command = Command::new(spec.program);
     if !spec.preamble.is_empty() {
         command.args(spec.preamble);
@@ -1343,9 +1345,10 @@ async fn spawn_and_collect(spec: ProcessSpawnSpec<'_>) -> Result<ScriptOutcome, 
     for (key, value) in spec.env {
         command.env(key, value);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|error| ScriptFailure::Spawn(error.to_string()))?;
+    let spawn_result = command.spawn();
+    // spawn 已返回：立即放锁，后续 await 不持有 !Send 的 guard。
+    drop(spawn_guard);
+    let mut child = spawn_result.map_err(|error| ScriptFailure::Spawn(error.to_string()))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let limit = spec.max_output_bytes;

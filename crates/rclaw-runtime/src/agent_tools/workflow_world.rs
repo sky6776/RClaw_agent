@@ -290,6 +290,8 @@ pub async fn world_run(
     {
         return Err("command_not_confirmed: world.run 需要用户逐命令确认".to_string());
     }
+    // 从 scrub 到 spawn 持有 env 读锁，与宿主注入凭据的写锁互斥。
+    let spawn_guard = rclaw_tools::env_guard::spawn_read_guard();
     let mut command_builder = shell_command(command);
     command_builder
         .current_dir(&cwd)
@@ -304,9 +306,10 @@ pub async fn world_run(
         command_builder.as_std_mut().process_group(0);
     }
 
-    let mut child = command_builder
-        .spawn()
-        .map_err(|error| format!("world.run 启动失败: {error}"))?;
+    let spawn_result = command_builder.spawn();
+    // spawn 已返回：立即放锁，后续 await 不持有 !Send 的 guard。
+    drop(spawn_guard);
+    let mut child = spawn_result.map_err(|error| format!("world.run 启动失败: {error}"))?;
     let root_pid = child.id().unwrap_or(0);
     let process_id = format!("pgid:{root_pid}");
     #[cfg(windows)]

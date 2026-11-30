@@ -115,6 +115,8 @@ impl Tool for Shell {
             Err(e) => return e,
         };
 
+        // 从 scrub 到 spawn 持有 env 读锁，与宿主注入凭据的写锁互斥。
+        let spawn_guard = crate::env_guard::spawn_read_guard();
         let mut cmd = shell_command(command);
         cmd.current_dir(&cwd);
         apply_runtime_env(&mut cmd, &input);
@@ -153,7 +155,10 @@ impl Tool for Shell {
             cmd.as_std_mut().process_group(0);
         }
 
-        let child = match cmd.spawn() {
+        let spawn_result = cmd.spawn();
+        // spawn 已返回：立即放锁，后续 await 不持有 !Send 的 guard。
+        drop(spawn_guard);
+        let child = match spawn_result {
             Ok(child) => child,
             Err(e) => {
                 return ToolResult::err(format!("命令启动失败: {e}"));

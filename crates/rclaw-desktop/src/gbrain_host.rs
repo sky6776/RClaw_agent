@@ -220,6 +220,8 @@ fn resolve_under(base: &Path, configured: &str, fallback: &Path) -> PathBuf {
 /// 空表 = 清理（未配置 gbrain 时调用）。引擎的存活期都从进程环境读取，变量必须
 /// 常驻进程，因此不提供撤销守卫。
 fn replace_env(values: &HashMap<String, String>) -> Result<(), String> {
+    // 与子进程「scrub → spawn」互斥：注入期间不会有子进程拿到半新半旧的环境。
+    let _env_guard = rclaw_tools::env_guard::env_write_guard();
     let mut originals = ENV_ORIGINALS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()

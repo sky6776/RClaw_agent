@@ -993,6 +993,8 @@ impl HeadlessChromiumTransport {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => tracing::debug!("清理旧 DevToolsActivePort 失败: {error}"),
             }
+            // 从 scrub 到 spawn 持有 env 读锁，与宿主注入凭据的写锁互斥。
+            let _spawn_guard = crate::env_guard::spawn_read_guard();
             let mut command = std::process::Command::new(&exe);
             if visible {
                 // 可见模式 = 真实浏览器窗口（用户手动上网共享）：无头/禁 GPU/

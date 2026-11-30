@@ -345,6 +345,8 @@ fn spawn_windows_self_update(new_exe: &std::path::Path) -> Result<(), String> {
     );
     std::fs::write(&script_path, script).map_err(|e| format!("写自更新脚本失败: {e}"))?;
     // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP：脱离本进程存活，不弹控制台窗口。
+    // 从 scrub 到 spawn 持有 env 读锁，与宿主注入凭据的写锁互斥。
+    let _spawn_guard = rclaw_tools::env_guard::spawn_read_guard();
     let mut updater = std::process::Command::new("cmd");
     updater.args([
         "/C",

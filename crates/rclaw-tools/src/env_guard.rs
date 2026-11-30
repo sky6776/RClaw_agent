@@ -8,9 +8,28 @@
 //!
 //! 默认名单为空：CLI / APK / Termux 不受影响。
 
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 static DENYLIST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// 环境变量写入与子进程「scrub → spawn」互斥：写侧（宿主注入凭据）取写锁，
+/// 子进程侧从 scrub 起持有读锁直到 `spawn()` 返回——防止「scrub 时还没登记、
+/// spawn 时新值已写入」的窗口继承明文。
+static ENV_RW: RwLock<()> = RwLock::new(());
+
+/// 宿主修改敏感环境变量时持有（与 [`spawn_read_guard`] 互斥）。
+pub fn env_write_guard() -> RwLockWriteGuard<'static, ()> {
+    ENV_RW
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 子进程侧：从 scrub 到 `spawn()` 完成期间持有。
+pub fn spawn_read_guard() -> RwLockReadGuard<'static, ()> {
+    ENV_RW
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// 登记不传给子进程的环境变量名（整体替换；传空表即清空）。
 pub fn set_child_env_denylist(names: Vec<String>) {
@@ -45,6 +64,9 @@ pub fn scrub_tokio_command(cmd: &mut tokio::process::Command) {
 mod tests {
     use super::{child_env_denylist, scrub_std_command, set_child_env_denylist};
 
+    /// 两个用例共用进程级 denylist 与探针变量，串行执行避免互相清理。
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// 实启子进程回显探针变量；`scrub` 决定是否应用过滤。
     fn run_probe(scrub: bool) -> String {
         std::env::set_var("RCLAW_TEST_DENY", "secret");
@@ -66,6 +88,7 @@ mod tests {
 
     #[test]
     fn denylist_round_trips_and_scrubs() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_child_env_denylist(vec!["RCLAW_TEST_DENY".into()]);
         assert_eq!(child_env_denylist(), vec!["RCLAW_TEST_DENY".to_string()]);
 
@@ -88,25 +111,32 @@ mod tests {
         set_child_env_denylist(Vec::new());
     }
 
-    #[tokio::test]
-    async fn tokio_scrub_keeps_explicitly_redeclared_env() {
+    #[test]
+    fn tokio_scrub_keeps_explicitly_redeclared_env() {
         use super::scrub_tokio_command;
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_child_env_denylist(vec!["RCLAW_TEST_DENY".into()]);
         std::env::set_var("RCLAW_TEST_DENY", "secret");
 
-        #[cfg(windows)]
-        let mut cmd = tokio::process::Command::new("cmd");
-        #[cfg(not(windows))]
-        let mut cmd = tokio::process::Command::new("sh");
-        #[cfg(windows)]
-        cmd.args(["/C", "echo %RCLAW_TEST_DENY%"]);
-        #[cfg(not(windows))]
-        cmd.args(["-c", "echo $RCLAW_TEST_DENY"]);
-        scrub_tokio_command(&mut cmd);
-        // 显式声明在剔除之后应用：仍然生效（技能/工作流依赖这条语义）。
-        cmd.env("RCLAW_TEST_DENY", "explicit");
-
-        let output = cmd.output().await.expect("spawn probe");
+        // 当前线程 runtime + block_on：守卫不跨 async 等待点（避免 await_holding_lock）。
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let output = runtime.block_on(async {
+            #[cfg(windows)]
+            let mut cmd = tokio::process::Command::new("cmd");
+            #[cfg(not(windows))]
+            let mut cmd = tokio::process::Command::new("sh");
+            #[cfg(windows)]
+            cmd.args(["/C", "echo %RCLAW_TEST_DENY%"]);
+            #[cfg(not(windows))]
+            cmd.args(["-c", "echo $RCLAW_TEST_DENY"]);
+            scrub_tokio_command(&mut cmd);
+            // 显式声明在剔除之后应用：仍然生效（技能/工作流依赖这条语义）。
+            cmd.env("RCLAW_TEST_DENY", "explicit");
+            cmd.output().await.expect("spawn probe")
+        });
         assert!(output.status.success(), "probe failed: {:?}", output.status);
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(text.contains("explicit"), "explicit env lost: {text}");

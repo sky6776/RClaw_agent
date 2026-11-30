@@ -51,6 +51,8 @@ impl StdioTransport {
         env: &HashMap<String, String>,
         cwd: Option<&str>,
     ) -> McpResult<Self> {
+        // 从 scrub 到 spawn 持有 env 读锁，与宿主注入凭据的写锁互斥。
+        let _spawn_guard = crate::env_guard::spawn_read_guard();
         let mut cmd = Command::new(command);
         cmd.args(args)
             .stdin(Stdio::piped())
