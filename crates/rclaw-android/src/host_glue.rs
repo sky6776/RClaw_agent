@@ -358,8 +358,20 @@ pub fn install_skill_gate(
     Ok(approvals)
 }
 
-/// 进程内 gbrain 准备：告警外部 MCP、打开 gbrain、摘除 MCP server 表
-/// （APK 不 spawn 任何 stdio 子进程），返回 (句柄, 调用超时)。
+/// MCP server 是否是远程 HTTP 传输（不需要 spawn 子进程）。
+///
+/// 显式 `transport` 优先；缺省按字段推断（仅 `url` → http，仅 `command` → stdio）。
+fn is_http_mcp(server: &rclaw_tools::mcp::McpServerDef) -> bool {
+    match server.transport {
+        Some(rclaw_tools::mcp::TransportKind::Http) => true,
+        Some(rclaw_tools::mcp::TransportKind::Stdio) => false,
+        None => server.url.is_some() && server.command.is_none(),
+    }
+}
+
+/// 进程内 gbrain 准备：告警外部 stdio MCP、打开 gbrain、摘除 **stdio** MCP server
+/// （APK 不 spawn 子进程），但**保留远程 HTTP MCP**——它们走网络、不需要子进程，
+/// 手机端同样可用（智谱金融 MCP 等）。返回 (句柄, 调用超时)。
 ///
 /// gbrain 环境变量按进程级持续注入（守卫显式 forget——变量需在 gbrain 存活的
 /// 全程保持，进程退出时随进程消亡）。
@@ -371,24 +383,64 @@ pub fn prepare_gbrain(
 )> {
     let gbrain_call_timeout = crate::configured_gbrain_call_timeout(resolved);
     let _guard = crate::GBrainEnvGuardForProcess;
+    let auto_start_default = resolved.config.mcp.auto_start;
     for (name, server) in &resolved.config.mcp.servers {
         if name != "gbrain"
+            && !is_http_mcp(server)
             && server.enabled
-            && server.auto_start.unwrap_or(resolved.config.mcp.auto_start)
+            && server.auto_start.unwrap_or(auto_start_default)
         {
-            tracing::warn!(server = %name, "APK 不启动外部 MCP 子进程；已忽略该 server");
+            tracing::warn!(server = %name, "APK 不启动外部 stdio MCP；已忽略该 server");
         }
     }
     let workspace_dir = resolved.workspace_dir.clone();
     let gbrain = crate::open_gbrain(resolved, &workspace_dir)?;
-    resolved.config.mcp.servers.clear();
+    // gbrain 走进程内实现：配置表里那条（若有）不再交给通用 MCP 装配；其余远程 HTTP
+    // MCP 保留给 runtime 装配（没有子进程，Android 也能用）。
+    resolved
+        .config
+        .mcp
+        .servers
+        .retain(|name, server| name != "gbrain" && is_http_mcp(server));
     std::mem::forget(_guard);
     Ok((gbrain, gbrain_call_timeout))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{bundled_skills_ready, wait_for_bundled_skills_ready};
+    use super::{bundled_skills_ready, is_http_mcp, wait_for_bundled_skills_ready};
+    use rclaw_tools::mcp::{McpServerDef, TransportKind};
+
+    #[test]
+    fn only_http_mcp_is_kept_on_apk() {
+        // 仅 url：http。
+        let http = McpServerDef {
+            url: Some("https://example.com/mcp".into()),
+            ..McpServerDef::default()
+        };
+        assert!(is_http_mcp(&http));
+        // 仅 command：stdio（APK 不 spawn）。
+        let stdio = McpServerDef {
+            command: Some("npx".into()),
+            ..McpServerDef::default()
+        };
+        assert!(!is_http_mcp(&stdio));
+        // 显式 transport 优先于字段。
+        let explicit_stdio = McpServerDef {
+            transport: Some(TransportKind::Stdio),
+            url: Some("https://example.com/mcp".into()),
+            ..McpServerDef::default()
+        };
+        assert!(!is_http_mcp(&explicit_stdio));
+        let explicit_http = McpServerDef {
+            transport: Some(TransportKind::Http),
+            url: Some("https://example.com/mcp".into()),
+            ..McpServerDef::default()
+        };
+        assert!(is_http_mcp(&explicit_http));
+        // 两者都无（非法定义，resolve 会报错）：按非 http 处理。
+        assert!(!is_http_mcp(&McpServerDef::default()));
+    }
     use std::time::Duration;
 
     fn seed(source: &std::path::Path, marker_content: Option<&str>) {
