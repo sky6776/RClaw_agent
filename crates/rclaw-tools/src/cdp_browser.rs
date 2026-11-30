@@ -802,6 +802,9 @@ fn kill_profile_holders(dirs: &[std::path::PathBuf]) {
 fn kill_profile_holders(dirs: &[std::path::PathBuf]) {
     let mut ps = std::process::Command::new("ps");
     ps.args(["-axo", "pid=,command="]);
+    // spawn() 不像 output() 那样自动接管管道：显式 piped，wait_with_output 才有内容。
+    ps.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
     let spawn_guard = crate::env_guard::spawn_read_guard();
     crate::env_guard::scrub_std_command(&mut ps);
     let child_result = ps.spawn();
