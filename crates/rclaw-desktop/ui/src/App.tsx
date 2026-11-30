@@ -3617,9 +3617,6 @@ ${event.payload.command}
                 onCapture={isAndroidDevice() ? handleCaptureAction : undefined}
                 onForwardToChat={forwardToChat}
                 sessionKey={activeId}
-                sessionTitle={activeChatTitle}
-                titleHeader={!compactLayout}
-                titleScroll={titleScroll}
                 usage={mobileUsage}
                 fontScale={chatFont}
                 onFontScale={applyChatFont}

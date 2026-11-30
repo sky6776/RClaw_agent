@@ -36,7 +36,6 @@ import MediaGallery, { type GalleryItem, type GallerySeed } from "./MediaGallery
 import ToolBatchRows from "./ToolCallRow";
 import ModelThinkingPicker from "./ModelThinkingPicker";
 import ContextUsageRing from "./ContextUsageRing";
-import ScrollingTitle from "./ScrollingTitle";
 import { RoundNavButton, RoundNavSheet, RoundRail, useWidePointer, type RoundNavItem } from "./RoundNav";
 import { CheckIcon, CopyIcon, ForkIcon, GearIcon, PencilIcon, QuoteIcon, ShieldIcon } from "./icons";
 
@@ -95,12 +94,6 @@ interface Props {
   onFontScale: (next: number) => void;
   /** 当前会话 id：变化时重置滚动跟随并直达新会话底部（Chat 不随会话重挂载）。 */
   sessionKey: string;
-  /** 当前会话标题：桌面端在消息区上方渲染一条细标题栏（紧凑布局已有顶栏标题）。 */
-  sessionTitle?: string;
-  /** 是否显示顶部标题条（桌面 true；安卓/紧凑布局顶栏已显示，传 false 避免重复）。 */
-  titleHeader?: boolean;
-  /** 长标题是否滚动显示（设置 → 通用与外观）；缺省视为开启。 */
-  titleScroll?: boolean;
   /** 当前会话记录代次：换代时上传回执等异步结果必须丢弃。 */
   recordEpoch: number;
   /** 从该消息锚点分叉出新会话（复制可见历史 + 自动回滚之后的文件改动，原会话不动）。 */
@@ -677,9 +670,6 @@ export default function Chat({
   onCapture,
   onForwardToChat,
   sessionKey,
-  sessionTitle,
-  titleHeader = false,
-  titleScroll = true,
   recordEpoch,
   onFork,
   plans,
@@ -2825,18 +2815,6 @@ export default function Chat({
 
   return (
     <div className="chat-bg flex h-full flex-col">
-      {/* 桌面会话页顶部细标题栏：会话名只出现在侧栏时，"这一页是哪条会话"要靠高亮
-          去猜；细条常驻显示并可对长标题滚动（设置 → 通用与外观可关）。紧凑布局由
-          MobileTopBar 显示标题，titleHeader=false 不重复。 */}
-      {titleHeader && sessionTitle && (
-        <div className="flex h-8 shrink-0 items-center border-b border-[#2a2f3a]/70 bg-[#12151d]/50 px-4">
-          <ScrollingTitle
-            text={sessionTitle}
-            enabled={titleScroll}
-            className="min-w-0 flex-1 text-xs text-gray-400"
-          />
-        </div>
-      )}
       {/* 消息流 wrapper：rail / fab 的定位基准必须是消息列表视口（rail 的
           top-1/2 若挂在 chat-bg 上会居中到整个聊天列、压到输入区）。 */}
       <div className="relative flex min-h-0 flex-1 flex-col">
