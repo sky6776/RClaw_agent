@@ -1593,6 +1593,8 @@ fn normalize_gbrain_paths(files_dir: &Path, env: &mut HashMap<String, String>) {
 }
 
 fn replace_gbrain_env(values: &HashMap<String, String>) -> Result<()> {
+    // 与子进程「scrub → spawn」互斥（与桌面 gbrain_host::replace_env 同序）。
+    let _env_guard = rclaw_tools::env_guard::env_write_guard();
     let mut originals = GBRAIN_ENV_ORIGINALS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()

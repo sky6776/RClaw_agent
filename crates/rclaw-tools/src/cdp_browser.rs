@@ -802,8 +802,11 @@ fn kill_profile_holders(dirs: &[std::path::PathBuf]) {
 fn kill_profile_holders(dirs: &[std::path::PathBuf]) {
     let mut ps = std::process::Command::new("ps");
     ps.args(["-axo", "pid=,command="]);
+    let spawn_guard = crate::env_guard::spawn_read_guard();
     crate::env_guard::scrub_std_command(&mut ps);
-    let Ok(output) = ps.output() else {
+    let output_result = ps.output();
+    drop(spawn_guard);
+    let Ok(output) = output_result else {
         return;
     };
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -867,8 +870,11 @@ fn windows_kill_and_remove(entries: &[serde_json::Value], own_pid: u32) {
         .args(["-NoProfile", "-Command", "-"])
         .stdin(std::process::Stdio::piped())
         .creation_flags(0x0800_0000);
+    let spawn_guard = crate::env_guard::spawn_read_guard();
     crate::env_guard::scrub_std_command(&mut powershell);
-    let Ok(mut child) = powershell.spawn() else {
+    let child_result = powershell.spawn();
+    drop(spawn_guard);
+    let Ok(mut child) = child_result else {
         return;
     };
     use std::io::Write as _;

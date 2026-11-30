@@ -352,7 +352,11 @@ pub(crate) fn run_with_timeout(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().ok()?;
+    // 宿主注入 gbrain 凭据时，scrub 与 spawn 之间不允许 env 写入插入。
+    let spawn_guard = rclaw_tools::env_guard::spawn_read_guard();
+    let spawn_result = command.spawn();
+    drop(spawn_guard);
+    let mut child = spawn_result.ok()?;
     let stdout = drain_pipe(child.stdout.take());
     let stderr = drain_pipe(child.stderr.take());
     let deadline = Instant::now() + timeout;
