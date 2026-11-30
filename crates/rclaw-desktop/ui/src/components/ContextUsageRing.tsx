@@ -25,7 +25,14 @@ function ringColor(ratio: number): string {
  *   两个来源拆分（RClaw 的 usage_snapshot 提供 history_used 与 request_used）。
  * - 数据由 App 每 5s 轮询 `usage_snapshot` 传入；没有快照时整体隐藏。
  */
-export default function ContextUsageRing({ usage }: { usage: UsageSnapshot | null }) {
+export default function ContextUsageRing({
+  usage,
+  dense = false,
+}: {
+  usage: UsageSnapshot | null;
+  /** 桌面输入框底栏收紧形态（32px）；其它位置保持 36px。 */
+  dense?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{
     left: number;
@@ -95,7 +102,8 @@ export default function ContextUsageRing({ usage }: { usage: UsageSnapshot | nul
       vv?.removeEventListener("resize", update);
       vv?.removeEventListener("scroll", update);
     };
-  }, [open]);
+    // dense 改变按钮尺寸：跨 compact 断点时重算锚点，避免弹层贴住触发器。
+  }, [open, dense]);
 
   useEffect(() => {
     if (!open) return;
@@ -130,7 +138,7 @@ export default function ContextUsageRing({ usage }: { usage: UsageSnapshot | nul
         aria-label={`上下文已用 ${formatTokens(used)} / 总量 ${formatTokens(total)}（${percent}%）`}
         aria-haspopup="dialog"
         aria-expanded={open}
-        className={`flex h-9 w-9 items-center justify-center rounded-lg transition hover:bg-[#1a2030] ${ringColor(ratio)}`}
+        className={`flex ${dense ? "h-8 w-8" : "h-9 w-9"} items-center justify-center rounded-lg transition hover:bg-[#1a2030] ${ringColor(ratio)}`}
       >
         <svg
           aria-hidden="true"

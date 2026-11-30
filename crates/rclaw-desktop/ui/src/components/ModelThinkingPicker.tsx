@@ -52,6 +52,7 @@ export default function ModelThinkingPicker({
   state,
   busy,
   compact = true,
+  dense = false,
   suspended = false,
   onModelSelect,
   onThinkingSelect,
@@ -61,6 +62,8 @@ export default function ModelThinkingPicker({
   busy?: boolean;
   /** 安卓窄屏显示缩写；桌面有空间，显示完整模型名与思考强度名。 */
   compact?: boolean;
+  /** 桌面输入框底栏收紧形态（32px 高）；其它位置保持 40px。 */
+  dense?: boolean;
   /** 前景覆盖层打开：收起菜单并注销返回注册（App 统一调度返回）。 */
   suspended?: boolean;
   onModelSelect: (model: string, expected: LlmState) => Promise<void>;
@@ -141,7 +144,8 @@ export default function ModelThinkingPicker({
       vv?.removeEventListener("resize", update);
       vv?.removeEventListener("scroll", update);
     };
-  }, [open]);
+    // dense 改变按钮尺寸：跨 compact 断点时重算锚点，避免菜单压住触发器。
+  }, [open, dense]);
 
   // 会话进入忙碌时关掉菜单：进行中的 turn 已冻结旧 provider，此时提交只会让用户
   // 误以为本 turn 生效。
@@ -194,7 +198,7 @@ export default function ModelThinkingPicker({
         aria-label={`模型 ${fullModelLabel}${effortLabel ? `，思考强度 ${effortLabel}` : ""}`}
         aria-haspopup="menu"
         aria-expanded={open}
-        className={`flex h-10 items-center gap-1 rounded-lg px-1.5 text-[10px] text-gray-400 transition hover:bg-[#1a2030] hover:text-indigo-300 disabled:opacity-40 ${
+        className={`flex ${dense ? "h-8" : "h-10"} items-center gap-1 rounded-lg px-1.5 text-[10px] text-gray-400 transition hover:bg-[#1a2030] hover:text-indigo-300 disabled:opacity-40 ${
           compact ? "max-w-[110px]" : "max-w-[260px]"
         }`}
       >

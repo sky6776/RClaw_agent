@@ -2500,6 +2500,11 @@ export default function Chat({
   const navEnabled = rounds.length >= 2 && selectIds === null && textSelectId === null;
   const railVisible = navEnabled && !isAndroidDevice() && widePointer;
   const fabVisible = navEnabled && !railVisible;
+  // 输入框底栏控件尺寸：桌面收紧到 32px（图标行不再比正文行高一头），
+  // 窄窗/触屏保持 40px 触控目标。
+  const toolH = isMobile ? "h-10" : "h-8";
+  const toolW = isMobile ? "w-10" : "w-8";
+  const toolIcon = isMobile ? 18 : 16;
   // 模型 + 思考强度选择器：所有会话（含 bot/grp）都按 chat 独立选择；
   // 桌面显示完整名称，安卓窄屏显示缩写。
   const llmState = llm && llm.chatId === sessionKey ? llm.state : null;
@@ -2509,6 +2514,7 @@ export default function Chat({
         state={llmState}
         busy={busy}
         compact={isMobile}
+        dense={!isMobile}
         onOpen={refreshLlm}
         onModelSelect={async (model, expected) => {
           const gen = sessionGen.current;
@@ -3237,7 +3243,11 @@ export default function Chat({
             }
             className="block w-full resize-none bg-transparent px-4 pb-1 pt-3 text-sm text-gray-200 outline-none placeholder:text-gray-600 max-md:px-3.5 max-md:text-[15px]"
           />
-          <div className="flex items-center gap-0.5 px-2 pb-2">
+          <div
+            className={`flex items-center px-2 ${
+              isMobile ? "gap-0.5 pb-2" : "gap-1 pb-1.5"
+            }`}
+          >
             {/* 权限模式选择器：默认权限（工作区外需确认）/ 完全访问（免确认） */}
             {permMode && (
               <div className="relative">
@@ -3245,7 +3255,7 @@ export default function Chat({
                   onClick={() => setPermOpen((v) => !v)}
                   title={permMode === "full" ? "工具权限：完全访问" : "工具权限：默认权限"}
                   aria-label="工具权限模式"
-                  className={`flex h-10 items-center gap-1.5 rounded-lg px-2 transition ${
+                  className={`flex ${toolH} items-center gap-1.5 rounded-lg px-2 transition ${
                     permMode === "full"
                       ? "bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
                       : "text-gray-500 hover:bg-[#1a2030] hover:text-indigo-300"
@@ -3300,11 +3310,11 @@ export default function Chat({
                     disabled={busy || uploading}
                     title="附件 / 拍照 / 录音"
                     aria-label="附件功能菜单"
-                    className="flex h-10 w-10 items-center justify-center rounded-lg text-gray-500 transition hover:bg-[#1a2030] hover:text-indigo-300 disabled:opacity-40"
+                    className={`flex ${toolH} ${toolW} items-center justify-center rounded-lg text-gray-500 transition hover:bg-[#1a2030] hover:text-indigo-300 disabled:opacity-40`}
                   >
                     <svg
-                      width="18"
-                      height="18"
+                      width={toolIcon}
+                      height={toolIcon}
                       viewBox="0 0 24 24"
                       fill="none"
                       stroke="currentColor"
@@ -3368,11 +3378,11 @@ export default function Chat({
                   disabled={busy || uploading}
                   title="上传文件到 agent 工作区"
                   aria-label="上传文件"
-                  className="flex h-10 w-10 items-center justify-center rounded-lg text-gray-500 transition hover:bg-[#1a2030] hover:text-indigo-300 disabled:opacity-40"
+                  className={`flex ${toolH} ${toolW} items-center justify-center rounded-lg text-gray-500 transition hover:bg-[#1a2030] hover:text-indigo-300 disabled:opacity-40`}
                 >
                   <svg
-                    width="18"
-                    height="18"
+                    width={toolIcon}
+                    height={toolIcon}
                     viewBox="0 0 24 24"
                     fill="none"
                     stroke="currentColor"
@@ -3393,11 +3403,11 @@ export default function Chat({
                 onClick={toggleAllThinking}
                 title={futureThinkingCollapsed ? "展开全部思考过程" : "折叠全部思考过程"}
                 aria-label={futureThinkingCollapsed ? "展开全部思考过程" : "折叠全部思考过程"}
-                className="flex h-10 w-10 items-center justify-center rounded-lg text-gray-500 transition hover:bg-[#1a2030] hover:text-indigo-300"
+                className={`flex ${toolH} ${toolW} items-center justify-center rounded-lg text-gray-500 transition hover:bg-[#1a2030] hover:text-indigo-300`}
               >
                 <svg
-                  width="18"
-                  height="18"
+                  width={toolIcon}
+                  height={toolIcon}
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
@@ -3418,6 +3428,7 @@ export default function Chat({
                 rounds={rounds}
                 activeId={activeRoundId}
                 open={navOpen}
+                dense={!isMobile}
                 onToggle={() => setNavOpen((v) => !v)}
                 triggerRef={navBtnRef}
               />
@@ -3436,14 +3447,14 @@ export default function Chat({
               <button
                 onClick={send}
                 title="排队发送（任务结束后自动发出，可点「立即」插队）"
-                className="flex h-10 items-center gap-1 rounded-lg px-2 text-[11px] text-amber-300 transition hover:bg-amber-500/15"
+                className={`flex ${toolH} items-center gap-1 rounded-lg px-2 text-[11px] text-amber-300 transition hover:bg-amber-500/15`}
               >
                 ⏳ 排队
               </button>
             )}
             {/* 底栏右侧（紧挨发送按钮）：环形上下文用量 → 模型+思考强度。 */}
             <div className="ml-auto flex items-center gap-1">
-              <ContextUsageRing usage={usage ?? null} />
+              <ContextUsageRing usage={usage ?? null} dense={!isMobile} />
               {modelPicker}
             </div>
             {/* 卡片内右下角圆形按钮（与工具钮同排）：空闲 = ↑ 发送；工作中 = ■ 停止 */}
@@ -3454,7 +3465,7 @@ export default function Chat({
               }
               title={busy ? "停止当前任务" : "发送"}
               aria-label={busy ? "停止" : "发送"}
-              className={`flex h-10 w-10 items-center justify-center rounded-full transition ${
+              className={`flex ${isMobile ? "h-10 w-10" : "h-8 w-8"} items-center justify-center rounded-full shadow-sm transition ${
                 busy
                   ? "bg-gray-200 text-gray-900 hover:bg-white"
                   : "bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-40"
@@ -3462,12 +3473,17 @@ export default function Chat({
             >
               {busy ? (
                 // 方块：停止
-                <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">
+                <svg
+                  width={isMobile ? 14 : 12}
+                  height={isMobile ? 14 : 12}
+                  viewBox="0 0 14 14"
+                  fill="currentColor"
+                >
                   <rect x="1" y="1" width="12" height="12" rx="2" />
                 </svg>
               ) : (
                 // 向上箭头：发送
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                <svg width={toolIcon} height={toolIcon} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
                   <path d="M12 19V5" />
                   <path d="m5 12 7-7 7 7" />
                 </svg>

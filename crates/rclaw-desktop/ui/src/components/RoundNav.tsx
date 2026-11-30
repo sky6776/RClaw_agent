@@ -394,19 +394,23 @@ export function RoundRail({
 }
 
 /** 移动端 / 窄窗轮次导航的入口钮：输入框下方工具条内（权限/附件/思考块展开
- *  同排），样式与兄弟钮完全同款（40px 网格 + hover 同款）——浅色/深色主题都走
+ *  同排），样式与兄弟钮完全同款（40px 网格；桌面粗指针/768–863px 窄窗也复用
+ *  本钮，此时 dense 收紧到 32px 与底栏一致）+ hover 同款——浅色/深色主题都走
  *  既有字面量覆盖，不自带深色底。右下角 10px 小计数显示「当前轮/总轮数」（已
  *  加载序号），无 bg 类、不需额外主题覆盖。 */
 export function RoundNavButton({
   rounds,
   activeId,
   open,
+  dense = false,
   onToggle,
   triggerRef,
 }: {
   rounds: RoundNavItem[];
   activeId: number | null;
   open: boolean;
+  /** 桌面非 compact 布局：与底栏其它工具钮一致的 32px 收紧形态。 */
+  dense?: boolean;
   onToggle: () => void;
   /** 面板关闭时焦点返还用：Chat 持有的触发钮 ref。 */
   triggerRef?: React.RefObject<HTMLButtonElement>;
@@ -425,13 +429,13 @@ export function RoundNavButton({
       aria-label={label}
       aria-haspopup="dialog"
       aria-expanded={open}
-      className={`flex h-10 w-auto shrink-0 items-center justify-center gap-1 rounded-lg px-2 transition hover:bg-[#1a2030] hover:text-indigo-300 ${
+      className={`flex ${dense ? "h-8" : "h-10"} w-auto shrink-0 items-center justify-center gap-1 rounded-lg px-2 transition hover:bg-[#1a2030] hover:text-indigo-300 ${
         open ? "text-indigo-300" : "text-gray-500"
       }`}
     >
       <svg
-        width="18"
-        height="18"
+        width={dense ? 16 : 18}
+        height={dense ? 16 : 18}
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
