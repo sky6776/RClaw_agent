@@ -1001,6 +1001,8 @@ impl HeadlessChromiumTransport {
             } else {
                 command.arg("--headless=new");
             }
+            // 宿主注入的敏感环境变量（如 gbrain 凭据）不传给浏览器进程。
+            crate::env_guard::scrub_std_command(&mut command);
             command
                 .arg("--remote-debugging-port=0")
                 // Chromium 开关值必须同参数（= 连接）：拆成两个参数时路径会被当

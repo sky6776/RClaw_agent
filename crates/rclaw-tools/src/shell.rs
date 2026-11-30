@@ -316,6 +316,8 @@ fn shell_command(command: &str) -> TokioCommand {
     if let Some(flags) = crate::no_window_creation_flags(crate::has_attached_console()) {
         cmd.creation_flags(flags);
     }
+    // 宿主注入的敏感环境变量（如 gbrain 凭据）不对任意 shell 命令开放。
+    crate::env_guard::scrub_tokio_command(&mut cmd);
     cmd
 }
 
@@ -354,6 +356,8 @@ fn shell_command(command: &str) -> TokioCommand {
         cmd.arg("-lc");
         cmd
     };
+    // 宿主注入的敏感环境变量（如 gbrain 凭据）不对任意 shell 命令开放。
+    crate::env_guard::scrub_tokio_command(&mut cmd);
     cmd.arg(command);
     cmd
 }

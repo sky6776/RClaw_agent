@@ -15,6 +15,7 @@ pub mod cdp_browser;
 pub mod cron_controller;
 pub mod cron_tools;
 pub mod download_media;
+pub mod env_guard;
 pub mod files;
 pub mod mcp;
 pub mod memory_tool;

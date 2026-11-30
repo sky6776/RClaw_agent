@@ -67,6 +67,9 @@ impl StdioTransport {
             cmd.creation_flags(flags);
         }
 
+        // 宿主注入的敏感环境变量（如 gbrain 凭据）不传给外部 MCP 子进程；
+        // 剔除在应用 server 自身 env 之前，显式声明的变量仍然生效。
+        crate::env_guard::scrub_std_command(&mut cmd);
         for (k, v) in env {
             cmd.env(k, v);
         }

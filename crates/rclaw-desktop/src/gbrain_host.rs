@@ -46,11 +46,13 @@ pub struct EmbeddedGbrain {
     pub call_timeout: Option<Duration>,
 }
 
-/// 释放内嵌 gbrain：丢弃进程级句柄，最后一个 `Arc` 掉落时引擎随之关闭。
+/// 释放内嵌 gbrain：丢弃进程级句柄（引擎随最后一个 `Arc` 关闭），并清掉本轮
+/// 注入的 GBRAIN_* 环境变量——装配失败后不在进程里留下凭据。
 pub fn release() {
     if let Ok(mut slot) = handle_slot().lock() {
         slot.take();
     }
+    let _ = replace_env(&HashMap::new());
 }
 
 /// 按配置准备进程内 gbrain；返回 None 表示未配置 / 未启用 / 远程 HTTP / 打开失败。
@@ -224,6 +226,7 @@ fn replace_env(values: &HashMap<String, String>) -> Result<(), String> {
         }
     }
 
+    let mut applied: Vec<String> = Vec::new();
     for (key, value) in values {
         if !is_gbrain_env_name(key) {
             tracing::warn!(name = %key, "内嵌 gbrain 已忽略非 GBRAIN_* 环境变量");
@@ -231,7 +234,11 @@ fn replace_env(values: &HashMap<String, String>) -> Result<(), String> {
         }
         originals.insert(key.clone(), std::env::var_os(key));
         std::env::set_var(key, value);
+        applied.push(key.clone());
     }
+    // 子进程默认不继承这些变量（stdio MCP / shell / 浏览器各自 scrub；server 显式
+    // 声明的 env 仍在剔除后应用）。清空时名单随之清空。
+    rclaw_tools::env_guard::set_child_env_denylist(applied);
     Ok(())
 }
 

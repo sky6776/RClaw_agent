@@ -43,10 +43,15 @@ pub struct AgentEvent {
     pub error: Option<String>,
 }
 
+/// 启动装配串行化：并发 `start_agent` 只允许一轮真正装配（第二路等锁后看到
+/// 已就绪直接返回），避免双开 gbrain 引擎或失败方 release 掉成功方的句柄。
+static START_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 装配并启动完整 agent loop；完成事件经 `agent` 事件通知前端。
 ///
 /// 每进程只调用一次（启动时配置存在，或向导完成后）。
 pub async fn start_agent(app: tauri::AppHandle, home: PathBuf) -> Result<(), String> {
+    let _start_guard = START_LOCK.lock().await;
     {
         let started = app
             .state::<AppState>()
