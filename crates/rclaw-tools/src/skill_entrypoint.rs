@@ -1337,6 +1337,9 @@ async fn spawn_and_collect(spec: ProcessSpawnSpec<'_>) -> Result<ScriptOutcome, 
     // 不继承宿主进程里可能残留的来源；只有显式传入的 channel 才能成为
     // Skill 子进程的可信上下文。
     command.env_remove("RCLAW_SOURCE_CHANNEL");
+    // 宿主注入的敏感环境变量（如 gbrain 凭据）不传给技能脚本；spec.env 显式声明
+    // 的变量在剔除之后应用，仍然生效。
+    crate::env_guard::scrub_tokio_command(&mut command);
     for (key, value) in spec.env {
         command.env(key, value);
     }

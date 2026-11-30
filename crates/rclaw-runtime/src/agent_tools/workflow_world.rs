@@ -509,13 +509,15 @@ fn shell_command(command: &str) -> tokio::process::Command {
         .arg("/C")
         .raw_arg(format!("\"{command}\""));
     cmd.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
+    // 宿主注入的敏感环境变量（如 gbrain 凭据）不传给工作流 shell。
+    rclaw_tools::env_guard::scrub_tokio_command(&mut cmd);
     cmd
 }
 
 #[cfg(not(windows))]
 fn shell_command(command: &str) -> tokio::process::Command {
     let apk_host = std::env::var("RCLAW_ANDROID").is_ok_and(|value| value.trim() == "1");
-    if apk_host {
+    let mut cmd = if apk_host {
         let mut cmd = tokio::process::Command::new("/system/bin/sh");
         cmd.arg("-c").arg(command);
         cmd
@@ -523,7 +525,10 @@ fn shell_command(command: &str) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-lc").arg(command);
         cmd
-    }
+    };
+    // 宿主注入的敏感环境变量（如 gbrain 凭据）不传给工作流 shell。
+    rclaw_tools::env_guard::scrub_tokio_command(&mut cmd);
+    cmd
 }
 
 /// `artifact` 的落盘目标（受管理根，不接受模型拼接的绝对路径）。

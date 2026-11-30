@@ -345,13 +345,17 @@ fn spawn_windows_self_update(new_exe: &std::path::Path) -> Result<(), String> {
     );
     std::fs::write(&script_path, script).map_err(|e| format!("写自更新脚本失败: {e}"))?;
     // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP：脱离本进程存活，不弹控制台窗口。
-    std::process::Command::new("cmd")
-        .args([
-            "/C",
-            "start",
-            "",
-            &script_path.as_os_str().to_string_lossy(),
-        ])
+    let mut updater = std::process::Command::new("cmd");
+    updater.args([
+        "/C",
+        "start",
+        "",
+        &script_path.as_os_str().to_string_lossy(),
+    ]);
+    // 自更新脚本会拉起新版桌面进程：不带宿主注入的敏感环境变量过去（否则新版
+    // 即使配置删除了密钥，仍会从继承环境读到旧值）。
+    rclaw_tools::env_guard::scrub_std_command(&mut updater);
+    updater
         .creation_flags(0x0000_0008 | 0x0000_0200)
         .spawn()
         .map_err(|e| format!("启动自更新脚本失败: {e}"))?;

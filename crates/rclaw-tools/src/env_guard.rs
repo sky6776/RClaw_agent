@@ -42,37 +42,45 @@ pub fn scrub_tokio_command(cmd: &mut tokio::process::Command) {
 mod tests {
     use super::{child_env_denylist, scrub_std_command, set_child_env_denylist};
 
-    #[test]
-    fn denylist_round_trips_and_scrubs() {
-        set_child_env_denylist(vec!["RCLAW_TEST_DENY".into()]);
-        assert_eq!(child_env_denylist(), vec!["RCLAW_TEST_DENY".to_string()]);
-
+    /// 实启子进程回显探针变量；`scrub` 决定是否应用过滤。
+    fn run_probe(scrub: bool) -> String {
         std::env::set_var("RCLAW_TEST_DENY", "secret");
         #[cfg(windows)]
         let mut cmd = std::process::Command::new("cmd");
         #[cfg(not(windows))]
         let mut cmd = std::process::Command::new("sh");
-        scrub_std_command(&mut cmd);
         #[cfg(windows)]
-        {
-            cmd.arg("/C").arg("echo %RCLAW_TEST_DENY%");
-            let output = cmd.output().expect("spawn cmd");
-            let text = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                !text.contains("secret"),
-                "denylisted env leaked to child: {text}"
-            );
-        }
+        cmd.arg("/C").arg("echo %RCLAW_TEST_DENY%");
         #[cfg(not(windows))]
-        {
-            cmd.arg("-c").arg("echo $RCLAW_TEST_DENY");
-            let output = cmd.output().expect("spawn sh");
-            let text = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                !text.contains("secret"),
-                "denylisted env leaked to child: {text}"
-            );
+        cmd.arg("-c").arg("echo $RCLAW_TEST_DENY");
+        if scrub {
+            scrub_std_command(&mut cmd);
         }
+        let output = cmd.output().expect("spawn probe");
+        assert!(output.status.success(), "probe failed: {:?}", output.status);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn denylist_round_trips_and_scrubs() {
+        set_child_env_denylist(vec!["RCLAW_TEST_DENY".into()]);
+        assert_eq!(child_env_denylist(), vec!["RCLAW_TEST_DENY".to_string()]);
+
+        // 基线：未过滤时子进程能看到值——证明探针本身有效（防止过滤代码根本没生效
+        // 也能「通过」的假阳性）。
+        let baseline = run_probe(false);
+        assert!(
+            baseline.contains("secret"),
+            "probe baseline missing value: {baseline}"
+        );
+
+        // 过滤后子进程读不到值。
+        let filtered = run_probe(true);
+        assert!(
+            !filtered.contains("secret"),
+            "denylisted env leaked: {filtered}"
+        );
+
         std::env::remove_var("RCLAW_TEST_DENY");
         set_child_env_denylist(Vec::new());
     }
