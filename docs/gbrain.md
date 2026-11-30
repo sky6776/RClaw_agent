@@ -48,6 +48,8 @@ gbrain 是进程内的知识库子系统（`crates/rclaw-gbrain`，lib-only）�
 
 - **远程 HTTP gbrain 不内嵌**：显式 `transport = "http"` 或仅配 `url` 的 `gbrain` 条目仍交给通用 MCP 管理（既有配置兼容），只有「内嵌形态」（无 `url`，或有 `command`）才走进程内直连。
 - **失败策略不同**：APK 打开失败会终止装配并显示错误；Windows 桌面把 gbrain 当可选增强——恢复环境变量、记 `error` 日志后跳过，聊天与其它 MCP 照常启动。
+- **`startup_timeout_secs` 对内嵌路径不生效**：进程内引擎是同步打开，该字段只用于 MCP server 语义（保留配置兼容）。
+- **进程退出不做优雅 shutdown**：内嵌句柄常驻进程，SQLite (WAL) 依赖崩溃可恢复语义；不要在运行中手动删除 `brain.db` 所在目录。
 
 ```toml
 [mcp.servers.gbrain]
@@ -78,7 +80,7 @@ GBRAIN_EMBEDDING_DIMENSIONS = "1536"
 | 日志 / 页面 / worker / autopilot / Artifact 策略 | `GBRAIN_LOG_*`、`GBRAIN_AUTO_*`、`GBRAIN_AUTOPILOT_*`、`GBRAIN_ARTIFACT_*`、`GBRAIN_UPLOAD_PROMOTION_POLICY`、`GBRAIN_POST_WRITE_LINT` | 示例中给出的全部开关与阈值 |
 | 可选 | `GBRAIN_EMBEDDING_CONCURRENCY`、`GBRAIN_PAGE_CHUNKER_MODE`、`GBRAIN_RUST_LOG`、`GBRAIN_DEFAULT_KB_LIBRARY_ID`、`GBRAIN_PROGRESS_MODE` / `GBRAIN_PROGRESS_JSON`、`GBRAIN_ASYNC_WORKER_THREADS`、`GBRAIN_SEARCH_DEBUG` / `GBRAIN_SEARCH_EXCLUDE` / `GBRAIN_SOURCE_BOOST` | 可选 |
 
-所有键都必须带 `GBRAIN_` 前缀：安卓端与 Windows 桌面对不带前缀的键**忽略并告警**。缺少任一必需键时子系统启动失败并给出键名。
+所有键都必须带 `GBRAIN_` 前缀（前缀后只允许大写字母、数字与下划线）：安卓端与 Windows 桌面对不合规的键**忽略并告警**。缺少任一必需键时子系统启动失败并给出键名。
 
 ## 数据目录（安卓 / Windows）
 
