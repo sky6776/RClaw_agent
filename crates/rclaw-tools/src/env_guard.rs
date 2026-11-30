@@ -33,17 +33,19 @@ pub fn spawn_read_guard() -> RwLockReadGuard<'static, ()> {
 
 /// 登记不传给子进程的环境变量名（整体替换；传空表即清空）。
 pub fn set_child_env_denylist(names: Vec<String>) {
-    if let Ok(mut guard) = DENYLIST.lock() {
-        *guard = names;
-    }
+    // 中毒（持锁线程 panic）也恢复：登记失败会让密钥漏给子进程，不能静默。
+    let mut guard = DENYLIST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = names;
 }
 
 /// 当前名单（快照）。
 pub fn child_env_denylist() -> Vec<String> {
     DENYLIST
         .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 /// 从 `std::process::Command` 的继承环境里剔除名单内的变量。
@@ -119,26 +121,46 @@ mod tests {
         std::env::set_var("RCLAW_TEST_DENY", "secret");
 
         // 当前线程 runtime + block_on：守卫不跨 async 等待点（避免 await_holding_lock）。
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("build runtime");
-        let output = runtime.block_on(async {
-            #[cfg(windows)]
-            let mut cmd = tokio::process::Command::new("cmd");
-            #[cfg(not(windows))]
-            let mut cmd = tokio::process::Command::new("sh");
-            #[cfg(windows)]
-            cmd.args(["/C", "echo %RCLAW_TEST_DENY%"]);
-            #[cfg(not(windows))]
-            cmd.args(["-c", "echo $RCLAW_TEST_DENY"]);
-            scrub_tokio_command(&mut cmd);
-            // 显式声明在剔除之后应用：仍然生效（技能/工作流依赖这条语义）。
-            cmd.env("RCLAW_TEST_DENY", "explicit");
-            cmd.output().await.expect("spawn probe")
-        });
-        assert!(output.status.success(), "probe failed: {:?}", output.status);
-        let text = String::from_utf8_lossy(&output.stdout);
+        let run = |readd: bool| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build runtime");
+            runtime.block_on(async move {
+                #[cfg(windows)]
+                let mut cmd = tokio::process::Command::new("cmd");
+                #[cfg(not(windows))]
+                let mut cmd = tokio::process::Command::new("sh");
+                #[cfg(windows)]
+                cmd.args(["/C", "echo %RCLAW_TEST_DENY%"]);
+                #[cfg(not(windows))]
+                cmd.args(["-c", "echo $RCLAW_TEST_DENY"]);
+                scrub_tokio_command(&mut cmd);
+                if readd {
+                    // 显式声明在剔除之后应用：仍然生效（技能/工作流依赖这条语义）。
+                    cmd.env("RCLAW_TEST_DENY", "explicit");
+                }
+                cmd.output().await.expect("spawn probe")
+            })
+        };
+
+        // 先证明剔除生效（继承的 secret 读不到），再证明显式重加可用。
+        let filtered = run(false);
+        assert!(
+            filtered.status.success(),
+            "probe failed: {:?}",
+            filtered.status
+        );
+        let text = String::from_utf8_lossy(&filtered.stdout);
+        assert!(!text.contains("secret"), "denylisted env leaked: {text}");
+
+        let readded = run(true);
+        assert!(
+            readded.status.success(),
+            "probe failed: {:?}",
+            readded.status
+        );
+        let text = String::from_utf8_lossy(&readded.stdout);
         assert!(text.contains("explicit"), "explicit env lost: {text}");
 
         std::env::remove_var("RCLAW_TEST_DENY");

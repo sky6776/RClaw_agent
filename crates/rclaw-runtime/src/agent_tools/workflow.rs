@@ -384,6 +384,7 @@ fn node_available() -> bool {
     }
     let mut command = std::process::Command::new("node");
     command.arg("--version");
+    rclaw_tools::env_guard::scrub_std_command(&mut command);
     let available = run_with_timeout(command, Duration::from_secs(2))
         .map(|output| output.status.success())
         .unwrap_or(false);
@@ -419,6 +420,8 @@ fn tsc_command(args: &[&str]) -> std::process::Command {
         #[cfg(not(windows))]
         None => std::process::Command::new("tsc"),
     };
+    // 工作流 node/tsc 会执行模型生成的代码：拿不到宿主注入的 gbrain 凭据。
+    rclaw_tools::env_guard::scrub_std_command(&mut command);
     command.args(args);
     command
 }

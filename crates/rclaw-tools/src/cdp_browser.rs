@@ -800,10 +800,10 @@ fn kill_profile_holders(dirs: &[std::path::PathBuf]) {
 /// macOS 没有 /proc：用 ps 拉全量命令行（参数数组直传，无 shell、无注入面）。
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 fn kill_profile_holders(dirs: &[std::path::PathBuf]) {
-    let Ok(output) = std::process::Command::new("ps")
-        .args(["-axo", "pid=,command="])
-        .output()
-    else {
+    let mut ps = std::process::Command::new("ps");
+    ps.args(["-axo", "pid=,command="]);
+    crate::env_guard::scrub_std_command(&mut ps);
+    let Ok(output) = ps.output() else {
         return;
     };
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -862,12 +862,13 @@ fn windows_kill_and_remove(entries: &[serde_json::Value], own_pid: u32) {
     // CREATE_NO_WINDOW：不闪控制台。脚本经 stdin 传入（`-Command -`）：
     // -Command 参数受 32767 字符进程命令行上限约束，目录积累多了会被截断
     // 静默失效；stdin 无此限制。
-    let Ok(mut child) = std::process::Command::new("powershell")
+    let mut powershell = std::process::Command::new("powershell");
+    powershell
         .args(["-NoProfile", "-Command", "-"])
         .stdin(std::process::Stdio::piped())
-        .creation_flags(0x0800_0000)
-        .spawn()
-    else {
+        .creation_flags(0x0800_0000);
+    crate::env_guard::scrub_std_command(&mut powershell);
+    let Ok(mut child) = powershell.spawn() else {
         return;
     };
     use std::io::Write as _;
@@ -994,7 +995,7 @@ impl HeadlessChromiumTransport {
                 Err(error) => tracing::debug!("清理旧 DevToolsActivePort 失败: {error}"),
             }
             // 从 scrub 到 spawn 持有 env 读锁，与宿主注入凭据的写锁互斥。
-            let _spawn_guard = crate::env_guard::spawn_read_guard();
+            let spawn_guard = crate::env_guard::spawn_read_guard();
             let mut command = std::process::Command::new(&exe);
             if visible {
                 // 可见模式 = 真实浏览器窗口（用户手动上网共享）：无头/禁 GPU/
@@ -1022,9 +1023,10 @@ impl HeadlessChromiumTransport {
             command
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped());
-            let mut child = command
-                .spawn()
-                .map_err(|e| format!("拉起无头浏览器失败: {e}"))?;
+            let spawn_result = command.spawn();
+            // spawn 已返回：立即放锁，20s 端口就绪等待不持有 env 读锁。
+            drop(spawn_guard);
+            let mut child = spawn_result.map_err(|e| format!("拉起无头浏览器失败: {e}"))?;
             let stderr = child
                 .stderr
                 .take()

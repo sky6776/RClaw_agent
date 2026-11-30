@@ -1606,6 +1606,15 @@ fn replace_gbrain_env(values: &HashMap<String, String>) -> Result<()> {
         }
     }
 
+    // 先登记子进程 denylist 再写环境（与桌面 gbrain_host 同一策略：内嵌凭据
+    // 不随 shell / stdio MCP / 技能脚本等子进程扩散；显式声明的 env 仍生效）。
+    let applied: Vec<String> = values
+        .keys()
+        .filter(|key| is_gbrain_env_name(key))
+        .cloned()
+        .collect();
+    rclaw_tools::env_guard::set_child_env_denylist(applied);
+
     for (key, value) in values {
         if !is_gbrain_env_name(key) {
             tracing::warn!(name = %key, "内嵌 gbrain 已忽略非 GBRAIN_* 环境变量");

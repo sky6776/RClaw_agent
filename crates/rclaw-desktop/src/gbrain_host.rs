@@ -2,8 +2,8 @@
 //!
 //! 配置了 `[mcp.servers.gbrain]` 且 `enabled` / `auto_start` 时，用 `rclaw-gbrain`
 //! 内嵌引擎直连（不 spawn 外部进程），并把该条目从 MCP 表摘除，避免通用 MCP
-//! 装配再 spawn 同名 server；未配置 / 停用时清空 GBRAIN_* 环境变量（同进程
-//! 重装配时不留残值）。
+//! 装配再 spawn 同名 server；未配置 / 停用时清理本轮注入的 GBRAIN_*（还原父进程
+//! 原值——同进程重装配不留残值，也不动用户自己设置的环境）。
 //!
 //! 与 APK 的两点差异（有意为之）：
 //! - **远程 HTTP gbrain 不接管**：显式 `transport = "http"` 或仅 `url` 的条目交还
@@ -57,8 +57,16 @@ pub fn release() {
     let mut slot = handle_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    slot.take();
+    let taken = slot.take();
     drop(slot);
+    // 引擎 Drop（GBrainTools::shutdown 会等 worker 收尾）在槽锁之外执行，
+    // 避免慢关闭延长/自锁。
+    drop(taken);
+    clear_env_logged();
+}
+
+/// 清理本轮注入的 GBRAIN_*（恢复原值）；失败只记日志——清理路径不阻断调用方。
+fn clear_env_logged() {
     if let Err(error) = replace_env(&HashMap::new()) {
         tracing::error!(%error, "清理 gbrain 环境变量失败（可能残留凭据）");
     }
@@ -144,7 +152,7 @@ pub fn prepare(
         }
         Err(error) => {
             // 恢复原环境后跳过：桌面不因可选知识库配置错误阻断聊天与其它 MCP。
-            let _ = replace_env(&HashMap::new());
+            clear_env_logged();
             tracing::error!(error = %error, "桌面内嵌 gbrain 准备失败，已跳过（其它功能不受影响）");
             Ok(None)
         }

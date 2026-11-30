@@ -168,6 +168,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 fn run_git(root: &Path, args: &[&str], limit: usize) -> Result<String, String> {
     let mut command = std::process::Command::new("git");
     command.args(args).current_dir(root);
+    rclaw_tools::env_guard::scrub_std_command(&mut command);
     // 关掉一切可能停下来等输入的路径：终端提示、交互式凭据、分页器。
     command
         .env("GIT_TERMINAL_PROMPT", "0")

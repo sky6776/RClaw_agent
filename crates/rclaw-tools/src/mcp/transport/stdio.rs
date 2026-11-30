@@ -52,7 +52,7 @@ impl StdioTransport {
         cwd: Option<&str>,
     ) -> McpResult<Self> {
         // 从 scrub 到 spawn 持有 env 读锁，与宿主注入凭据的写锁互斥。
-        let _spawn_guard = crate::env_guard::spawn_read_guard();
+        let spawn_guard = crate::env_guard::spawn_read_guard();
         let mut cmd = Command::new(command);
         cmd.args(args)
             .stdin(Stdio::piped())
@@ -79,8 +79,10 @@ impl StdioTransport {
             cmd.current_dir(dir);
         }
 
-        let mut child = cmd
-            .spawn()
+        let spawn_result = cmd.spawn();
+        // spawn 已返回：立即放锁，后续 stdin 装配不持有 env 读锁。
+        drop(spawn_guard);
+        let mut child = spawn_result
             .map_err(|e| McpError::Tool(format!("MCP[{name}]: 启动 '{command}' 失败: {e}")))?;
 
         let child_stdin = match child.stdin.take() {

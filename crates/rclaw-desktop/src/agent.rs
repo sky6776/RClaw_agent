@@ -137,8 +137,10 @@ async fn start_agent_inner(app: &tauri::AppHandle, home: PathBuf) -> Result<(), 
     let gbrain = match crate::gbrain_host::prepare(&mut cfg, &home, &layout.base) {
         Ok(gbrain) => gbrain,
         Err(e) => {
-            // 可选增强：锁中毒等异常只告警跳过，不阻断聊天与其它 MCP。
+            // 可选增强：锁中毒等异常只告警跳过，不阻断聊天与其它 MCP；
+            // 顺手释放可能残留的旧句柄与注入环境，与装配失败路径一致。
             tracing::error!("gbrain 准备失败，已跳过: {e}");
+            crate::gbrain_host::release();
             None
         }
     };
