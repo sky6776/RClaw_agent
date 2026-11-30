@@ -352,6 +352,8 @@ auto_start = true
 # 无需 command/args/cwd（写了也会被忽略）。数据路径同样不配：启动时自动归一化——
 # 安卓落到应用私有目录 files/gbrain，Windows 落到 <用户数据目录>/gbrain
 #（通常 %USERPROFILE%\.rclaw\gbrain；brain.db/kb/artifacts/logs 在其下）。
+# Windows 桌面例外：显式 transport = "http" 或仅配 url 的 gbrain 条目交还通用 MCP
+#（远程 gbrain，不内嵌）；startup_timeout_secs 对进程内引擎不生效。
 enabled = true
 auto_start = true
 startup_timeout_secs = 30

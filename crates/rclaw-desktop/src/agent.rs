@@ -163,7 +163,7 @@ async fn start_agent_inner(app: &tauri::AppHandle, home: PathBuf) -> Result<(), 
     // transport 经 commands::browser_transport_or_init 单源获取：装配重试时
     // 命令层（「打开浏览器」）与工具注册始终同一实例。
     let browser_transport = crate::commands::browser_transport_or_init(layout.base.join("browser"));
-    let core = rclaw_cli::bootstrap::assemble_core_with(
+    let core_result = rclaw_cli::bootstrap::assemble_core_with(
         &cfg,
         &layout,
         &channel_info,
@@ -180,14 +180,21 @@ async fn start_agent_inner(app: &tauri::AppHandle, home: PathBuf) -> Result<(), 
             rclaw_tools::cdp_browser::register(tools, browser_transport);
         },
     )
-    .await
-    .map_err(|e| {
-        crate::android_boot_log(&format!("stage7 assemble_core 失败: {e}"));
-        // 装配失败可能发生在 gbrain 打开之后：释放句柄，重试按新配置重开。
-        #[cfg(windows)]
-        crate::gbrain_host::release();
-        format!("装配核心组件失败: {e}")
-    })?;
+    .await;
+    let core = match core_result {
+        Ok(core) => core,
+        Err(e) => {
+            crate::android_boot_log(&format!("stage7 assemble_core 失败: {e}"));
+            // 装配失败可能发生在 gbrain 打开之后：先放开调用方句柄，再释放槽与环境
+            // （槽里的 Arc 只是少一个引用时引擎仍活，此时清环境会与其运行期读取冲突）。
+            #[cfg(windows)]
+            {
+                drop(gbrain);
+                crate::gbrain_host::release();
+            }
+            return Err(format!("装配核心组件失败: {e}"));
+        }
+    };
 
     // 应用用户禁用工具偏好（桌面工具面板开关的持久化）。
     for name in read_disabled_tools(&home) {

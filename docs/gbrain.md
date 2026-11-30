@@ -46,7 +46,7 @@ gbrain 是进程内的知识库子系统（`crates/rclaw-gbrain`，lib-only）�
 
 在 `rclaw.toml` 的 `[mcp.servers.gbrain]` 段配置；安卓端与 Windows 桌面都忽略 `command` / `args` / `cwd`（进程内直连，无 MCP 子进程）。
 
-- **远程 HTTP gbrain 不内嵌（仅 Windows 桌面）**：显式 `transport = "http"`（即使同时写了 `command`，显式传输优先）或仅配 `url` 的 `gbrain` 条目仍交给通用 MCP 管理（既有配置兼容）；只有「内嵌形态」（无 `url`，或有 `command` 且无显式 http）才走进程内直连。APK 仍按条目名接管为进程内，不区分 url/transport。
+- **远程 HTTP gbrain 不内嵌（仅 Windows 桌面）**：显式 `transport = "http"`（即使同时写了 `command`，显式传输优先）或仅配 `url` 的 `gbrain` 条目仍交给通用 MCP 管理（既有配置兼容）；只有「内嵌形态」才走进程内直连。判定顺序：显式 `http` → 交还；无显式传输且「仅 url」→ 交还；其余（无 `url`，或显式 `stdio`）→ 进程内。APK 仍按条目名接管为进程内，不区分 url/transport。
 - **失败策略不同**：APK 打开失败会终止装配并显示错误；Windows 桌面把 gbrain 当可选增强——恢复环境变量、记 `error` 日志后跳过，聊天与其它 MCP 照常启动。
 - **`startup_timeout_secs` 对内嵌路径不生效**：进程内引擎是同步打开，该字段只用于 MCP server 语义（保留配置兼容）。
 - **进程退出不做优雅 shutdown**：内嵌句柄常驻进程，SQLite (WAL) 依赖崩溃可恢复语义；不要在运行中手动删除 `brain.db` 所在目录。

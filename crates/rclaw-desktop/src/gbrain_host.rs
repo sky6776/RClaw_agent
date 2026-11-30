@@ -11,9 +11,10 @@
 //! - **失败只跳过，不阻断启动**：APK 打开失败会终止装配（向导显示错误）；桌面把
 //!   gbrain 当可选增强——恢复环境、记录 error 日志后继续启动聊天与其它 MCP。
 //!
-//! `GBRAIN_*` 按进程环境注入是内嵌引擎的读取方式（与 APK 相同），因此对同进程
-//! 启动的 stdio MCP / shell 子进程可见；这些密钥本就在 `rclaw.toml` 中，读权限
-//! 面一致。
+//! `GBRAIN_*` 按进程环境注入是内嵌引擎的读取方式（与 APK 相同）。为避免密钥
+//! 随子进程扩散，注入的同时把它们登记进 `rclaw_tools::env_guard`：stdio MCP /
+//! shell / 技能脚本 / 工作流 / 浏览器 / 自更新等外部命令默认拿不到（server 或
+//! 脚本显式声明的 env 在剔除之后应用，仍然生效）。
 //!
 //! 路径归一化：`GBRAIN_DIR` 缺省 `<home>/gbrain`，四个子路径（db / kb / artifacts
 //! / log）缺省由它派生；相对路径按父目录解析，空值、含 `..` 或盘符/根相对路径
@@ -48,11 +49,19 @@ pub struct EmbeddedGbrain {
 
 /// 释放内嵌 gbrain：丢弃进程级句柄（引擎随最后一个 `Arc` 关闭），并清掉本轮
 /// 注入的 GBRAIN_* 环境变量——装配失败后不在进程里留下凭据。
+///
+/// 调用方应先丢弃自己持有的 `Arc`（见 `agent.rs` 装配失败路径），否则槽里的
+/// `Arc` 只是少了一个引用，引擎仍活而环境已被清空。
 pub fn release() {
-    if let Ok(mut slot) = handle_slot().lock() {
-        slot.take();
+    // 锁中毒（持锁线程 panic）也要能清理：取回内部值继续。
+    let mut slot = handle_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    slot.take();
+    drop(slot);
+    if let Err(error) = replace_env(&HashMap::new()) {
+        tracing::error!(%error, "清理 gbrain 环境变量失败（可能残留凭据）");
     }
-    let _ = replace_env(&HashMap::new());
 }
 
 /// 按配置准备进程内 gbrain；返回 None 表示未配置 / 未启用 / 远程 HTTP / 打开失败。
@@ -66,13 +75,11 @@ pub fn prepare(
 ) -> Result<Option<Arc<EmbeddedGbrain>>, String> {
     let Some(server) = cfg.mcp.servers.get("gbrain").cloned() else {
         release();
-        replace_env(&HashMap::new())?;
         return Ok(None);
     };
     // 远程 HTTP gbrain：交还通用 MCP 管理（既有配置兼容），不做内嵌。
     if is_http(&server) {
         release();
-        replace_env(&HashMap::new())?;
         return Ok(None);
     }
     // 内嵌形态：无论启停都先摘除条目，避免通用 MCP 校验失败。
@@ -81,7 +88,6 @@ pub fn prepare(
     let auto_start = server.auto_start.unwrap_or(cfg.mcp.auto_start);
     if !server.enabled || !auto_start {
         release();
-        replace_env(&HashMap::new())?;
         return Ok(None);
     }
     if server.command.is_some() || !server.args.is_empty() || server.cwd.is_some() {
@@ -226,7 +232,15 @@ fn replace_env(values: &HashMap<String, String>) -> Result<(), String> {
         }
     }
 
-    let mut applied: Vec<String> = Vec::new();
+    // 先算出本轮要注入的键并登记到子进程 denylist，再写进程环境——避免「已写入
+    // 但尚未登记」的窗口里并发 spawn 的子进程继承明文。
+    let applied: Vec<String> = values
+        .keys()
+        .filter(|key| is_gbrain_env_name(key))
+        .cloned()
+        .collect();
+    rclaw_tools::env_guard::set_child_env_denylist(applied.clone());
+
     for (key, value) in values {
         if !is_gbrain_env_name(key) {
             tracing::warn!(name = %key, "内嵌 gbrain 已忽略非 GBRAIN_* 环境变量");
@@ -234,11 +248,7 @@ fn replace_env(values: &HashMap<String, String>) -> Result<(), String> {
         }
         originals.insert(key.clone(), std::env::var_os(key));
         std::env::set_var(key, value);
-        applied.push(key.clone());
     }
-    // 子进程默认不继承这些变量（stdio MCP / shell / 浏览器各自 scrub；server 显式
-    // 声明的 env 仍在剔除后应用）。清空时名单随之清空。
-    rclaw_tools::env_guard::set_child_env_denylist(applied);
     Ok(())
 }
 
@@ -314,6 +324,22 @@ mod tests {
             env["GBRAIN_DB_PATH"],
             dir.join("brain.db").to_string_lossy()
         );
+    }
+
+    #[test]
+    fn replace_env_registers_denylist_and_release_clears() {
+        use super::{release, replace_env};
+        let mut env = HashMap::new();
+        env.insert("GBRAIN_TEST_KEY".into(), "v".into());
+        replace_env(&env).expect("replace env");
+        assert_eq!(std::env::var("GBRAIN_TEST_KEY").ok().as_deref(), Some("v"));
+        assert!(
+            rclaw_tools::env_guard::child_env_denylist().contains(&"GBRAIN_TEST_KEY".to_string())
+        );
+
+        release();
+        assert!(std::env::var("GBRAIN_TEST_KEY").is_err());
+        assert!(rclaw_tools::env_guard::child_env_denylist().is_empty());
     }
 
     #[test]

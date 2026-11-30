@@ -21,7 +21,10 @@ pub fn set_child_env_denylist(names: Vec<String>) {
 
 /// 当前名单（快照）。
 pub fn child_env_denylist() -> Vec<String> {
-    DENYLIST.lock().map(|guard| guard.clone()).unwrap_or_default()
+    DENYLIST
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
 }
 
 /// 从 `std::process::Command` 的继承环境里剔除名单内的变量。
@@ -80,6 +83,33 @@ mod tests {
             !filtered.contains("secret"),
             "denylisted env leaked: {filtered}"
         );
+
+        std::env::remove_var("RCLAW_TEST_DENY");
+        set_child_env_denylist(Vec::new());
+    }
+
+    #[tokio::test]
+    async fn tokio_scrub_keeps_explicitly_redeclared_env() {
+        use super::scrub_tokio_command;
+        set_child_env_denylist(vec!["RCLAW_TEST_DENY".into()]);
+        std::env::set_var("RCLAW_TEST_DENY", "secret");
+
+        #[cfg(windows)]
+        let mut cmd = tokio::process::Command::new("cmd");
+        #[cfg(not(windows))]
+        let mut cmd = tokio::process::Command::new("sh");
+        #[cfg(windows)]
+        cmd.args(["/C", "echo %RCLAW_TEST_DENY%"]);
+        #[cfg(not(windows))]
+        cmd.args(["-c", "echo $RCLAW_TEST_DENY"]);
+        scrub_tokio_command(&mut cmd);
+        // 显式声明在剔除之后应用：仍然生效（技能/工作流依赖这条语义）。
+        cmd.env("RCLAW_TEST_DENY", "explicit");
+
+        let output = cmd.output().await.expect("spawn probe");
+        assert!(output.status.success(), "probe failed: {:?}", output.status);
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("explicit"), "explicit env lost: {text}");
 
         std::env::remove_var("RCLAW_TEST_DENY");
         set_child_env_denylist(Vec::new());
