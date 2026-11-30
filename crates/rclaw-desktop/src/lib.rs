@@ -21,6 +21,8 @@ mod commands;
 mod exec_events;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod export;
+#[cfg(all(not(target_os = "android"), windows))]
+mod gbrain_host;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod groups;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]

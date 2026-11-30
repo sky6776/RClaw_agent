@@ -4538,6 +4538,7 @@ dependencies = [
  "rclaw-channels",
  "rclaw-cli",
  "rclaw-core",
+ "rclaw-gbrain",
  "rclaw-llm",
  "rclaw-runtime",
  "rclaw-store",

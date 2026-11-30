@@ -49,6 +49,9 @@ tauri-build = { version = "2", features = [] }
 # 规避 clip.exe 按控制台代码页解码导致非 ASCII 路径乱码）；Win32_Storage_FileSystem
 # 供文件面板写入时 FILE_FLAG_OPEN_REPARSE_POINT（不跟随叶子链接）与 8.3 短名测试用。
 [target.'cfg(all(not(target_os = "android"), windows))'.dependencies]
+# 进程内 gbrain（Windows 桌面与 APK 同语义：配置了 [mcp.servers.gbrain] 就直连）。
+# 仅 Windows：其它桌面平台不链接这个约 3 万行的知识库依赖。
+rclaw-gbrain = { workspace = true }
 windows-sys = { version = "0.59", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",

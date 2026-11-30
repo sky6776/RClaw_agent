@@ -126,6 +126,18 @@ async fn start_agent_inner(app: &tauri::AppHandle, home: PathBuf) -> Result<(), 
     // 恰好各调用一次。再次调用返回 Err 但不影响已初始化的订阅者。
     let _ = rclaw_cli::logging::init_tracing(&cfg.log, &layout.logs_dir);
 
+    // 进程内 gbrain（Windows 与 APK 同语义）：配置了 [mcp.servers.gbrain] 就直连
+    // 内嵌引擎，不 spawn 外部进程；成功时该条目从 MCP 表摘除。
+    #[cfg(windows)]
+    let gbrain = match crate::gbrain_host::prepare(&mut cfg, &home, &layout.base) {
+        Ok(gbrain) => gbrain,
+        Err(e) => {
+            // 可选增强：锁中毒等异常只告警跳过，不阻断聊天与其它 MCP。
+            tracing::error!("gbrain 准备失败，已跳过: {e}");
+            None
+        }
+    };
+
     // 桌面虚拟通道能力：working_status / intermediate_output 让「工作中 / 工具调用
     // 进度」状态消息出站；media 打开媒体 marker 通路（附件经 media_message 注入）。
     let media_dir = layout.base.join("media");
@@ -153,12 +165,22 @@ async fn start_agent_inner(app: &tauri::AppHandle, home: PathBuf) -> Result<(), 
         false,
         home::config_path(&home),
         |tools| {
+            #[cfg(windows)]
+            if let Some(gbrain) = gbrain.as_ref() {
+                let added = gbrain
+                    .tools
+                    .extend_registry_with_timeout(tools, gbrain.call_timeout);
+                tracing::info!(added, "桌面已注册进程内 gbrain 工具");
+            }
             rclaw_tools::cdp_browser::register(tools, browser_transport);
         },
     )
     .await
     .map_err(|e| {
         crate::android_boot_log(&format!("stage7 assemble_core 失败: {e}"));
+        // 装配失败可能发生在 gbrain 打开之后：释放句柄，重试按新配置重开。
+        #[cfg(windows)]
+        crate::gbrain_host::release();
         format!("装配核心组件失败: {e}")
     })?;
 

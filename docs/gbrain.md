@@ -2,7 +2,7 @@
 
 [← 返回 README](../README.md)
 
-gbrain 是进程内的知识库子系统（`crates/rclaw-gbrain`，lib-only），为 agent 提供长期「脑页」记忆、文档知识库、混合语义检索与制品管理。目前**仅随 Android APK 进程内集成**；桌面 / CLI 不链接该 crate，但可通过 [MCP 扩展](mcp.md) 外接其它 gbrain server（本仓库不提供可直接启动的 gbrain 可执行文件）。
+gbrain 是进程内的知识库子系统（`crates/rclaw-gbrain`，lib-only），为 agent 提供长期「脑页」记忆、文档知识库、混合语义检索与制品管理。**随 Android APK 与 Windows 桌面进程内集成**（配置了 `[mcp.servers.gbrain]` 即直连，无 MCP 子进程）；CLI / Termux 不链接该 crate，可通过 [MCP 扩展](mcp.md) 外接其它 gbrain server（本仓库不提供可直接启动的 gbrain 可执行文件）。
 
 ## 子系统组成
 
@@ -44,7 +44,10 @@ gbrain 是进程内的知识库子系统（`crates/rclaw-gbrain`，lib-only）�
 
 ## 配置
 
-在 `rclaw.toml` 的 `[mcp.servers.gbrain]` 段配置；安卓端忽略 `command` / `args` / `cwd`（进程内直连，无 MCP 子进程）。
+在 `rclaw.toml` 的 `[mcp.servers.gbrain]` 段配置；安卓端与 Windows 桌面都忽略 `command` / `args` / `cwd`（进程内直连，无 MCP 子进程）。
+
+- **远程 HTTP gbrain 不内嵌**：显式 `transport = "http"` 或仅配 `url` 的 `gbrain` 条目仍交给通用 MCP 管理（既有配置兼容），只有「内嵌形态」（无 `url`，或有 `command`）才走进程内直连。
+- **失败策略不同**：APK 打开失败会终止装配并显示错误；Windows 桌面把 gbrain 当可选增强——恢复环境变量、记 `error` 日志后跳过，聊天与其它 MCP 照常启动。
 
 ```toml
 [mcp.servers.gbrain]
@@ -75,8 +78,9 @@ GBRAIN_EMBEDDING_DIMENSIONS = "1536"
 | 日志 / 页面 / worker / autopilot / Artifact 策略 | `GBRAIN_LOG_*`、`GBRAIN_AUTO_*`、`GBRAIN_AUTOPILOT_*`、`GBRAIN_ARTIFACT_*`、`GBRAIN_UPLOAD_PROMOTION_POLICY`、`GBRAIN_POST_WRITE_LINT` | 示例中给出的全部开关与阈值 |
 | 可选 | `GBRAIN_EMBEDDING_CONCURRENCY`、`GBRAIN_PAGE_CHUNKER_MODE`、`GBRAIN_RUST_LOG`、`GBRAIN_DEFAULT_KB_LIBRARY_ID`、`GBRAIN_PROGRESS_MODE` / `GBRAIN_PROGRESS_JSON`、`GBRAIN_ASYNC_WORKER_THREADS`、`GBRAIN_SEARCH_DEBUG` / `GBRAIN_SEARCH_EXCLUDE` / `GBRAIN_SOURCE_BOOST` | 可选 |
 
-所有键都必须带 `GBRAIN_` 前缀：安卓端对不带前缀的键**静默忽略**。缺少任一必需键时子系统启动失败并给出键名。
+所有键都必须带 `GBRAIN_` 前缀：安卓端与 Windows 桌面对不带前缀的键**忽略并告警**。缺少任一必需键时子系统启动失败并给出键名。
 
-## 数据目录（安卓）
+## 数据目录（安卓 / Windows）
 
-数据自动归一化到应用私有 `files/gbrain`：`brain.db`、`kb/`、`artifacts/`、`logs/gbrain.log`。空值、外平台绝对路径、含 `..` 或逃逸私有根的路径一律回退默认值，并拒绝符号链接祖先。
+- **安卓**：自动归一化到应用私有 `files/gbrain`：`brain.db`、`kb/`、`artifacts/`、`logs/gbrain.log`。空值、外平台绝对路径、含 `..` 或逃逸私有根的路径一律回退默认值，并拒绝符号链接祖先。
+- **Windows 桌面**：缺省 `<用户数据目录>/gbrain`（通常 `%USERPROFILE%\.rclaw\gbrain`），结构同上；`GBRAIN_DIR` 与四个子路径同样自动补齐。相对路径按该目录解析，空值、含 `..`、盘符相对（`D:foo`）或根相对（`\foo`）回退默认；完全绝对路径允许指向任意用户目录（桌面没有应用私有沙箱约束）。

@@ -47,7 +47,7 @@ Authorization = "Bearer ..."
 
 `rclaw.toml.example` 自带：
 
-- **gbrain**：安卓 APK 进程内集成的知识库，配置方式见 [gbrain 知识库](gbrain.md)。
+- **gbrain**：安卓 APK 与 Windows 桌面进程内集成的知识库，配置方式见 [gbrain 知识库](gbrain.md)。
 - **ZCode 金融 MCP**（9 个 HTTP server）：`hexin-stock` `hexin-index` `hexin-fund` `finance-search` `wind-stock` `wind-docs` `wind-index` `wind-economic` `wind-fund`——同花顺 / Wind 数据轨，供 `pick-funds` / `read-macro` / `watch-positions` 等投研技能包使用。每个 server 同时发送 `Authorization` 与 `X-Bigmodel-Authorization` 两个头（双头鉴权）。
 
 `scripts/zcode_tokens.py` 从本机 ZCode 的加密凭据解出双令牌：可脱敏显示、探测（initialize + 真实调用），或 `--write` 只改写 TOML 中这两类 header。

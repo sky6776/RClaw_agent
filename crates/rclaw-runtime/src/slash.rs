@@ -1597,8 +1597,7 @@ impl SlashRegistry {
              - /log [子命令] — 查看 / 发送 / 删除 agent/logs 日志文件（list / get / del）\n\
              - /workflow <请求> — 设计并运行一个动态工作流（展开为 prompt，历史保留原文）\n\
              - /cancel — 停止当前会话正在运行的任务（路由层即时生效，不进入 LLM）\n\
-             - /help — 显示本帮助\n\
-             \n已知模型：glm-5.3、glm-5.3-flash"
+             - /help — 显示本帮助"
         )
     }
 

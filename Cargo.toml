@@ -34,11 +34,13 @@ members = [
 ]
 # 缺省构建/测试集（无参 `cargo build` / `cargo test` / `cargo check`）= 桌面九 crate，
 # 与 Android APK 移植前的 workspace 完全一致（零回归约束 D7）：
-#   - rclaw-gbrain（约 3 万行 SQLite 知识库，仅 APK 进程内直连）与
 #   - rclaw-android（JNI 宿主 / Chaquopy 桥执行器，rlib）
 #   只经 rclaw-desktop 的 `apk-host` feature 链路被拉入 APK 构建，Termux 的
-#   `cargo build --profile release-termux` 依赖图不含二者。
-# 注意 `--workspace` 会覆盖本列表，把两个 APK 专属 crate 拉进 host 编译；
+#   `cargo build --profile release-termux` 依赖图不含它。
+#   - rclaw-gbrain（约 3 万行 SQLite 知识库）经 rclaw-desktop 的
+#   `cfg(not(target_os = "android"))` 依赖链拉入 Windows 桌面（进程内直连，
+#   与 APK 同语义），Termux 依赖图同样不含它。
+# 注意 `--workspace` 会覆盖本列表，把 APK 专属 crate 与 gbrain 一起拉进 host 编译；
 # 门禁一律用无参命令（见 docs/android-port-implementation.md §4.1 / 附录 C）。
 default-members = [
     "crates/rclaw-core",

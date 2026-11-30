@@ -92,6 +92,8 @@ fn help_command_lists_available_commands() {
         panic!("应为 Handled");
     };
     assert!(!resp.contains("/llmodel"));
+    // 旧 /llmodel 的「已知模型」清单残留（用户报障：/help 里仍显示 GLM5.3/GLM5.3 Flash）。
+    assert!(!resp.contains("已知模型"));
     assert!(resp.contains("/skills"));
     assert!(resp.contains("/help"));
     // 排版回归：每条命令独占一个列表项。聊天窗按 Markdown 渲染，段落内的单换行会被
