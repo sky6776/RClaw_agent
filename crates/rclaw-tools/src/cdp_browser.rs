@@ -804,9 +804,12 @@ fn kill_profile_holders(dirs: &[std::path::PathBuf]) {
     ps.args(["-axo", "pid=,command="]);
     let spawn_guard = crate::env_guard::spawn_read_guard();
     crate::env_guard::scrub_std_command(&mut ps);
-    let output_result = ps.output();
+    let child_result = ps.spawn();
     drop(spawn_guard);
-    let Ok(output) = output_result else {
+    let Ok(child) = child_result else {
+        return;
+    };
+    let Ok(output) = child.wait_with_output() else {
         return;
     };
     for line in String::from_utf8_lossy(&output.stdout).lines() {

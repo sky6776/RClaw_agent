@@ -352,8 +352,10 @@ pub(crate) fn run_with_timeout(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // 宿主注入 gbrain 凭据时，scrub 与 spawn 之间不允许 env 写入插入。
+    // 宿主注入 gbrain 凭据时，scrub 与 spawn 必须在同一读锁内完成：
+    // 调用方可能在 scrub 之后、取锁之前被 env 写入插入新键，故这里再剔除一次。
     let spawn_guard = rclaw_tools::env_guard::spawn_read_guard();
+    rclaw_tools::env_guard::scrub_std_command(&mut command);
     let spawn_result = command.spawn();
     drop(spawn_guard);
     let mut child = spawn_result.ok()?;
