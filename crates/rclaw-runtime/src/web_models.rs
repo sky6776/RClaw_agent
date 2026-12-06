@@ -73,6 +73,9 @@ pub struct LoginNeeded {
 pub struct CachedAccount {
     pub fingerprint: String,
     pub expires_at: Option<i64>,
+    /// app 手机验证码凭据（方案 B）：普通会话按此与 refresh 有无做账号/游客分流。
+    pub is_phone_login: bool,
+    pub has_refresh: bool,
 }
 
 pub type WebEventSink = Arc<dyn Fn(WebEvent) + Send + Sync>;
@@ -155,6 +158,12 @@ pub fn credential_publish_id(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// 普通会话的清言聊天身份作用域（方案 B）：仅桌面 UI 通道（`desktop`）的
+/// Glm 走游客/账号分流；其余通道与厂商一律保持账号语义。
+pub fn chat_scope(vendor: WebVendor, channel: &str) -> bool {
+    vendor == WebVendor::Glm && channel == "desktop"
 }
 /// 版本化的有序附件媒体描述（§8.19，R15/R16/R17）：**外发字段** name/MIME/size/SHA
 /// 与顺序，信封 `{"v":2,"items":[...]}`。路径不参与（源路径 vs 暂存副本路径必然
@@ -472,6 +481,9 @@ impl WebModels {
                     CachedAccount {
                         fingerprint,
                         expires_at: credential.expires_at,
+                        is_phone_login: vendor == WebVendor::Glm
+                            && rclaw_llm::web::vendors::glm::is_phone_credential(&credential),
+                        has_refresh: credential.get("refresh_token").is_some(),
                     },
                 );
             }
@@ -528,10 +540,15 @@ impl WebModels {
     fn load_saved_catalogs(&mut self, session: &rclaw_store::SessionStore) {
         let mut registry = CatalogRegistry::new();
         for vendor in WebVendor::ALL {
-            let Some(credential) = self.credential(vendor) else {
-                continue;
+            // 普通会话目录键（r1-P1-1）：Glm 手机凭据→账号键，其余（含无凭据
+            // 的游客）→ 固定 glm-guest 键；其余厂商账号键照旧。
+            let fingerprint = if vendor == WebVendor::Glm {
+                self.chat_catalog_key(vendor).unwrap_or_default()
+            } else {
+                self.credential(vendor)
+                    .map(|credential| account_fingerprint(vendor, &credential))
+                    .unwrap_or_default()
             };
-            let fingerprint = account_fingerprint(vendor, &credential);
             if fingerprint.is_empty() {
                 continue;
             }
@@ -658,8 +675,202 @@ impl WebModels {
         Some(f(&snapshot))
     }
 
+    /// 普通会话清言的发送身份（同一把厂商锁内计算，r1-P0-2/3/7）：
+    /// - 手机凭据且（有效 或 已知过期但持有 refresh）→ 账号身份；
+    /// - 其余（无凭据/旧 web 凭据/过期且缺 refresh）→ 游客身份
+    ///   `glm-guest:<publish_id 前16>`（空凭据 publish_id 哈希固定 → 进程内
+    ///   稳定；重启后变化，旧票按既有规则拒绝）。
+    ///
+    /// 手机凭据已知过期但持有 refresh 的快照仍是账号身份：轮首 ensure_ready
+    /// 先续期（r1-P0-4），到签票/租约时凭据已刷新。
+    fn chat_identity_locked(
+        vendor: WebVendor,
+        credential: Option<WebCredential>,
+    ) -> (WebCredential, String) {
+        debug_assert_eq!(vendor, WebVendor::Glm);
+        let phone_usable = credential.as_ref().is_some_and(|c| {
+            rclaw_llm::web::vendors::glm::is_phone_credential(c)
+                && (!c.expired(now_secs()) || c.get("refresh_token").is_some())
+        });
+        if let Some(credential) = credential.filter(|_| phone_usable) {
+            let fingerprint = account_fingerprint(vendor, &credential);
+            return (credential, fingerprint);
+        }
+        let guest = rclaw_llm::WebCredential::new(vendor, Default::default());
+        let id = credential_publish_id(vendor, &guest);
+        let fingerprint = format!("glm-guest:{}", &id[..16.min(id.len())]);
+        (guest, fingerprint)
+    }
+
+    /// 普通会话闸门：与 [`Self::with_credential_gate`] 同锁序同屏障语义，但
+    /// Glm 按聊天身份分流（游客身份可签票/外发）。
+    pub fn with_chat_credential_gate<F, T>(&self, vendor: WebVendor, f: F) -> Option<T>
+    where
+        F: FnOnce(&PublishedCredential) -> T,
+    {
+        let slot = self.slots.get(&vendor)?;
+        let guard = slot.state.lock().ok()?;
+        if guard.barrier {
+            return None;
+        }
+        let (credential, fingerprint) =
+            Self::chat_identity_locked(vendor, guard.credential.clone());
+        Some(f(&PublishedCredential {
+            fingerprint,
+            generation: guard.generation,
+            credential,
+        }))
+    }
+
+    /// 普通会话的「凭据 + 代际」快照（轮首用）：Glm 按聊天身份分流
+    ///（游客=空凭据占位），其余厂商与 [`Self::credential_snapshot`] 同语义。
+    pub fn chat_credential_snapshot(&self, vendor: WebVendor) -> Option<(WebCredential, u64)> {
+        let slot = self.slots.get(&vendor)?;
+        let guard = slot.state.lock().ok()?;
+        let (credential, _) = Self::chat_identity_locked(vendor, guard.credential.clone());
+        Some((credential, guard.generation))
+    }
+
+    /// 给定凭据快照按聊天身份语义算指纹（外发预览/确认与租约冻结同源；
+    /// 不取厂商锁——调用方已持有同一快照）。
+    pub fn chat_identity_fingerprint(vendor: WebVendor, credential: &WebCredential) -> String {
+        let (credential, fingerprint) =
+            Self::chat_identity_locked(vendor, Some(credential.clone()));
+        let _ = credential;
+        fingerprint
+    }
+
+    /// 外发预览/确认的票面指纹：Glm 按聊天身份语义（游客=`glm-guest:<id>`），
+    /// 其余厂商照旧账号指纹。游客分流只对 Glm 成立——
+    /// [`Self::chat_identity_fingerprint`] 对非 Glm 凭据一律回落游客，
+    /// 不能无条件套用（会把其它厂商的票面指纹与租约指纹错开）。
+    pub fn send_identity_fingerprint(vendor: WebVendor, credential: &WebCredential) -> String {
+        if vendor == WebVendor::Glm {
+            Self::chat_identity_fingerprint(vendor, credential)
+        } else {
+            account_fingerprint(vendor, credential)
+        }
+    }
+
+    /// 普通会话的发送身份指纹（票据冻结/复核共用；屏障期返回 None）。
+    pub fn chat_send_fingerprint(&self, vendor: WebVendor) -> Option<String> {
+        let slot = self.slots.get(&vendor)?;
+        let guard = slot.state.lock().ok()?;
+        if guard.barrier {
+            return None;
+        }
+        Some(Self::chat_identity_locked(vendor, guard.credential.clone()).1)
+    }
+
+    /// 普通会话准入：同 [`Self::admit_credential`]，但租约冻结聊天身份指纹，
+    /// 且空凭据游客可准入。
+    fn admit_chat(
+        &self,
+        vendor: WebVendor,
+        generation: u64,
+    ) -> Option<(WebCredential, CredentialLease)> {
+        let slot = self.slots.get(&vendor)?.clone();
+        let mut guard = slot.state.lock().ok()?;
+        if guard.barrier || guard.generation != generation {
+            return None;
+        }
+        let (credential, fingerprint) =
+            Self::chat_identity_locked(vendor, guard.credential.clone());
+        guard.active += 1;
+        let epoch = guard.epoch.clone();
+        drop(guard);
+        Some((
+            credential,
+            CredentialLease {
+                slot,
+                vendor,
+                generation,
+                fingerprint,
+                epoch,
+                released: std::sync::atomic::AtomicBool::new(false),
+            },
+        ))
+    }
+
+    /// 普通会话的指定代际 Provider：游客空凭据可准入，租约冻结聊天身份指纹。
+    pub fn chat_provider_at_generation(
+        &self,
+        model: &WebModel,
+        generation: u64,
+        effort: Option<String>,
+        search: bool,
+        captcha: Option<String>,
+    ) -> Result<(Arc<WebProvider>, CredentialLease)> {
+        let vendor = model.vendor();
+        let (credential, lease) =
+            self.admit_chat(vendor, generation)
+                .ok_or_else(|| LlmError::Web {
+                    kind: WebErrorKind::AuthExpired,
+                    message: format!("{} 登录态已变化，请重新发送", vendor.label()),
+                })?;
+        if !credential.fields.is_empty() && credential.expired(now_secs()) {
+            drop(lease);
+            return Err(LlmError::Web {
+                kind: WebErrorKind::AuthExpired,
+                message: format!("{} 登录已过期，请重新登录", vendor.label()),
+            });
+        }
+        let provider = WebProvider::new(model.clone(), credential, effort, search)?
+            .with_cancel(lease.cancellation())
+            .with_captcha(captcha);
+        Ok((Arc::new(provider), lease))
+    }
+
+    /// 普通会话展示/查阅侧的目录键（锁外，读指纹缓存）：
+    /// Glm 手机凭据→账号键；其余→固定游客键 `glm-guest`（与 refresh_catalog
+    /// 写侧一致，r1-P1-1）。其它厂商照旧账号键。
+    pub fn chat_catalog_key(&self, vendor: WebVendor) -> Option<String> {
+        if vendor != WebVendor::Glm {
+            return self.account_fingerprint(vendor);
+        }
+        let cached = self.cached_account(vendor);
+        if cached.as_ref().is_some_and(Self::app_account_usable) {
+            cached.and_then(|account| {
+                (!account.fingerprint.is_empty()).then_some(account.fingerprint)
+            })
+        } else {
+            Some("glm-guest".to_string())
+        }
+    }
+
+    /// 缓存账号是否为**可用**的 app 手机号账号：与 [`Self::chat_catalog_key`]
+    /// 同一判据（有效，或已知过期但持有 refresh）。
+    fn app_account_usable(account: &CachedAccount) -> bool {
+        account.is_phone_login
+            && (!account
+                .expires_at
+                .map(|at| at <= now_secs())
+                .unwrap_or(false)
+                || account.has_refresh)
+    }
+
+    /// 清言：本地是否持有可用的 app 手机号账号（锁外，读指纹缓存；供选择器
+    /// 标注「更换账号 / 退出账号」）。旧 web 凭据与已失效且无 refresh 的
+    /// 手机凭据在聊天侧按游客处理，不算已登录账号。
+    pub fn has_app_account(&self, vendor: WebVendor) -> bool {
+        vendor == WebVendor::Glm
+            && self
+                .cached_account(vendor)
+                .is_some_and(|account| Self::app_account_usable(&account))
+    }
+
     /// 按给定账号指纹解析模型（不取厂商锁：供 [`Self::with_credential_gate`] 闭包使用）。
     pub fn resolve_at_fingerprint(&self, canonical: &str, fingerprint: &str) -> Option<WebModel> {
+        // 游客发送指纹（glm-guest:<id>，票据冻结值）映射到固定目录键
+        // glm-guest（r1-P1-1）：目录快照按固定键存取，发送指纹只用于票据。
+        let fingerprint = if rclaw_llm::web::catalog::parse_canonical(canonical)
+            .is_some_and(|(vendor, _)| vendor == WebVendor::Glm)
+            && fingerprint.starts_with("glm-guest:")
+        {
+            "glm-guest"
+        } else {
+            fingerprint
+        };
         let (vendor, _) = parse_canonical(canonical)?;
         let models = self
             .catalogs
@@ -731,6 +942,24 @@ impl WebModels {
 
     /// 发送前同步检查：凭据存在且未过期。
     pub fn ensure_ready(&self, vendor: WebVendor) -> Result<()> {
+        // 清言分流（§33.6 + 方案 B）：无凭据/旧 web 凭据/已知过期且缺 refresh
+        // 的手机凭据都以游客身份发送（放行）；手机凭据有效→放行；手机凭据
+        // 已知过期但持有 refresh→报 AuthExpired，让 ensure_ready_with 的续期
+        // 链路按同账号同代际先续期（r1-P0-4）。
+        if vendor == WebVendor::Glm {
+            if let Some(credential) = self.credential(vendor) {
+                if rclaw_llm::web::vendors::glm::is_phone_credential(&credential)
+                    && credential.expired(now_secs())
+                    && credential.get("refresh_token").is_some()
+                {
+                    return Err(LlmError::Web {
+                        kind: WebErrorKind::AuthExpired,
+                        message: format!("{} 登录已过期，请重新登录", vendor.label()),
+                    });
+                }
+            }
+            return Ok(());
+        }
         let Some(credential) = self.credential(vendor) else {
             return Err(LlmError::Web {
                 kind: WebErrorKind::AuthExpired,
@@ -858,6 +1087,9 @@ impl WebModels {
                         Some(CachedAccount {
                             fingerprint: account_fingerprint(vendor, credential),
                             expires_at: credential.expires_at,
+                            is_phone_login: vendor == WebVendor::Glm
+                                && rclaw_llm::web::vendors::glm::is_phone_credential(credential),
+                            has_refresh: credential.get("refresh_token").is_some(),
                         }),
                     );
                     true
@@ -1173,7 +1405,16 @@ impl WebModels {
         if guard.barrier || guard.generation != generation {
             return None;
         }
-        let credential = guard.credential.clone()?;
+        let credential = match guard.credential.clone() {
+            Some(credential) => credential,
+            // 清言游客模式（§33.6）：未登录也放行，发送走 glm.rs 的游客
+            // token（空凭据仅作占位；聊天材料按指纹进程级缓存，与凭据
+            // 内容无关）。
+            None if vendor == WebVendor::Glm => {
+                rclaw_llm::WebCredential::new(WebVendor::Glm, std::collections::BTreeMap::new())
+            }
+            None => return None,
+        };
         guard.active += 1;
         let epoch = guard.epoch.clone();
         let fingerprint = account_fingerprint(vendor, &credential);
@@ -1199,7 +1440,7 @@ impl WebModels {
 
     /// 当前展示的模型清单（live 同账号优先，否则内置 fallback）。
     pub fn models(&self, vendor: WebVendor) -> Vec<WebModel> {
-        let fingerprint = self.account_fingerprint(vendor);
+        let fingerprint = self.chat_catalog_key(vendor);
         self.catalogs
             .read()
             .map(|registry| registry.models(vendor, fingerprint.as_deref()))
@@ -1207,7 +1448,7 @@ impl WebModels {
     }
 
     pub fn catalog_is_live(&self, vendor: WebVendor) -> bool {
-        let fingerprint = self.account_fingerprint(vendor);
+        let fingerprint = self.chat_catalog_key(vendor);
         self.catalogs
             .read()
             .map(|registry| registry.is_live(vendor, fingerprint.as_deref()))
@@ -1290,14 +1531,28 @@ impl WebModels {
                     message: format!("{} 登录态正在变更，请稍后重试", vendor.label()),
                 });
             }
-            let Some(credential) = guard.credential.clone() else {
-                return Err(LlmError::Web {
-                    kind: WebErrorKind::AuthExpired,
-                    message: format!("{} 尚未登录，无法刷新模型列表", vendor.label()),
-                });
+            let (credential, fingerprint) = match guard.credential.clone() {
+                Some(credential) => {
+                    let fingerprint = account_fingerprint(vendor, &credential);
+                    (credential, fingerprint)
+                }
+                // 清言游客模式（§33.6）：未登录也拉目录（glm.rs catalog 走
+                // 游客 token）；指纹用固定合成身份，快照键稳定。
+                None if vendor == WebVendor::Glm => (
+                    rclaw_llm::WebCredential::new(
+                        WebVendor::Glm,
+                        std::collections::BTreeMap::new(),
+                    ),
+                    "glm-guest".to_string(),
+                ),
+                None => {
+                    return Err(LlmError::Web {
+                        kind: WebErrorKind::AuthExpired,
+                        message: format!("{} 尚未登录，无法刷新模型列表", vendor.label()),
+                    });
+                }
             };
             guard.catalog_seq = guard.catalog_seq.saturating_add(1);
-            let fingerprint = account_fingerprint(vendor, &credential);
             (credential, fingerprint, guard.generation, guard.catalog_seq)
         };
         match self
@@ -1460,7 +1715,10 @@ impl WebModels {
             None => {
                 return Err(LlmError::Web {
                     kind: WebErrorKind::Unavailable,
-                    message: format!("{} 登录态或刷新顺序已变化，本次模型列表未替换", vendor.label()),
+                    message: format!(
+                        "{} 登录态或刷新顺序已变化，本次模型列表未替换",
+                        vendor.label()
+                    ),
                 })
             }
             Some(Err(error)) => {
@@ -1479,7 +1737,7 @@ impl WebModels {
 
     /// 目录是否过期（24h）。
     pub fn catalog_stale(&self, vendor: WebVendor) -> bool {
-        let fingerprint = self.account_fingerprint(vendor);
+        let fingerprint = self.chat_catalog_key(vendor);
         self.catalogs
             .read()
             .ok()
@@ -2244,5 +2502,167 @@ mod tests {
         let list = models.models(WebVendor::Kimi);
         assert!(!list.is_empty());
         assert!(!models.catalog_is_live(WebVendor::Kimi));
+    }
+
+    /// app 手机号账号凭据（方案 B）：到期秒由调用方给定（`expired()` 只看
+    /// `expires_at`）；`refresh` 决定是否带 refresh token。
+    fn phone_credential(expires_at: i64, refresh: bool) -> WebCredential {
+        let mut fields = BTreeMap::new();
+        fields.insert("access_token".to_string(), "a.b.c".to_string());
+        fields.insert(
+            "device_id".to_string(),
+            "DEVICE0123456789ABCDEF".to_string(),
+        );
+        fields.insert(
+            "user_id".to_string(),
+            "6650f0a1b2c3d4e5f6a7b8c9".to_string(),
+        );
+        fields.insert(
+            "login_source".to_string(),
+            rclaw_llm::web::vendors::glm::GLM_PHONE_LOGIN_SOURCE.to_string(),
+        );
+        if refresh {
+            fields.insert("refresh_token".to_string(), "rt-test".to_string());
+        }
+        let mut credential = WebCredential::new(WebVendor::Glm, fields);
+        credential.expires_at = Some(expires_at);
+        credential
+    }
+
+    /// 方案 B：外发票面指纹按厂商分流——Glm 走聊天身份（游客=
+    /// `glm-guest:<id>`），其余厂商必须是账号指纹（与租约同源）。游客分流
+    /// 只对 Glm 成立，不能把其它厂商的票面指纹连带改成游客值。
+    #[test]
+    fn send_identity_fingerprint_splits_by_vendor() {
+        let vendor = WebVendor::Zai;
+        let credential = credential_with_id(vendor);
+        let account = account_fingerprint(vendor, &credential);
+        assert!(!account.is_empty());
+        assert_eq!(
+            WebModels::send_identity_fingerprint(vendor, &credential),
+            account
+        );
+
+        let guest = rclaw_llm::WebCredential::new(WebVendor::Glm, BTreeMap::new());
+        let guest_fingerprint = WebModels::send_identity_fingerprint(WebVendor::Glm, &guest);
+        assert!(guest_fingerprint.starts_with("glm-guest:"));
+        let phone = phone_credential(now_secs() + 3600, true);
+        assert_eq!(
+            WebModels::send_identity_fingerprint(WebVendor::Glm, &phone),
+            account_fingerprint(WebVendor::Glm, &phone)
+        );
+    }
+
+    /// 方案 B：普通会话聊天身份分流——无凭据/旧 web 凭据/过期且无 refresh 的
+    /// 手机凭据一律游客（空凭据占位，可签票可准入，票面/租约/复核同源）；
+    /// 有效或可续期的手机账号才是账号身份。
+    #[tokio::test]
+    async fn chat_identity_splits_guest_and_app_account() {
+        let store = Arc::new(MemoryWebCredentialStore::with_persistence(
+            CredentialPersistence::Persistent,
+        ));
+        let models = WebModels::new(store);
+        let vendor = WebVendor::Glm;
+
+        // 无凭据：游客可签票、可准入，三处指纹同源。
+        let (guest, _) = models.chat_credential_snapshot(vendor).unwrap();
+        assert!(guest.fields.is_empty());
+        assert!(!models.has_app_account(vendor));
+        assert_eq!(
+            models.chat_catalog_key(vendor).as_deref(),
+            Some("glm-guest")
+        );
+        let guest_fingerprint = models
+            .with_chat_credential_gate(vendor, |published| published.fingerprint.clone())
+            .unwrap();
+        assert!(guest_fingerprint.starts_with("glm-guest:"));
+        // 外发预览/确认与运行时授权复核都从**轮首快照**重算指纹：必须与闸门
+        // 同源（游客快照是空凭据，`account_fingerprint` 会得到空串——真机
+        // 「首次发送需要确认」死循环的根因）。
+        assert_eq!(
+            WebModels::send_identity_fingerprint(vendor, &guest),
+            guest_fingerprint
+        );
+        let model = models.models(vendor)[0].clone();
+        let (_provider, lease) = models
+            .chat_provider_at_generation(&model, models.generation(vendor), None, false, None)
+            .unwrap();
+        assert_eq!(lease.fingerprint(), guest_fingerprint);
+        drop(lease);
+        assert_eq!(
+            models.chat_send_fingerprint(vendor).as_deref(),
+            Some(guest_fingerprint.as_str())
+        );
+        // 无凭据不等于账号：要求身份的门禁照旧看不到指纹。
+        assert!(models.account_fingerprint(vendor).is_none());
+
+        // 旧 web 凭据：登录态 Ready，但聊天仍按游客（不算 app 账号）。
+        models
+            .save_credential(&credential_with_id(vendor))
+            .await
+            .unwrap();
+        assert_eq!(models.login_state(vendor), LoginState::Ready);
+        assert!(!models.has_app_account(vendor));
+        assert_eq!(
+            models.chat_catalog_key(vendor).as_deref(),
+            Some("glm-guest")
+        );
+        let (legacy, _) = models.chat_credential_snapshot(vendor).unwrap();
+        let legacy_fingerprint = models.chat_send_fingerprint(vendor).unwrap();
+        assert!(legacy_fingerprint.starts_with("glm-guest:"));
+        assert_eq!(
+            WebModels::send_identity_fingerprint(vendor, &legacy),
+            legacy_fingerprint
+        );
+
+        // 有效手机账号：账号身份，目录键回到账号指纹。
+        let phone = phone_credential(now_secs() + 3600, true);
+        models.save_credential(&phone).await.unwrap();
+        let account = account_fingerprint(vendor, &phone);
+        assert!(!account.is_empty());
+        assert!(models.has_app_account(vendor));
+        assert_eq!(
+            models.chat_catalog_key(vendor).as_deref(),
+            Some(account.as_str())
+        );
+        assert_eq!(
+            models.chat_send_fingerprint(vendor).as_deref(),
+            Some(account.as_str())
+        );
+        let (account_snapshot, _) = models.chat_credential_snapshot(vendor).unwrap();
+        assert_eq!(
+            WebModels::send_identity_fingerprint(vendor, &account_snapshot),
+            account
+        );
+        assert!(models.ensure_ready(vendor).is_ok());
+
+        // 已知过期且无 refresh：回落游客（凭据仍在，可清除）。
+        models
+            .save_credential(&phone_credential(now_secs() - 60, false))
+            .await
+            .unwrap();
+        assert!(!models.has_app_account(vendor));
+        assert_eq!(
+            models.chat_catalog_key(vendor).as_deref(),
+            Some("glm-guest")
+        );
+        assert!(models
+            .chat_send_fingerprint(vendor)
+            .unwrap()
+            .starts_with("glm-guest:"));
+
+        // 已知过期但持有 refresh：仍按账号走续期链路（r1-P0-4）。
+        models
+            .save_credential(&phone_credential(now_secs() - 60, true))
+            .await
+            .unwrap();
+        assert!(models.has_app_account(vendor));
+        assert!(matches!(
+            models.ensure_ready(vendor).unwrap_err(),
+            LlmError::Web {
+                kind: WebErrorKind::AuthExpired,
+                ..
+            }
+        ));
     }
 }

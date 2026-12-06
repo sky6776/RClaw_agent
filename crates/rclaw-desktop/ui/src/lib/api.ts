@@ -91,6 +91,8 @@ export interface ModelOption {
   refreshable?: boolean;
   /** 免费模型：本地已有凭据。 */
   credential_present?: boolean;
+  /** 免费模型（清言）：本地凭据为可用的 app 手机号账号（「更换账号 / 退出账号」标注）。 */
+  app_account?: boolean;
   /** ready | needs_login | unavailable */
   login_state?: string;
   badge?: string;
@@ -1542,6 +1544,11 @@ export const api = {
   /** 清除厂商本地凭据（换账号/登录异常）。 */
   webClearCredential: (vendor: string) =>
     invoke<void>("web_clear_credential", { vendor, proof: docProof() }),
+  // 清言手机号登录（方案 B）：验证码下发与登录提交。
+  webGlmSendCaptcha: (phone: string) =>
+    invoke<number>("web_glm_send_captcha", { phone, proof: docProof() }),
+  webGlmPhoneLogin: (phone: string, code: string) =>
+    invoke<void>("web_glm_phone_login", { phone, code, proof: docProof() }),
 
   /** 会话的联网搜索开关（仅免费网页模型）。 */
   chatSetWebSearch: (

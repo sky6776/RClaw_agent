@@ -74,6 +74,7 @@ export default function ModelThinkingPicker({
   onThinkingSelect,
   onWebSearch,
   onWebLogin,
+  onGlmPhoneLogin,
   onWebClear,
   onOpen,
 }: {
@@ -91,6 +92,8 @@ export default function ModelThinkingPicker({
   onWebSearch?: (enabled: boolean, expected: LlmState) => Promise<void>;
   /** 未登录的免费模型：打开全自动登录窗口。 */
   onWebLogin?: (vendor: string, label: string) => void;
+  /** 清言手机号登录弹窗（方案 B；智谱组内入口）。 */
+  onGlmPhoneLogin?: () => void;
   /** 免费模型：刷新该厂商模型目录。 */
   /** 免费模型：清除已保存凭据（换账号/失效重登）。 */
   onWebClear?: (vendor: string, label: string) => Promise<void>;
@@ -289,11 +292,20 @@ export default function ModelThinkingPicker({
     defaultThinking != null
       ? state.thinking.current === defaultThinking
       : state.thinking.current == null;
+  // 清言账号入口（方案 B）：已登录 app 手机号账号＝更换账号/退出账号；
+  // 否则＝手机号登录，游客可直接聊。
+  const glmOption = state.model.models.find((option) => option.vendor === "glm-web");
+  const glmAppAccount = glmOption?.app_account === true;
+  const glmCredential = glmOption?.credential_present === true;
 
   // 模型行渲染（付费/免费共用；免费行带徽章/登录态/凭据管理）。
   const renderModelRow = (option: ModelOption, tier: "paid" | "free") => {
     const selected = option.model === state.model.model;
-    const needsLogin = tier === "free" && option.login_state === "needs_login";
+    // 清言游客可聊（方案 B）：glm-web 的模型行不被 needs_login 禁用。
+    const needsLogin =
+      tier === "free" &&
+      option.login_state === "needs_login" &&
+      option.vendor !== "glm-web";
     return (
       <div
         key={option.model}
@@ -350,7 +362,7 @@ export default function ModelThinkingPicker({
             </span>
           </span>
         </button>
-        {needsLogin ? (
+        {needsLogin && option.vendor !== "glm-web" ? (
           <button
             type="button"
             disabled={
@@ -368,7 +380,7 @@ export default function ModelThinkingPicker({
           >
             登录
           </button>
-        ) : selected && tier === "free" ? (
+        ) : selected && tier === "free" && option.vendor !== "glm-web" ? (
           <span className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
@@ -542,6 +554,60 @@ export default function ModelThinkingPicker({
                             {group.options.length}
                           </span>
                         </button>
+                        {expanded && group.key === "zhipu" && onGlmPhoneLogin && (
+                          <div className="flex w-full items-center justify-between gap-2 px-3 py-2">
+                            <button
+                              type="button"
+                              disabled={
+                                busy ||
+                                pending ||
+                                entrySupport["glm-web"] === false
+                              }
+                              title={
+                                entrySupport["glm-web"] === false
+                                  ? "当前运行环境无法强制禁止子帧，凭据录入已禁用"
+                                  : undefined
+                              }
+                              onClick={() => onGlmPhoneLogin()}
+                              className="flex min-w-0 flex-1 items-center gap-2 text-left text-[13px] text-gray-300 transition hover:bg-[#1a2030] hover:text-gray-100 disabled:opacity-60"
+                            >
+                              <span className="min-w-0 flex-1 truncate">
+                                {glmAppAccount ? "清言 · 更换账号" : "清言 · 手机号登录"}
+                              </span>
+                              <span className="shrink-0 text-[10px] text-gray-500">
+                                {glmAppAccount ? "已登录" : "游客可聊"}
+                              </span>
+                            </button>
+                            {/* 清言的凭据管理只在这里（模型行不再带登录/清除）：
+                                已登录 app 账号＝退出账号；残留的旧登录数据＝清除。 */}
+                            {glmCredential && (
+                              <button
+                                type="button"
+                                disabled={busy || pending}
+                                onClick={async () => {
+                                  if (
+                                    !window.confirm(
+                                      glmAppAccount
+                                        ? "退出清言账号？退出后按游客身份聊天。"
+                                        : "清除清言的本地登录数据？",
+                                    )
+                                  ) {
+                                    return;
+                                  }
+                                  setPending(true);
+                                  try {
+                                    await onWebClear?.("glm-web", "清言");
+                                  } finally {
+                                    setPending(false);
+                                  }
+                                }}
+                                className="shrink-0 rounded border border-[#2a2f3a] px-1.5 py-0.5 text-[10px] text-red-300 hover:bg-red-500/10 disabled:opacity-60"
+                              >
+                                {glmAppAccount ? "退出账号" : "清除登录数据"}
+                              </button>
+                            )}
+                          </div>
+                        )}
                         {expanded &&
                           group.options.map((option) =>
                             renderModelRow(option, tier),

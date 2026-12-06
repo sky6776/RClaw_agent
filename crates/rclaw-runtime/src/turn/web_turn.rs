@@ -94,10 +94,23 @@ impl TurnManager {
         };
 
         let selection_revision = slash.session_revision_of(&msg.channel, &msg.chat_id);
+        // 普通会话游客/账号分流（r1-P0-2/3/7）：desktop 通道的清言按聊天身份
+        // 取快照（游客=空凭据，可签票可发送）；其余厂商/通道保持原账号语义。
+        let chat_scope = crate::web_models::chat_scope(model.vendor(), &msg.channel);
         // 轮次开始处一次读「凭据 + 代际」：auto 签票用它冻结见证，路由复核用它比对。
-        let Some((snapshot_credential, credential_generation)) =
+        let live_send_fingerprint = |web: &crate::web_models::WebModels| {
+            if chat_scope {
+                web.chat_send_fingerprint(model.vendor())
+            } else {
+                web.account_fingerprint(model.vendor())
+            }
+            .unwrap_or_default()
+        };
+        let Some((snapshot_credential, credential_generation)) = (if chat_scope {
+            web.chat_credential_snapshot(model.vendor())
+        } else {
             web.credential_snapshot(model.vendor())
-        else {
+        }) else {
             self.reply_web_error(
                 &msg,
                 &format!("{} 尚未登录，请先完成登录", model.vendor().label()),
@@ -135,8 +148,7 @@ impl TurnManager {
                     .ok()
                     .flatten();
                 if let Some((fingerprint, attachments)) = stored {
-                    let live_fingerprint =
-                        web.account_fingerprint(model.vendor()).unwrap_or_default();
+                    let live_fingerprint = live_send_fingerprint(web.as_ref());
                     let live_attachments =
                         crate::web_models::attachments_digest(msg.attachment_refs());
                     // 旧票（缺指纹/摘要）一律拒绝：`None` 与「明确的零附件」必须分开
@@ -174,8 +186,7 @@ impl TurnManager {
                 match claimed {
                     Ok(Some(ticket)) => {
                         // 领取时刻再按票面冻结值复核一次（预检与领取之间可能换号）。
-                        let live_fingerprint =
-                            web.account_fingerprint(model.vendor()).unwrap_or_default();
+                        let live_fingerprint = live_send_fingerprint(web.as_ref());
                         let live_attachments =
                             crate::web_models::attachments_digest(msg.attachment_refs());
                         let claimed_ok = ticket
@@ -224,10 +235,14 @@ impl TurnManager {
                 let send_id = format!("auto-{}-{}-{}", msg.channel, msg.chat_id, now_secs());
                 // C2（R2 P1-04）：CLI/群聊直发在本轮自建票据——创建即建立同一
                 let persisted = Message::plain(Role::User, msg.display_content().to_string());
-                let account_fingerprint = rclaw_llm::web::catalog::account_fingerprint(
-                    model.vendor(),
-                    &snapshot_credential,
-                );
+                let account_fingerprint = if chat_scope {
+                    live_send_fingerprint(web.as_ref())
+                } else {
+                    rclaw_llm::web::catalog::account_fingerprint(
+                        model.vendor(),
+                        &snapshot_credential,
+                    )
+                };
                 let created = self.session.create_web_send(
                     &msg.channel,
                     &msg.chat_id,
@@ -518,8 +533,13 @@ impl TurnManager {
                 .collect();
             // 指纹/代际/发布身份全部来自**轮首同一份凭据快照**（R20-02）：
             // 独立读可能跨代，导致「指纹来自旧代、代际来自新代」的拼接。
-            let fingerprint =
-                rclaw_llm::web::catalog::account_fingerprint(vendor, &snapshot_credential);
+            // 指纹按发送身份语义（方案 B）：清言游客快照是空凭据占位，
+            // `account_fingerprint` 为空串，必须与票面/租约/外发预览同用
+            // `glm-guest:<id>`；其余厂商与账号身份仍是账号指纹。
+            let fingerprint = crate::web_models::WebModels::send_identity_fingerprint(
+                vendor,
+                &snapshot_credential,
+            );
             let generation = credential_generation;
             let mut binding_snapshot = slash.web_egress_binding(&msg.channel, &msg.chat_id, vendor);
             // R19-03：凭据代际是**进程本地**计数，重启后从启动值重新登记，而历史授权里
@@ -806,13 +826,17 @@ impl TurnManager {
             .await;
             return super::drain_leftovers(&mut event_rx);
         }
-        let provider = match web.provider_at_generation(
-            &model,
-            dispatch_generation,
-            effort.clone(),
-            search,
-            None,
-        ) {
+        let provider = match if chat_scope {
+            web.chat_provider_at_generation(
+                &model,
+                dispatch_generation,
+                effort.clone(),
+                search,
+                None,
+            )
+        } else {
+            web.provider_at_generation(&model, dispatch_generation, effort.clone(), search, None)
+        } {
             Ok(provider) => provider,
             Err(error) => {
                 self.reject_ticket(Some(&ticket)).await;
@@ -919,6 +943,10 @@ impl TurnManager {
             })
         ) && model.vendor().refreshable()
             && commit_lease.check()
+            // 游客发送身份（glm-guest: 前缀）没有 refresh：401 直接按原错误
+            // 返回（glm.rs 已在发送侧重铸一次；二次失效罕见），不进账号续期
+            //（r1-P0-3）。
+            && !commit_lease.fingerprint().starts_with("glm-guest:")
         {
             let expected_generation = commit_lease.generation();
             let expected_fingerprint = commit_lease.fingerprint().to_string();

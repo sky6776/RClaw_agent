@@ -464,6 +464,7 @@ impl SlashRegistry {
                 default_thinking: None,
                 refreshable: false,
                 credential_present: true,
+                app_account: false,
                 login_state: "ready".to_string(),
                 badge: String::new(),
                 color: String::new(),
@@ -511,6 +512,8 @@ impl SlashRegistry {
                     // 用指纹缓存判「有已发布凭据」：本函数常在会话变更锁内调用，
                     // 取厂商锁会与签票/落库形成锁环（B1）。
                     credential_present: web.account_fingerprint(vendor).is_some(),
+                    // 同为锁外缓存读（B1）：清言「已登录 app 账号」的标注依据。
+                    app_account: web.has_app_account(vendor),
                     login_state: login.as_str().to_string(),
                     badge: vendor.badge().to_string(),
                     color: vendor.color().to_string(),
@@ -784,7 +787,9 @@ impl SlashRegistry {
         // 过期凭据不在这里硬拒绝：执行前由 WebModels 先尝试 refresh（已知到期先续期，
         // 失败才引导重登）；这里只拦「完全没有凭据」。
         // 用指纹缓存判定（不取厂商锁）：本函数常在会话变更锁内被调用，取厂商锁会成环。
-        if web.account_fingerprint(model.vendor()).is_none() {
+        // 清言游客可聊（r1-P0-2）：Glm 无账号指纹也放行（发送身份走游客）；
+        // 其余厂商保持「无凭据即拒绝」。
+        if model.vendor() != WebVendor::Glm && web.account_fingerprint(model.vendor()).is_none() {
             return Err(format!("{} 尚未登录，请先完成登录", model.vendor().label()));
         }
         let effort = model.normalize_effort(selection.effort.as_deref());
@@ -966,12 +971,14 @@ impl SlashRegistry {
         if Self::web_scope_allowed(channel, chat_id) {
             options.extend(self.web_model_options());
         }
+        // 清言游客可聊（方案 B）：桌面普通会话的清言选择不标 needs_login。
         let needs_login = web
             .map(|web| {
-                matches!(
-                    web.login_state(vendor),
-                    crate::web_models::LoginState::NeedsLogin
-                )
+                !crate::web_models::chat_scope(vendor, channel)
+                    && matches!(
+                        web.login_state(vendor),
+                        crate::web_models::LoginState::NeedsLogin
+                    )
             })
             .unwrap_or(false);
         crate::thinking::LlmState {
@@ -1666,7 +1673,12 @@ impl SlashRegistry {
                 if !Self::web_scope_allowed(channel, chat_id) {
                     return Err("当前会话不允许使用免费网页模型（仅限普通用户会话）".to_string());
                 }
-                if web.login_state(entry.vendor()) != crate::web_models::LoginState::Ready {
+                // 清言游客可聊（方案 B）：桌面普通会话未登录也能选清言（发送
+                // 走 glm.rs 游客 token）；登录是增强而非门槛。其余厂商照旧。
+                let glm_guest_ok = crate::web_models::chat_scope(entry.vendor(), channel);
+                if !glm_guest_ok
+                    && web.login_state(entry.vendor()) != crate::web_models::LoginState::Ready
+                {
                     return Err(format!(
                         "{} 尚未登录：请先在模型菜单里点「登录」，完成后再选择",
                         entry.vendor().label()

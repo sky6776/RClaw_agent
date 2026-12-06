@@ -612,6 +612,25 @@ impl WebCredential {
         if vendor == WebVendor::Yuanbao {
             vendors::yuanbao::identity_material(self)?;
         }
+        // app 手机验证码凭据（方案 B）：access+user_id+device_id 必填、
+        // refresh 可选（探针实证 access-only 可聊/目录/续期）；旧 web 登录
+        // 格式继续走 credential_fields 必填清单，互不影响。
+        if vendor == WebVendor::Glm && vendors::glm::is_phone_credential(self) {
+            const REQUIRED: &[(&str, &str)] = &[
+                ("access_token", "access token"),
+                ("user_id", "user_id"),
+                ("device_id", "device_id"),
+            ];
+            for (key, label) in REQUIRED {
+                if self.get(key).is_none() {
+                    return Err(LlmError::Config(format!(
+                        "{} 缺少必需字段「{label}」，请重新登录",
+                        vendor.label()
+                    )));
+                }
+            }
+            return Ok(());
+        }
         for field in vendor.credential_fields() {
             if field.required && self.get(field.key).is_none() {
                 return Err(LlmError::Config(format!(
@@ -648,6 +667,9 @@ pub struct WebReply {
     pub vendor_stop: Option<String>,
     /// 业务错误分类（`end == BusinessError` 时有意义）。
     pub error: Option<WebErrorKind>,
+    /// 业务错误帧里的**厂商原始错误码**（白名单提取；诊断透传——分类不认识的
+    /// 码落 Forbidden 等固定类别时，没有它就无法定位真实原因，r2-R-K）。
+    pub vendor_code: Option<String>,
 }
 
 /// 厂商流的终止类别（§15.6/§16.6）。
@@ -683,7 +705,7 @@ impl WebReply {
             let kind = self.error.unwrap_or(WebErrorKind::Forbidden);
             return Err(LlmError::Web {
                 kind,
-                message: business_message(vendor, kind),
+                message: business_message(vendor, kind, self.vendor_code.as_deref()),
             });
         }
         if self.vendor_stop.as_deref() == Some("length") {
@@ -733,8 +755,8 @@ impl WebReply {
     }
 }
 
-fn business_message(vendor: WebVendor, kind: WebErrorKind) -> String {
-    match kind {
+fn business_message(vendor: WebVendor, kind: WebErrorKind, vendor_code: Option<&str>) -> String {
+    let base = match kind {
         WebErrorKind::AuthExpired => format!("{} 登录已失效，请重新登录", vendor.label()),
         WebErrorKind::Captcha => format!("{} 需要完成人机验证后才能继续", vendor.label()),
         WebErrorKind::QuotaExhausted => format!("{} 今日额度已用尽，请稍后再试", vendor.label()),
@@ -748,6 +770,12 @@ fn business_message(vendor: WebVendor, kind: WebErrorKind) -> String {
             format!("{} 登录材料不完整，请重新登录", vendor.label())
         }
         _ => format!("{} 返回业务错误（{}）", vendor.label(), kind.as_str()),
+    };
+    // 厂商原始码白名单透传（诊断）：固定文案会掩盖真实原因（如 llj 的
+    // 未知业务码被归到 Forbidden），括号附码后一次定位。
+    match vendor_code.filter(|code| !code.is_empty()) {
+        Some(code) => format!("{base}（厂商码 {code}）"),
+        None => base,
     }
 }
 
@@ -782,7 +810,12 @@ impl WebProvider {
                 model.vendor().id()
             )));
         }
-        credential.validate()?;
+        // 清言游客占位（§33.6/方案 B）：admit_credential 无凭据时构造空
+        // BTreeMap 只作占位——聊天/目录材料由 glm.rs 游客分支免登录铸造，
+        // GLM_FIELDS 的 refresh 必填清单不适用。
+        if !(model.vendor() == WebVendor::Glm && credential.fields.is_empty()) {
+            credential.validate()?;
+        }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(300))
             .connect_timeout(Duration::from_secs(20))

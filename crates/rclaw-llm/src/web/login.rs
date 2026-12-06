@@ -96,7 +96,15 @@ pub fn spec(vendor: WebVendor) -> LoginSpec {
   const m = document.cookie.match(/(?:^|; )chatglm_refresh_token=([^;]*)/);
   return !!m && m[1].length > 20;
 })()"#,
-            cookies: &["chatglm_refresh_token", "chatglm_user_id", "chatglm_token"],
+            // acw_tc（阿里云 WAF 会话 cookie，HttpOnly 由宿主 CookieManager/
+            // CDP 读）：2026-12-06 Edge 原始包实锤官网发送请求携带它
+            // （chatglm_token/refresh_token 之外唯一域级会话材料）。
+            cookies: &[
+                "chatglm_refresh_token",
+                "chatglm_user_id",
+                "chatglm_token",
+                "acw_tc",
+            ],
             cookies_all: false,
             cookie_urls: &[
                 "https://chatglm.cn/chatglm/user-api/user/info",

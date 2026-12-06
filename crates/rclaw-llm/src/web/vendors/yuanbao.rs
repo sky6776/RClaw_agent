@@ -139,6 +139,7 @@ pub async fn chat(
         end,
         vendor_stop: state.vendor_stop,
         error: state.error,
+        vendor_code: None,
     })
 }
 
@@ -429,7 +430,9 @@ pub async fn catalog(
     // （同 ID 同描述去重——r2-P1-2 的集合语义）。
     let (ids, top_raw) = collect_model_set(&value)?;
     if ids.is_empty() {
-        return Err(LlmError::BadResponse("元宝模型列表为空或不可读".to_string()));
+        return Err(LlmError::BadResponse(
+            "元宝模型列表为空或不可读".to_string(),
+        ));
     }
     let merged = merge_layers((ids, top_raw), &value)?;
     Ok(merged
@@ -479,9 +482,10 @@ fn merge_layers(
             // 原始描述比对：同 ID 两个**具体**描述不等 → 整败；缺省与具体值
             // 并存相容。
             for (id, raw) in &alt_raw {
-                if let (Some(left), Some(right)) =
-                    (raw.as_deref(), top_raw.get(id).and_then(|seen| seen.as_deref()))
-                {
+                if let (Some(left), Some(right)) = (
+                    raw.as_deref(),
+                    top_raw.get(id).and_then(|seen| seen.as_deref()),
+                ) {
                     if left != right {
                         return Err(LlmError::BadResponse(format!(
                             "元宝模型列表同 ID（{id}）在顶层与 data 层原始描述不一致，本次拉取不完整"
@@ -590,7 +594,9 @@ fn collect_model_set(value: &Value) -> Result<ModelLayer> {
             .get("chatModelId")
             .and_then(Value::as_str)
             .filter(|id| !id.trim().is_empty())
-            .ok_or_else(|| LlmError::BadResponse("元宝模型列表存在缺少模型 id 的条目".to_string()))?;
+            .ok_or_else(|| {
+                LlmError::BadResponse("元宝模型列表存在缺少模型 id 的条目".to_string())
+            })?;
         let label = entry.get("modelName").and_then(Value::as_str);
         push_entry(id, label)?;
         if let Some(raw_subs) = entry.get("subModelList") {
@@ -608,7 +614,9 @@ fn collect_model_set(value: &Value) -> Result<ModelLayer> {
                     .and_then(Value::as_str)
                     .filter(|id| !id.trim().is_empty())
                 else {
-                    return Err(LlmError::BadResponse("元宝模型列表子模型缺少 id".to_string()));
+                    return Err(LlmError::BadResponse(
+                        "元宝模型列表子模型缺少 id".to_string(),
+                    ));
                 };
                 let sub_label = sub.get("modelName").and_then(Value::as_str);
                 push_entry(sub_id, sub_label)?;
@@ -929,7 +937,11 @@ mod chat_shape_tests {
             let value = serde_json::json!({ "modelList": entries });
             let (set, raw) = collect_model_set(&value).unwrap();
             assert_eq!(set["future_id"], "Official", "order={order}");
-            assert_eq!(raw["future_id"].as_deref(), Some("Official"), "order={order}");
+            assert_eq!(
+                raw["future_id"].as_deref(),
+                Some("Official"),
+                "order={order}"
+            );
         }
     }
 

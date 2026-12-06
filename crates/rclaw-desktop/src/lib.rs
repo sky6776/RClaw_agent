@@ -220,6 +220,8 @@ pub fn run() {
             web_commands::c2_entry_ready,
             web_commands::web_vendors,
             web_commands::web_refresh_catalog,
+            web_commands::web_glm_send_captcha,
+            web_commands::web_glm_phone_login,
             web_commands::web_clear_credential,
             web_commands::chat_set_web_search,
             web_commands::web_egress_status,

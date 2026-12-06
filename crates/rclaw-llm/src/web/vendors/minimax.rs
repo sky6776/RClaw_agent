@@ -168,6 +168,7 @@ pub async fn chat(
         end,
         vendor_stop: state.vendor_stop,
         error: state.error,
+        vendor_code: None,
     })
 }
 
@@ -1546,10 +1547,7 @@ mod tests {
             json!({"models": [{"model_id": "MiniMax-M4", "context_limit": 8192}],
                    "base_resp": {"status_code": 0}}),
         ] {
-            assert!(
-                parse_config_catalog(&broken).is_err(),
-                "{broken}"
-            );
+            assert!(parse_config_catalog(&broken).is_err(), "{broken}");
         }
     }
 
@@ -1569,7 +1567,10 @@ mod tests {
         let shadowed = json!({"models": [{"model_id": "MiniMax-M4", "context_limit": 400000}],
                               "base_resp": {"status_code": 0},
                               "statusInfo": {"code": 7}});
-        assert!(parse_config_catalog(&shadowed).is_err(), "statusInfo=7 被放行");
+        assert!(
+            parse_config_catalog(&shadowed).is_err(),
+            "statusInfo=7 被放行"
+        );
         let string_zero = json!({"models": [{"model_id": "MiniMax-M4", "context_limit": 400000}],
                                  "statusInfo": {"code": "0"}});
         assert!(parse_config_catalog(&string_zero).is_ok());
@@ -1578,7 +1579,10 @@ mod tests {
         assert!(parse_config_catalog(&string_bad).is_err());
         let type_bad = json!({"models": [{"model_id": "MiniMax-M4", "context_limit": 400000}],
                               "statusInfo": {"code": true}});
-        assert!(parse_config_catalog(&type_bad).is_err(), "未知业务码类型应 fail-closed");
+        assert!(
+            parse_config_catalog(&type_bad).is_err(),
+            "未知业务码类型应 fail-closed"
+        );
         let null_code = json!({"models": [{"model_id": "MiniMax-M4", "context_limit": 400000}],
                                "base_resp": {"status_code": null}});
         assert!(parse_config_catalog(&null_code).is_ok());

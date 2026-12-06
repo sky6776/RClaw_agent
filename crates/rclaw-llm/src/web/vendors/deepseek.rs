@@ -121,6 +121,7 @@ pub async fn chat(
         end,
         vendor_stop: state.vendor_stop,
         error: state.error,
+        vendor_code: None,
     })
 }
 

@@ -201,8 +201,10 @@ pub async fn chat(
     }
     let response = sse::ensure_success(response, "Z.ai").await?;
 
-    let mut state = StreamState::default();
-    state.china = china;
+    let mut state = StreamState {
+        china,
+        ..Default::default()
+    };
     sse::read_sse_with(response, SseLimits::default(), false, false, |event| {
         handle_data(&mut state, event.data.trim(), &on_text, &on_reasoning)
     })
@@ -216,6 +218,7 @@ pub async fn chat(
         end,
         vendor_stop: state.vendor_stop,
         error: state.error,
+        vendor_code: None,
     })
 }
 

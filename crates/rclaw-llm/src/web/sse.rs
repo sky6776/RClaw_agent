@@ -353,16 +353,23 @@ pub(crate) async fn error_status(response: reqwest::Response, vendor: &str) -> L
             WebErrorKind::AuthExpired,
             format!("{vendor} 登录已失效，请重新登录"),
         ),
-        403 => match classified {
-            Some(WebErrorKind::Captcha) => web(
-                WebErrorKind::Captcha,
-                format!("{vendor} 要求人机验证，请完成验证后重试"),
-            ),
-            _ => web(
-                WebErrorKind::Forbidden,
-                format!("{vendor} 拒绝访问（登录态或账号权限不足）"),
-            ),
-        },
+        403 => {
+            // 403 也带业务码 detail（白名单 code=）：r29 真机「无权使用该模型」
+            // 背后的服务端业务码被固定文案吞掉，排障多绕一圈（r2-R-K）。
+            let detail = safe_error_code(&body)
+                .map(|code| format!("，code={code}"))
+                .unwrap_or_default();
+            match classified {
+                Some(WebErrorKind::Captcha) => web(
+                    WebErrorKind::Captcha,
+                    format!("{vendor} 要求人机验证，请完成验证后重试"),
+                ),
+                _ => web(
+                    WebErrorKind::Forbidden,
+                    format!("{vendor} 拒绝访问（登录态或账号权限不足{detail}）"),
+                ),
+            }
+        }
         429 => web(
             WebErrorKind::RateLimited,
             format!("{vendor} 免费额度/速率受限（429）"),
@@ -416,8 +423,7 @@ pub async fn read_body_strict(
         }
         out.extend_from_slice(&chunk);
     }
-    String::from_utf8(out)
-        .map_err(|_| LlmError::BadResponse(format!("{label} 响应不是有效 UTF-8")))
+    String::from_utf8(out).map_err(|_| LlmError::BadResponse(format!("{label} 响应不是有效 UTF-8")))
 }
 
 pub async fn read_capped_body(mut response: reqwest::Response, limit: usize) -> String {

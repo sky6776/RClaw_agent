@@ -81,6 +81,11 @@ pub struct ModelOption {
     /// 免费模型：本地是否有凭据（决定「发送前是否必须打开登录窗」）。
     #[serde(default)]
     pub credential_present: bool,
+    /// 免费模型（清言）：本地凭据是否为**可用的 app 手机号账号**（方案 B）。
+    /// UI 据此标注「更换账号 / 退出账号」；旧 web 凭据与已失效且无 refresh
+    /// 的手机凭据在聊天侧按游客处理，不算已登录账号。
+    #[serde(default)]
+    pub app_account: bool,
     /// `ready` | `needs_login` | `unavailable`
     pub login_state: String,
     pub badge: String,

@@ -449,9 +449,19 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
                             }
                             let web = manager.slash.as_ref()?.web_models()?;
                             let vendor = model.vendor();
-                            let (credential, _generation) = web.credential_snapshot(vendor)?;
+                            // 普通会话的清言按聊天身份见证（方案 B）：游客快照是空凭据
+                            // 占位，指纹/发布身份与票面同源（glm-guest:<id>）。
+                            let (credential, _generation) =
+                                if crate::web_models::chat_scope(vendor, &msg.channel) {
+                                    web.chat_credential_snapshot(vendor)?
+                                } else {
+                                    web.credential_snapshot(vendor)?
+                                };
                             let fingerprint =
-                                rclaw_llm::web::catalog::account_fingerprint(vendor, &credential);
+                                crate::web_models::WebModels::send_identity_fingerprint(
+                                    vendor,
+                                    &credential,
+                                );
                             let publish_id =
                                 crate::web_models::credential_publish_id(vendor, &credential);
                             let selection_json = serde_json::json!({

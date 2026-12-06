@@ -1363,9 +1363,10 @@ pub async fn send_ticket_issue(
             let web_gate = web.clone();
             // 票面 send_id 由服务端签发（R19-11）：闭包只捕获克隆，返回值仍用原件。
             let ticket_send_id = issued_send_id.clone();
-            let frozen = web.with_credential_gate(
-                vendor,
-                move |snapshot| -> Result<crate::state::SendTicket, String> {
+            // 普通会话游客/账号分流（r1-P0-2/7）：Glm 签票按聊天身份（游客可
+            // 签票）；其余厂商保持账号闸门。同一闭包两个入口按厂商择一。
+            let ticket_closure = move |snapshot: &rclaw_runtime::web_models::PublishedCredential|
+                -> Result<crate::state::SendTicket, String> {
                     // 会话变更锁：模型/档位/搜索 setter 与签票互斥。
                     let _freeze = slash.session_mutation_guard()?;
                     if slash.session_selection_identity_locked(CHANNEL_DESKTOP, &chat)?
@@ -1411,8 +1412,12 @@ pub async fn send_ticket_issue(
                         media: media.clone(),
                         created_at: now,
                     })
-                },
-            );
+                };
+            let frozen = if vendor == rclaw_llm::web::WebVendor::Glm {
+                web.with_chat_credential_gate(vendor, ticket_closure)
+            } else {
+                web.with_credential_gate(vendor, ticket_closure)
+            };
             match frozen {
                 Some(result) => result?,
                 None => return Err("登录态正在变更，请稍后重试".to_string()),
@@ -2071,7 +2076,8 @@ pub async fn send_message(
                 let web = slash.web_models().ok_or("免费网页模型未启用")?;
                 let web_gate = web.clone();
                 let state = app_for_commit.state::<AppState>();
-                let gated = web.with_credential_gate(vendor, |snapshot| {
+                // 普通会话游客/账号分流（r1-P0-2/7）：Glm 落库按聊天身份闸门。
+                let commit_closure = |snapshot: &rclaw_runtime::web_models::PublishedCredential| {
                     // 会话变更锁：模型/档位/搜索 setter 与落库互斥。
                     let _freeze = slash.session_mutation_guard()?;
                     let identity =
@@ -2201,7 +2207,12 @@ pub async fn send_message(
                             Err(error)
                         }
                     }
-                });
+                };
+                let gated = if vendor == rclaw_llm::web::WebVendor::Glm {
+                    web.with_chat_credential_gate(vendor, commit_closure)
+                } else {
+                    web.with_credential_gate(vendor, commit_closure)
+                };
                 match gated {
                     Some(result) => result,
                     None => Err("登录态正在变更，消息未发送；请稍后重试".to_string()),

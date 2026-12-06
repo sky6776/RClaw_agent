@@ -462,6 +462,156 @@ pub async fn web_refresh_catalog(
     Ok(errors)
 }
 
+/// 宿主级清言手机登录设备 id（进程内 OnceLock）。首版只在验证码/登录请求
+/// 中使用；凭据发布后随加密 store 持久化（重启沿用原 id，§33.6 大小写绑定）。
+fn glm_phone_device_id() -> &'static str {
+    static DEVICE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DEVICE.get_or_init(|| {
+        // 32hex 大写（官方 app `w3.o()` 形状：UUID 去横线大写）。
+        format!("{:032x}", rand::random::<u128>()).to_ascii_uppercase()
+    })
+}
+
+/// 同号短信冷却表（进程内存；键为手机号 SHA-256 前缀，号码不落日志/盘）。
+fn glm_sms_cooldown(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+const GLM_SMS_COOLDOWN_SECS: u64 = 60;
+
+/// 手机号内存键（SHA-256 前 16 hex；号码值不进入任何记录）。
+fn glm_phone_key(phone: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(phone.as_bytes());
+    let out = hasher.finalize();
+    out.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// 清言手机号登录提交单许可（防同一验证码并发提交/重放）。
+fn glm_login_gate() -> &'static tokio::sync::Semaphore {
+    static GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Semaphore::new(1))
+}
+
+/// 发送清言登录短信验证码（方案 B；只在用户主动点击时发起）。
+/// 返回下次可点间隔（秒）。错误码见 `glm_phone_error_code`（脱敏，无上游原文）。
+#[tauri::command]
+pub async fn web_glm_send_captcha(
+    webview: tauri::Webview,
+    proof: String,
+    state: State<'_, AppState>,
+    phone: String,
+) -> Result<u64, String> {
+    // 守卫错误统一固定码（r1-P1-3：本地文案不透传给 IPC；映射在 React 层）。
+    crate::c2_entry::require_entry(&webview).map_err(|_| "entry_unavailable".to_string())?;
+    require_proof(&webview, &proof).map_err(|_| "entry_unavailable".to_string())?;
+    if !entry_supported() {
+        return Err("entry_unavailable".to_string());
+    }
+    let web = models(&state).map_err(|_| "entry_unavailable".to_string())?;
+    if matches!(
+        web.persistence(WebVendor::Glm),
+        rclaw_llm::web::credential::CredentialPersistence::Unavailable
+    ) {
+        return Err("entry_unavailable".to_string());
+    }
+    let phone = phone.trim().to_string();
+    if phone.len() != 11 || !phone.chars().all(|c| c.is_ascii_digit()) || !phone.starts_with('1') {
+        return Err("invalid_phone".to_string());
+    }
+    let device = glm_phone_device_id().to_string();
+    let key = glm_phone_key(&phone);
+    // 冷却检查与占位同一把短锁：一次点击只发一条请求；请求开始即设 60s，
+    // 超时/429/响应丢失也保留倒计时（防重发已送达的短信）。
+    {
+        let Ok(mut map) = glm_sms_cooldown().lock() else {
+            return Err("entry_unavailable".to_string());
+        };
+        let now = std::time::Instant::now();
+        // 冷却检查与占位同一把锁；顺手清掉早已到期的条目。
+        map.retain(|_, at| now.duration_since(*at).as_secs() < GLM_SMS_COOLDOWN_SECS * 2);
+        if let Some(at) = map.get(&key) {
+            let elapsed = now.duration_since(*at).as_secs();
+            if elapsed < GLM_SMS_COOLDOWN_SECS {
+                return Err(format!(
+                    "rate_limited:{}",
+                    GLM_SMS_COOLDOWN_SECS.saturating_sub(elapsed)
+                ));
+            }
+        }
+        // 占位（请求开始即设 60s；超时/429/响应丢失也保留倒计时）。
+        map.insert(key, now);
+    }
+    match rclaw_llm::web::vendors::glm::send_login_captcha(&phone, &device).await {
+        Ok(()) => Ok(GLM_SMS_COOLDOWN_SECS),
+        Err(_error) => Err(glm_phone_error_code(&_error)),
+    }
+}
+
+/// 提交短信验证码完成清言手机号登录（方案 B）。成功后凭据走现有加密
+/// store/轮换屏障 CAS 保存，并异步刷新目录。
+#[tauri::command]
+pub async fn web_glm_phone_login(
+    webview: tauri::Webview,
+    proof: String,
+    state: State<'_, AppState>,
+    phone: String,
+    code: String,
+) -> Result<(), String> {
+    crate::c2_entry::require_entry(&webview).map_err(|_| "entry_unavailable".to_string())?;
+    require_proof(&webview, &proof).map_err(|_| "entry_unavailable".to_string())?;
+    if !entry_supported() {
+        return Err("entry_unavailable".to_string());
+    }
+    let phone = phone.trim().to_string();
+    let code = code.trim().to_string();
+    if phone.len() != 11 || !phone.chars().all(|c| c.is_ascii_digit()) || !phone.starts_with('1') {
+        return Err("invalid_phone".to_string());
+    }
+    if code.is_empty() || !code.chars().all(|c| c.is_ascii_digit()) {
+        return Err("invalid_code".to_string());
+    }
+    // 单许可：同一验证码不允许并发提交（后到直接拒绝，前端提示稍后再试）。
+    let Ok(_permit) = glm_login_gate().try_acquire() else {
+        return Err("busy".to_string());
+    };
+    let web = models(&state)?;
+    let expected_generation = web.generation(WebVendor::Glm);
+    let device = glm_phone_device_id().to_string();
+    let credential = rclaw_llm::web::vendors::glm::phone_login(&phone, &code, &device)
+        .await
+        .map_err(|error| glm_phone_error_code(&error))?;
+    // 网络返回后复查：入口/文档证明在 await 期间可能失效，不复查不发布。
+    crate::c2_entry::require_entry(&webview)?;
+    require_proof(&webview, &proof)?;
+    web.save_login_credential_if(&credential, expected_generation)
+        .await
+        .map_err(|_| "save_failed".to_string())?;
+    tauri::async_runtime::spawn(async move {
+        let _ = web.refresh_catalog(WebVendor::Glm).await;
+    });
+    Ok(())
+}
+
+/// GlmPhoneLoginError → 固定错误码（脱敏；文案映射在 React 层）。
+fn glm_phone_error_code(error: &rclaw_llm::web::vendors::glm::GlmPhoneLoginError) -> String {
+    use rclaw_llm::web::vendors::glm::GlmPhoneLoginError as E;
+    match error {
+        E::CodeIncorrect => "code_incorrect".to_string(),
+        E::CodeExpired => "code_expired".to_string(),
+        E::RateLimited { .. } => "rate_limited:0".to_string(),
+        E::ChallengeRequired => "challenge_required".to_string(),
+        E::Network => "network".to_string(),
+        E::Protocol => "protocol".to_string(),
+        E::UnverifiedAccount(reason) => format!("unverified_account:{reason}"),
+    }
+}
+
 /// 清除某厂商的本地凭据（验证失败/换账号）。
 #[tauri::command]
 pub async fn web_clear_credential(
@@ -1020,7 +1170,13 @@ fn evaluate_egress(
                     return Err("附件与发送凭证不一致，请重新发送并确认".to_string());
                 }
             }
-            let Some((credential_snapshot, generation)) = web.credential_snapshot(route.vendor())
+            // 普通会话游客/账号分流（r1-P0-2/7）：Glm 外发预览按聊天身份。
+            let Some((credential_snapshot, generation)) =
+                (if route.vendor() == rclaw_llm::web::WebVendor::Glm {
+                    web.chat_credential_snapshot(route.vendor())
+                } else {
+                    web.credential_snapshot(route.vendor())
+                })
             else {
                 return Err("登录态不可用，请重新登录后再发送".to_string());
             };
@@ -1032,8 +1188,13 @@ fn evaluate_egress(
                     }
                 }
             }
-            let fingerprint =
-                rclaw_llm::web::catalog::account_fingerprint(route.vendor(), &credential_snapshot);
+            // 票面指纹与发布身份来自**同一份快照**（r1-P0-3）：游客快照的
+            // 指纹必须与租约/票据一致（glm-guest:<publish_id 前16>）；非 Glm
+            // 厂商仍是账号指纹（与租约同源）。
+            let fingerprint = rclaw_runtime::web_models::WebModels::send_identity_fingerprint(
+                route.vendor(),
+                &credential_snapshot,
+            );
             let publish_id = rclaw_runtime::web_models::credential_publish_id(
                 route.vendor(),
                 &credential_snapshot,
@@ -1534,10 +1695,17 @@ pub async fn web_confirm_egress(
         .map_err(|error| error.to_string())?;
     // 账号与代际取同一份快照（R19-03）：确认要写入「确认时凭据的发布身份」，
     // 跨重启接管历史授权时用它证明仍是同一份持久凭据。
-    let Some((credential_snapshot, generation)) = web.credential_snapshot(vendor) else {
+    let Some((credential_snapshot, generation)) = (if vendor == rclaw_llm::web::WebVendor::Glm {
+        web.chat_credential_snapshot(vendor)
+    } else {
+        web.credential_snapshot(vendor)
+    }) else {
         return Err("登录态已变化，请重新发送并确认".to_string());
     };
-    let fingerprint = rclaw_llm::web::catalog::account_fingerprint(vendor, &credential_snapshot);
+    let fingerprint = rclaw_runtime::web_models::WebModels::send_identity_fingerprint(
+        vendor,
+        &credential_snapshot,
+    );
     let publish_id = rclaw_runtime::web_models::credential_publish_id(vendor, &credential_snapshot);
     let preview_len = preview
         .get("history_len")

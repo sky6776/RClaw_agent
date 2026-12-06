@@ -353,7 +353,11 @@ fn validate_recovered_pending(
     else {
         return Err("模型 id 无法解析".to_string());
     };
-    // 账号指纹：非空且等于当前账号。
+    // 账号指纹：非空且等于当前账号。游客发送指纹（glm-guest: 前缀）跨进程
+    // 无稳定身份——重启恢复一律拒绝（r1-P0-3：游客不具备可重投的账号见证）。
+    if item.account_fingerprint.starts_with("glm-guest:") {
+        return Err("游客发送票据不支持重启恢复，请重新发送".to_string());
+    }
     let live_fingerprint = web.as_ref().and_then(|web| web.account_fingerprint(vendor));
     if item.account_fingerprint.is_empty()
         || live_fingerprint.as_deref() != Some(item.account_fingerprint.as_str())

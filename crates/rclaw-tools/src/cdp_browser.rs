@@ -230,7 +230,12 @@ async fn devtools_http_body<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Un
     let (headers, body) = text
         .split_once("\r\n\r\n")
         .ok_or_else(|| "DevTools HTTP 应答缺少响应体".to_string())?;
-    if headers.lines().next().and_then(|line| line.split_whitespace().nth(1)) != Some("200") {
+    if headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        != Some("200")
+    {
         return Err("DevTools HTTP 探测未成功".to_string());
     }
     Ok(body.to_string())
@@ -275,8 +280,8 @@ fn devtools_path_segment(value: &str) -> bool {
 }
 
 fn browser_ws_path(body: &str, port: u16) -> Result<String, String> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|_| "登录浏览器的 DevTools 版本响应无效".to_string())?;
+    let value: Value =
+        serde_json::from_str(body).map_err(|_| "登录浏览器的 DevTools 版本响应无效".to_string())?;
     let url = value
         .get("webSocketDebuggerUrl")
         .and_then(Value::as_str)
@@ -3131,7 +3136,9 @@ impl HeadlessChromiumTransport {
                 // LowBox 资源边界。OS 级精确触发条件未定位。`--disable-features`
                 // 同名参数按最后一个值解析（R47 评审 P2-1）：未来新增要禁用的
                 // 特性时，必须在此合并为同一个逗号分隔参数，不得再开第二个传参点。
-                .args(HeadlessChromiumTransport::edge_appcontainer_compat_args(&exe))
+                .args(HeadlessChromiumTransport::edge_appcontainer_compat_args(
+                    &exe,
+                ))
                 .args(startup_args);
             command
                 .stdout(std::process::Stdio::null())
@@ -3311,7 +3318,12 @@ impl HeadlessChromiumTransport {
         } else if self.is_visible() {
             &["--start-maximized", "about:blank"]
         } else {
-            &["--headless=new", "--disable-gpu", "--hide-scrollbars", "about:blank"]
+            &[
+                "--headless=new",
+                "--disable-gpu",
+                "--hide-scrollbars",
+                "about:blank",
+            ]
         };
         // 原子领取本次启动登记（R25-03）：已有在途任务时等待它结束；绝不
         // 覆盖仍在清理的旧登记（否则旧任务对新连接/关闭不可见）。
@@ -3352,7 +3364,14 @@ impl HeadlessChromiumTransport {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let job = tokio::task::spawn_blocking(move || {
             launch_blocking(
-                exe, profile, startup_args, closed, cancel, registration, exes, bind_login_page,
+                exe,
+                profile,
+                startup_args,
+                closed,
+                cancel,
+                registration,
+                exes,
+                bind_login_page,
                 deadline,
             )
         });
@@ -6898,7 +6917,8 @@ mod tests {
             if cfg!(windows) { 1 } else { 0 }
         );
         // Chrome / Chromium 与未知文件保持默认策略：不带开关。
-        let chrome = std::path::Path::new("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
+        let chrome =
+            std::path::Path::new("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
         assert!(HeadlessChromiumTransport::edge_appcontainer_compat_args(chrome).is_empty());
         let chromium = std::path::Path::new("/usr/bin/chromium");
         assert!(HeadlessChromiumTransport::edge_appcontainer_compat_args(chromium).is_empty());

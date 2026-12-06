@@ -35,6 +35,7 @@ import WorkflowCard from "./WorkflowCard";
 import MediaGallery, { type GalleryItem, type GallerySeed } from "./MediaGallery";
 import ToolBatchRows from "./ToolCallRow";
 import ModelThinkingPicker from "./ModelThinkingPicker";
+import GlmPhoneLoginDialog from "./GlmPhoneLoginDialog";
 import WebLoginDialog from "./WebLoginDialog";
 import ContextUsageRing from "./ContextUsageRing";
 import { RoundNavButton, RoundNavSheet, RoundRail, useWidePointer, type RoundNavItem } from "./RoundNav";
@@ -885,6 +886,7 @@ export default function Chat({
   // 菜单打开后模型被另一窗口切走仍把旧档位写进新模型。
   const [llm, setLlm] = useState<{ chatId: string; state: LlmState } | null>(null);
   // 全自动登录窗口（免费网页模型未登录时从模型菜单打开）。
+  const [glmPhoneOpen, setGlmPhoneOpen] = useState(false);
   const [webLogin, setWebLogin] = useState<{
     vendor: string;
     label: string;
@@ -1834,6 +1836,9 @@ export default function Chat({
         if (
           currentOption &&
           (currentOption.tier || "paid") === "free" &&
+          // 清言游客可聊（方案 B）：glm-web 不设发送前登录门，身份由后端
+          // 按聊天凭据分流（app 账号 / 游客）。
+          (currentOption.vendor || currentOption.provider) !== "glm-web" &&
           currentOption.login_state !== "ready" &&
           (!currentOption.credential_present || !currentOption.refreshable)
         ) {
@@ -2944,7 +2949,13 @@ export default function Chat({
           for (const [key, value] of Object.entries(sendDraftsRef.current)) {
             if (value.at < cutoff) delete sendDraftsRef.current[key];
           }
-          setWebLogin({ vendor: notice.vendor, label: notice.vendor });
+          if (notice.vendor === "glm-web") {
+            // 清言账号失效（方案 B）：凭据已被后端按原代际清除，再次发送
+            // 自动回落游客身份——不弹网页登录窗，只提示；重新登录走手机号入口。
+            onError?.("清言登录已失效，可继续游客聊天；重新登录请在模型菜单里点「清言 · 手机号登录」");
+          } else {
+            setWebLogin({ vendor: notice.vendor, label: notice.vendor });
+          }
         }
       } catch {
         // 命令不可用时静默。
@@ -3081,6 +3092,7 @@ export default function Chat({
           }
         }}
         onWebLogin={(vendor, label) => setWebLogin({ vendor, label })}
+        onGlmPhoneLogin={() => setGlmPhoneOpen(true)}
         onWebClear={async (vendor) => {
           try {
             await api.webClearCredential(vendor);
@@ -3247,6 +3259,12 @@ export default function Chat({
             开始验证
           </button>
         </div>
+      )}
+      {glmPhoneOpen && (
+        <GlmPhoneLoginDialog
+          onClose={() => setGlmPhoneOpen(false)}
+          onDone={() => refreshLlm()}
+        />
       )}
       {webLogin && (
         <WebLoginDialog
