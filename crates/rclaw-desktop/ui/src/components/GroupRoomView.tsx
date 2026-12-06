@@ -3,7 +3,7 @@
  * 从 BotsPanel 抽出：设置里的「智能体」管理与 App 级群聊前景共用同一个房间视图。
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type BotEntry, type GroupRoom, type LlmState } from "../lib/api";
+import { api, effortLabel, type BotEntry, type GroupRoom, type LlmState, type WebVendorDto } from "../lib/api";
 import ScrollingTitle from "./ScrollingTitle";
 import ModelThinkingPicker from "./ModelThinkingPicker";
 
@@ -49,6 +49,10 @@ export default function GroupRoomView({
   // 群房间的模型选择：每个成员的实际轮次是独立的 grp-<gid>-<member> 会话，
   // 这里按成员分别读写同一个会话级选择器。
   const [modelMember, setModelMember] = useState("");
+  const [summaryMember, setSummaryMember] = useState("");
+  const [summarizing, setSummarizing] = useState(false);
+  const [membersOpen, setMembersOpen] = useState(false);
+  const [webVendors, setWebVendors] = useState<WebVendorDto[]>([]);
   const [llm, setLlm] = useState<{ chatId: string; state: LlmState } | null>(null);
   const llmSeq = useRef(0);
   const llmRevision = useRef(0);
@@ -89,6 +93,102 @@ export default function GroupRoomView({
       setModelMember(room.members[0] ?? "");
     }
   }, [room, modelMember]);
+
+  const allMembers = room
+    ? [
+        ...room.members.map((member) => ({
+          id: `bot:${member}`,
+          label: `@${member}`,
+        })),
+        ...(room.web_members ?? []).map((member) => ({
+          id: `web:${member.model}`,
+          label: member.label,
+        })),
+      ]
+    : [];
+  useEffect(() => {
+    if (!room) return;
+    if (!allMembers.some((member) => member.id === summaryMember)) {
+      setSummaryMember(allMembers[0]?.id ?? "");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room]);
+
+  useEffect(() => {
+    if (!membersOpen || webVendors.length > 0) return;
+    void api
+      .webVendors()
+      .then(setWebVendors)
+      .catch(() => undefined);
+  }, [membersOpen, webVendors.length]);
+
+  const updateWebMember = async (
+    model: string,
+    patch: { effort?: string | null; search?: boolean; label?: string },
+  ) => {
+    if (!room) return;
+    try {
+      const next = await api.groupUpdateWebMember(
+        room.id,
+        model,
+        patch.effort === undefined ? undefined : patch.effort,
+        patch.search,
+        patch.label,
+      );
+      setRoom(next);
+    } catch (error) {
+      onError(String(error));
+    }
+  };
+
+  const summarize = async () => {
+    if (!room || !summaryMember || summarizing) return;
+    setSummarizing(true);
+    try {
+      await api.groupSummarize(room.id, summaryMember);
+    } catch (error) {
+      const text = String(error);
+      // 免费模型成员首次外发需要按用途（summary）确认：预览→确认→重试一次。
+      const member = (room.web_members ?? []).find(
+        (item) => `web:${item.model}` === summaryMember,
+      );
+      if (text.includes("请先确认向该厂商外发总结内容") && member) {
+        try {
+          const preview = await api.groupEgressPreview(
+            room.id,
+            member.vendor,
+            "summary",
+            // 总结：三处调用传同一个冻结席 ID（R3 P1-02）。
+            undefined,
+            summaryMember,
+          );
+          if (
+            window.confirm(
+              `将把本房间 ${preview.messages} 条讨论（约 ${preview.chars} 字）作为总结输入发送给 ${preview.vendor_label}。免费产品可能留存请求内容，继续？`,
+            )
+          ) {
+            await api.groupConfirmWebEgress(
+              room.id,
+              member.vendor,
+              preview.preview_id,
+              "summary",
+              undefined,
+              summaryMember,
+            );
+            await api.groupSummarize(room.id, summaryMember);
+            return;
+          }
+          return;
+        } catch (retryError) {
+          onError(String(retryError));
+          return;
+        }
+      }
+      onError(text);
+    } finally {
+      setSummarizing(false);
+    }
+  };
 
   const applyLlm = useCallback((chatId: string, next: LlmState) => {
     if (chatId !== activeMemberRef.current) return;
@@ -169,10 +269,47 @@ export default function GroupRoomView({
     if (!body || room?.running) return;
     try {
       await api.groupSend(id, body);
-      setText("");
+      // 回执到达时编辑器可能已输入下一条（R19-17）：只在仍是本次正文时清空。
+      setText((current) => (current.trim() === body ? "" : current));
     } catch (e) {
-      // 失败（如仍有编排在跑）时保留输入，用户不必重敲。
-      onError(String(e));
+      const message = String(e);
+      const confirmNeed = /NEED_EGRESS_CONFIRM:([a-z0-9_,\-]+)/.exec(message);
+      if (!confirmNeed) {
+        // 失败（如仍有编排在跑）时保留输入，用户不必重敲。
+        onError(message);
+        return;
+      }
+      // 首发确认绑定「这一条拟发正文」（R6）：逐厂商预览、确认后用同一条正文重发。
+      try {
+        for (const vendor of confirmNeed[1].split(",")) {
+          const member = (room?.web_members ?? []).find(
+            (item) => item.vendor === vendor,
+          );
+          const preview = await api.groupEgressPreview(id, vendor, "member", body);
+          if (
+            !window.confirm(
+              // r10-P2：计数=各席投影保留范围的**最大值**（同意书按任何一席
+              // 的实际上界承诺）；chars 是总输入（含席位指令与本条消息）。
+              `将向 ${preview.vendor_label}（${member?.label ?? vendor}）发送：本房间至多 ${preview.messages} 条历史、连同本条消息合计至多约 ${preview.chars} 字（各席因名称长度略有差异）。免费产品可能留存请求内容，继续？`,
+            )
+          ) {
+            return;
+          }
+          await api.groupConfirmWebEgress(
+            id,
+            vendor,
+            preview.preview_id,
+            "member",
+            body,
+          );
+        }
+        await api.groupSend(id, body);
+        // R16-07/P2：函数式更新读取**当时**的编辑器内容——闭包里的 text 在
+        // await 之后仍是旧值，比较恒成立。
+        setText((current) => (current.trim() === body ? "" : current));
+      } catch (retryError) {
+        onError(String(retryError));
+      }
     }
   }, [text, room, id, onError]);
 
@@ -224,11 +361,43 @@ export default function GroupRoomView({
             )}
           </div>
           <div className="truncate text-[11px] text-gray-500">
-            {room.members.map((m) => `@${m}`).join("  ")}
+            {[
+              ...room.members.map((m) => `@${m}`),
+              ...(room.web_members ?? []).map((member) => member.label),
+            ].join("  ")}
           </div>
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-2">
+          <select
+            value={summaryMember}
+            onChange={(e) => setSummaryMember(e.target.value)}
+            className="rounded-lg border border-[#2a2f3a] bg-[#1a1f29] px-1.5 py-1 text-[10px] text-gray-300 outline-none"
+            aria-label="选择要总结的群成员"
+          >
+            {allMembers.map((member) => (
+              <option key={member.id} value={member.id}>
+                {member.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            disabled={!summaryMember || summarizing || room.running}
+            onClick={() => void summarize()}
+            className="rounded-lg border border-indigo-400/40 px-2 py-1 text-[10px] text-indigo-200 transition hover:bg-indigo-500/10 disabled:cursor-not-allowed disabled:opacity-40"
+            title="让该成员对房间讨论做一次总结发言"
+          >
+            {summarizing ? "总结中…" : "总结"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setMembersOpen((open) => !open)}
+            className="rounded-lg border border-[#2a2f3a] px-2 py-1 text-[10px] text-gray-300 transition hover:bg-[#1a2030]"
+            title="设置免费模型成员的档位/搜索/显示名"
+          >
+            成员设置
+          </button>
           <select
             value={modelMember}
             onChange={(e) => setModelMember(e.target.value)}
@@ -300,6 +469,78 @@ export default function GroupRoomView({
         </div>
       </div>
 
+      {membersOpen && (
+        <div className="border-b border-[#2a2f3a] bg-[#141821] px-4 py-2 text-[11px]">
+          <div className="mb-1 text-gray-500">
+            免费模型成员设置（档位/搜索只影响后续轮次）
+          </div>
+          {(room.web_members ?? []).length === 0 && (
+            <div className="text-gray-600">本房间没有免费模型成员。</div>
+          )}
+          {(room.web_members ?? []).map((member) => {
+            const spec = webVendors
+              .flatMap((vendor) => vendor.models)
+              .find((model) => model.canonical === member.model);
+            return (
+              <div
+                key={member.model}
+                className="mb-1 flex flex-wrap items-center gap-2 rounded border border-[#2a2f3a] px-2 py-1"
+              >
+                <span className="text-gray-300">{member.label}</span>
+                <span className="text-gray-600">{member.model}</span>
+                <input
+                  defaultValue={member.label}
+                  onBlur={(event) => {
+                    const label = event.target.value.trim();
+                    if (label && label !== member.label) {
+                      void updateWebMember(member.model, { label });
+                    }
+                  }}
+                  className="w-24 rounded border border-[#2a2f3a] bg-[#12151d] px-1 py-0.5"
+                  aria-label="成员显示名"
+                  maxLength={20}
+                />
+                <select
+                  value={member.effort ?? ""}
+                  onChange={(event) =>
+                    void updateWebMember(member.model, {
+                      effort: event.target.value,
+                    })
+                  }
+                  className="rounded border border-[#2a2f3a] bg-[#12151d] px-1 py-0.5"
+                  aria-label="思考档位"
+                  disabled={!(spec?.thinking_levels.length ?? 0)}
+                >
+                  <option value="">默认档位</option>
+                  {(spec?.thinking_levels ?? []).map((level) => (
+                    <option key={level} value={level}>
+                      {effortLabel(level)}
+                    </option>
+                  ))}
+                </select>
+                <label
+                  className={`flex items-center gap-1 ${
+                    spec?.web_search ? "" : "opacity-40"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={!!member.search && !!spec?.web_search}
+                    disabled={!spec?.web_search}
+                    onChange={(event) =>
+                      void updateWebMember(member.model, {
+                        search: event.target.checked,
+                      })
+                    }
+                  />
+                  联网
+                </label>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       <div ref={transcriptRef} className="min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3">
         {room.lines.length === 0 && (
           <div className="py-6 text-center text-xs text-gray-600">
@@ -317,11 +558,18 @@ export default function GroupRoomView({
             );
           }
           const bot = line.who.replace(/^bot:/, "");
+          const webMember = line.who.startsWith("web:")
+            ? room.web_members?.find(
+                (member) => `web:${member.model}` === line.who,
+              )
+            : undefined;
           return (
             <div key={line.seq} className="flex justify-start">
               <div>
                 <div className="mb-0.5 text-[10px] text-gray-500">
-                  🤖 {titleOf(bot)} @{bot}
+                  {webMember
+                    ? `🌐 ${webMember.label}（${webMember.model}）`
+                    : `🤖 ${titleOf(bot)} @${bot}`}
                 </div>
                 <div className="max-w-[80%] rounded-xl rounded-bl-sm border border-[#2a2f3a] bg-[#1a1f29] px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap text-gray-200">
                   {line.text}

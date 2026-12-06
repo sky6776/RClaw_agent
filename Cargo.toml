@@ -79,7 +79,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # ---- HTTP（含 TLS 与 SSE 流）----
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+# 不开 gzip/deflate（2026-12-06 撤，实证范围限定）：①清言回退到 r10c 头集
+# ——r10c（无自动 Accept-Encoding）在用户手机真机 200、第三轮头集在同环境
+# 40012；现有记录未隔离单个头的独立影响，回退是整组复原。②机制链已由
+# 源码证实：开启后 bytes_stream 是 reqwest 内置解压流，解压失败报
+# Transport{kind:"decode"}（error.rs）；元宝手机 SSE 与 decode 的对应缺
+# 响应字节级验证，但 r15（未开 feature）同场景报的是业务帧而非 decode。
+# 需要压缩协商的厂商须按该厂商原包证据单独实现。
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart", "http2"] }
 bytes = "1"
 # wxbot 通道：webhook 监听（内嵌 HTTP server；只用最小 feature 集）
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

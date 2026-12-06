@@ -42,6 +42,7 @@ import {
 import { useAgentExecutionCounts } from "./lib/agentExecutions";
 import Wizard from "./components/Wizard";
 import Chat, { type Entry, type QueueItem } from "./components/Chat";
+import type { AttachmentInput, SendExpectation } from "./lib/api";
 import AgentsPanel from "./components/AgentsPanel";
 import AgentExecutionDetail from "./components/AgentExecutionDetail";
 import BotsPanel from "./components/BotsPanel";
@@ -73,6 +74,7 @@ import SettingsOverlay, {
 } from "./components/SettingsOverlay";
 import ActivityOverlay, { type ActivityState } from "./components/ActivityOverlay";
 import GroupRoomView from "./components/GroupRoomView";
+import MultiChatView from "./components/MultiChatView";
 import GroupCreateDialog from "./components/GroupCreateDialog";
 import ExecutionPage from "./components/ExecutionPage";
 import { CompactLayoutProvider } from "./lib/compactLayout";
@@ -247,6 +249,80 @@ function ResizeHandle({ onDrag }: { onDrag: (clientX: number) => void }) {
  * 会话转录与忙碌状态按 chat_id 提升到本层持有——切换页面 / 会话都不会丢失；
  * bus 事件按 chat_id 路由进对应会话的转录。 */
 export default function App() {
+  // C2 打包入口文档握手（R15 P1-01）：内嵌脚本加载后调用，证明当前主 WebView
+  // 成功执行了打包资产。挑战由宿主在页面加载完成后注入，可能晚于 React 挂载；
+  // 宿主就绪（page/pipe/GUI）也可能晚于挑战注入，因此：短退避重试 + 每次
+  // `c2-entry-ready` 状态事件再试（R17/R18 P1-01）。
+  // R19 P0-02：同一时刻只允许一个在途握手和一个重试计时器；成功后不再排计时器，
+  // 后端对重复确认幂等且不再广播，事件驱动的一次额外确认不会形成循环。
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let dispose: (() => void) | undefined;
+    let inFlight = false;
+    let terminal = false;
+    // 在途期间收到状态事件时合并成一次补跑（R20 P1-02）。
+    let pendingRetry = false;
+    let tries = 0;
+    const clearTimer = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const attempt = () => {
+      if (cancelled || terminal) return;
+      if (inFlight) {
+        // 在途期间收到状态事件：合并成一次补跑（R20 P1-02），不能当场丢掉。
+        pendingRetry = true;
+        return;
+      }
+      clearTimer();
+      inFlight = true;
+      void api
+        .entryReady()
+        .catch((error: unknown) => {
+          if (cancelled) return;
+          // dev/未开放平台是确定性拒绝：记终止态，后续事件也不再发起。
+          if (String(error).includes("unsupported")) {
+            terminal = true;
+            return;
+          }
+          tries += 1;
+          if (tries > 240) return;
+          timer = setTimeout(attempt, 250);
+        })
+        .finally(() => {
+          inFlight = false;
+          if (pendingRetry && !cancelled && !terminal) {
+            pendingRetry = false;
+            attempt();
+          }
+        });
+    };
+    void api
+      .onC2EntryReady(() => {
+        if (cancelled || terminal) return;
+        // 宿主状态变化（导航完成/入口再次就绪）：重置退避并立即再握一次。
+        tries = 0;
+        clearTimer();
+        attempt();
+      })
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+          return;
+        }
+        dispose = unlisten;
+        attempt();
+      })
+      .catch(() => attempt());
+    return () => {
+      cancelled = true;
+      clearTimer();
+      dispose?.();
+    };
+  }, []);
   const [status, setStatus] = useState<Status | null>(null);
   const [agentState, setAgentState] = useState<"idle" | "starting" | "ready" | "error">("idle");
   const [agentError, setAgentError] = useState<string | null>(null);
@@ -254,6 +330,12 @@ export default function App() {
   const [settings, setSettings] = useState<SettingsState | null>(null);
   const [activity, setActivity] = useState<ActivityState | null>(null);
   const [roomId, setRoomId] = useState<string | null>(null);
+  // 多模型对比（全屏覆盖层）。
+  const [multiOpen, setMultiOpen] = useState(false);
+  const multiOpenRef = useRef(false);
+  useEffect(() => {
+    multiOpenRef.current = multiOpen;
+  }, [multiOpen]);
   // 群房间快照（App 单一持有；BotsPanel/Sidebar/＋菜单共用）。
   const [rooms, setRooms] = useState<GroupRoom[]>([]);
   const roomsRef = useRef<GroupRoom[]>([]);
@@ -430,6 +512,10 @@ ${event.payload.command}
       else setSettings(null);
       return true;
     }
+    if (multiOpenRef.current) {
+      setMultiOpen(false);
+      return true;
+    }
     const a = activityRef.current;
     if (a) {
       if (a.view === "detail") backActivityDetail();
@@ -520,7 +606,8 @@ ${event.payload.command}
   }, [roomId, groupCreateOpen]);
   useBackClose(roomMenu !== null, () => setRoomMenu(null));
   // 前景覆盖层打开时把 Chat 从可访问性树/交互中隔离（桌面非模态：侧栏仍可用）。
-  const overlayOpenForChat = settings !== null || activity !== null || roomId !== null;
+  const overlayOpenForChat =
+    settings !== null || activity !== null || roomId !== null || multiOpen;
   useEffect(() => {
     const el = chatWrapRef.current;
     if (!el) return;
@@ -1484,14 +1571,30 @@ ${event.payload.command}
 
   /** 向指定会话发送消息（排队投递也走它——收尾时用户可能在别的会话/页面）。 */
   const sendTo = useCallback(
-    (chatId: string, content: string) => {
+    (
+      chatId: string,
+      content: string,
+      attachments?: AttachmentInput[],
+      expected?: SendExpectation,
+      existingTicket?: string,
+      clientSendId?: string,
+      onSettled?: (accepted: boolean) => void,
+    ) => {
       // typed `/cancel`（精确匹配）等价于点停止：撤销该会话的在途待投递 + 请后端取消
       // 当前 turn，不走消息投递。`/cancellation` 之类的正文不算。
       if (isCancelCommand(content)) {
         cancelChat(chatId);
+        // 队列派发也会走到这里（控制命令被排队的极端路径）：必须回报执，
+        // 否则调用方会永远占着这一项（R18 P1-07）。
+        onSettled?.(false);
         return;
       }
-      const userEntry: Entry = { id: next_entry_id++, role: "user", content };
+      const display = attachments?.length
+        ? [content, ...attachments.map((a) => `[附件] ${a.name ?? a.rel_path}`)]
+            .filter(Boolean)
+            .join("\n")
+        : content;
+      const userEntry: Entry = { id: next_entry_id++, role: "user", content: display };
       appendEntries(chatId, [userEntry]);
       setBusyByChat((prev) => ({ ...prev, [chatId]: true }));
       // 首条消息发出时后端会话记录尚未落库，chat_list 扫不到：先本地补一个
@@ -1534,8 +1637,13 @@ ${event.payload.command}
       const expectedRecordId = chatsRef.current.find(
         (c) => c.chat_id === chatId,
       )?.record_id;
+      // 队列出队要等 IPC 明确接收后才删项（R17 P1-07）：`accepted` 只在
+      // `api.send` 成功返回后置真，失败/取消路径在 finally 里回报 false。
+      let accepted = false;
       void (async () => {
         try {
+          // 票据由点击方（Chat）在按下发送时签发并透传；这里绝不重复签票。
+          const sendTicket = existingTicket;
           for (
             let tail = renameQueues.current.get(chatId);
             tail;
@@ -1575,7 +1683,55 @@ ${event.payload.command}
               ),
             );
           }
-          await api.send(chatId, content, expectedRecordId);
+          // 点击时签发的票据优先；没有票据的入口（转发等）才在此刻补签一次。
+          // 本地控制命令（含 /compact）免票：分类在补签之前，阶段关闭/未登录也能用。
+          const commandClass = await api.classifyMessage(content);
+          const ticketFree =
+            commandClass === "local_only" || commandClass === "compact";
+          const issued =
+            sendTicket || ticketFree
+              ? null
+              : await api.sendTicketIssue(
+                  chatId,
+                  content,
+                  expectedRecordId,
+                  expected,
+                  attachments,
+                );
+          const ticket = sendTicket ?? issued?.ticketId ?? null;
+          const sendId = clientSendId ?? issued?.sendId ?? null;
+          // 最终 IPC 之前再核一次入队/点击时冻结的会话代次：分类与补签期间的
+          // 删除/重建不能被这次发送悄悄跨过去（R19 P1-07）。
+          if ((chatEpochLiveRef.current[chatId] ?? 0) !== epochAtSend) {
+            failPendingSend(
+              chatId,
+              userEntry.id,
+              "发送已取消：会话记录已变化（消息未发送），请重新发送。",
+              seq,
+            );
+            return;
+          }
+          // 最终 IPC 之前同时核对取消标记与代次（R20 P1-07）：分类/补签期间
+          // 用户点了停止，就不能再把这条发出去。
+          if (pending.cancelled) {
+            failPendingSend(
+              chatId,
+              userEntry.id,
+              "已停止：这条消息尚未发送。",
+              seq,
+            );
+            return;
+          }
+          await api.send(
+            chatId,
+            content,
+            expectedRecordId,
+            attachments,
+            expected,
+            ticket,
+            sendId,
+          );
+          accepted = true;
         } catch (e) {
           // 标记这条用户消息发送失败（未落库）：fork 锚点解析不得把它配到前面同文
           // 的旧消息上——空闲也不证明它已持久化。
@@ -1588,6 +1744,7 @@ ${event.payload.command}
           failPendingSend(chatId, userEntry.id, note, seq);
         } finally {
           pendingSends.current.delete(pending);
+          onSettled?.(accepted);
         }
       })();
       void refreshChats();
@@ -1596,7 +1753,13 @@ ${event.payload.command}
   );
 
   const handleSend = useCallback(
-    (content: string) => sendTo(activeId, content),
+    (
+      content: string,
+      attachments?: AttachmentInput[],
+      expected?: SendExpectation,
+      sendTicket?: string,
+      clientSendId?: string,
+    ) => sendTo(activeId, content, attachments, expected, sendTicket, clientSendId),
     [activeId, sendTo],
   );
 
@@ -1605,29 +1768,203 @@ ${event.payload.command}
   // state 会把排着队的文本一起丢掉；投递由下面的收尾监听统一驱动——某会话空闲且
   // 队非空就出队一条发送，人在哪个页面/会话都不影响。
   const [queueByChat, setQueueByChat] = useState<Record<string, QueueItem[]>>({});
+  // 队列的唯一权威快照：所有变更同步改 ref 再提交渲染（R20 P1-07）。render 阶段
+  // 不再反写 ref——否则会把尚未渲染的追加用旧 state 覆盖掉。
+  const queueByChatRef = useRef(queueByChat);
   const queueIdRef = useRef(0);
-  const enqueueQueued = useCallback((chatId: string, text: string) => {
-    queueIdRef.current += 1;
-    const item = { id: queueIdRef.current, text };
-    setQueueByChat((prev) => ({ ...prev, [chatId]: [...(prev[chatId] ?? []), item] }));
-  }, []);
+  const enqueueQueued = useCallback(
+    (
+      chatId: string,
+      text: string,
+      attachments?: AttachmentInput[],
+      expected?: SendExpectation,
+      sendTicket?: string,
+      clientSendId?: string,
+    ) => {
+      // 入队身份在第一处 await 之前冻结（R19 P1-07）：分类/补签期间会话可能
+      // 被删除重建，晚采样会把旧材料挂到新 epoch 上。
+      const epochAtEnqueue = chatEpochLiveRef.current[chatId] ?? 0;
+      void (async () => {
+        try {
+          // 点击方已签票时直接入队；没有票据的入口才补签一次。
+          const recordId = chatsRef.current.find(
+            (c) => c.chat_id === chatId,
+          )?.record_id;
+          const commandClass = await api.classifyMessage(text);
+          const ticketFree =
+            commandClass === "local_only" || commandClass === "compact";
+          const issued =
+            sendTicket || ticketFree
+              ? null
+              : await api.sendTicketIssue(
+                  chatId,
+                  text,
+                  recordId,
+                  expected,
+                  attachments,
+                );
+          const ticket = sendTicket ?? issued?.ticketId;
+          // 补签时同样使用服务端唯一 send_id（R19-11）：后续提交/预览/确认共用。
+          const sendId = clientSendId ?? issued?.sendId;
+          queueIdRef.current += 1;
+          const item = {
+            id: queueIdRef.current,
+            text,
+            attachments,
+            expected,
+            sendTicket: ticket,
+            clientSendId: sendId,
+            // 入队时冻结会话记录代次（R18/R19 P1-07）：等待期间被删除/重建
+            // 就不能再投。
+            epoch: epochAtEnqueue,
+          };
+          const current = queueByChatRef.current;
+          const next = {
+            ...current,
+            [chatId]: [...(current[chatId] ?? []), item],
+          };
+          queueByChatRef.current = next;
+          setQueueByChat(next);
+        } catch (error) {
+          setErrorToast(String(error));
+        }
+      })();
+    },
+    [],
+  );
   const removeQueued = useCallback((chatId: string, id: number) => {
-    setQueueByChat((prev) => ({
-      ...prev,
-      [chatId]: (prev[chatId] ?? []).filter((queued) => queued.id !== id),
-    }));
+    // 先同步改 ref 再提交 React 快照：React 可能把 updater 推迟到渲染，
+    // 而释放占用后下一次派发必须已经看到这次出队（R18/R19 P1-07）。
+    const current = queueByChatRef.current;
+    const next = {
+      ...current,
+      [chatId]: (current[chatId] ?? []).filter((queued) => queued.id !== id),
+    };
+    queueByChatRef.current = next;
+    setQueueByChat(next);
   }, []);
-  // 逐条投递：一次 effect 只出队一条（发送把该会话 busy 翻回 true，下一轮收尾再发
-  // 下一条）——一次全发会让后续消息变成运行中 turn 的插队，排队语义就没了。
+  // 队列项的在途占用：自动出队与「立即发送」共用，防同一项被两边同时提交
+  //（R15 P1-08）。按项 ID 记录，await 预检后仍以最新队列状态为准。
+  const queueInflight = useRef<Set<number>>(new Set());
+  /** 保留队列项但暂停自动重试（投递失败/需重新确认时；用户可「立即」或删除）。 */
+  const holdQueued = useCallback((chatId: string, id: number) => {
+    // 同 removeQueued：ref 先落，state 后交（R19 P1-07）。
+    const current = queueByChatRef.current;
+    const next = {
+      ...current,
+      [chatId]: (current[chatId] ?? []).map((queued) =>
+        queued.id === id ? { ...queued, hold: true } : queued,
+      ),
+    };
+    queueByChatRef.current = next;
+    setQueueByChat(next);
+  }, []);
+  const dispatchQueuedItem = useCallback(
+    async (chatId: string, item: QueueItem, manual = false) => {
+      if (queueInflight.current.has(item.id)) return;
+      const current = queueByChatRef.current[chatId]?.find(
+        (queued) => queued.id === item.id,
+      );
+      if (!current) return;
+      // 自动路径只处理**真实队首**，且不碰失败保留项（R17 P1-07）：队首预检
+      // 期间不能启动同会话后项的预检；「立即」由用户显式发起，可越过这两条。
+      if (!manual) {
+        const head = queueByChatRef.current[chatId]?.[0];
+        if (!head || head.id !== item.id || head.hold) return;
+      }
+      // 占用必须在预检 await **之前**建立（R16 P1-07）：两次调用不能同时通过
+      // status，自动/手动也不能各自提交同一项。
+      queueInflight.current.add(item.id);
+      const release = () => {
+        queueInflight.current.delete(item.id);
+      };
+      // §4.5：出队前复用与点击时相同的只读外发预检；需要重新授权时**不投递**，
+      // 队列项保留（用户可编辑/删除/回到会话重新发送）。
+      try {
+        const mediaSha = (current.attachments ?? []).map((entry) => entry.sha256 ?? "");
+        const status = await api.webEgressStatus(
+          chatId,
+          current.text,
+          mediaSha,
+          current.sendTicket,
+          current.clientSendId,
+        );
+        // busy 复核只限制自动路径：「立即」的语义就是插队并入当前 turn
+        //（R17 P1-07，之前两条路径共用 busy 检查导致「立即」失效）。
+        if (!manual && busyByChatRef.current[chatId]) {
+          release();
+          return;
+        }
+        if (status && status.state !== "already_authorized") {
+          setErrorToast(
+            status.state === "retry"
+              ? "登录状态刚刚发生变化，排队消息暂未投递；请稍后重试或回到会话重新发送"
+              : "该排队消息需要重新确认外发范围；请回到会话重新发送并确认（排队项已保留）",
+          );
+          holdQueued(chatId, item.id);
+          release();
+          return;
+        }
+      } catch (error) {
+        setErrorToast(`外发预检失败，排队消息未投递: ${String(error)}`);
+        holdQueued(chatId, item.id);
+        release();
+        return;
+      }
+      // await 期间被编辑/删除：不再投递。
+      const stillQueued = queueByChatRef.current[chatId]?.some(
+        (queued) => queued.id === item.id,
+      );
+      if (!stillQueued) {
+        release();
+        return;
+      }
+      // 入队时的会话记录代次必须仍是当前代次：等待期间会话被删除/重建后，
+      // 这条消息的票据与期望身份都已失效（R18 P1-07）。
+      if (
+        current.epoch !== undefined &&
+        (chatEpochLiveRef.current[chatId] ?? 0) !== current.epoch
+      ) {
+        setErrorToast("会话记录已变化，排队消息未投递；请重新发送");
+        holdQueued(chatId, item.id);
+        release();
+        return;
+      }
+      // 出队保留到 IPC 明确接收：成功才删项并同步队列视图；失败保留并标记
+      // hold（避免自动路径立即重试同一项形成循环）。
+      await new Promise<void>((resolve) => {
+        sendTo(
+          chatId,
+          current.text,
+          current.attachments,
+          current.expected,
+          current.sendTicket,
+          current.clientSendId,
+          (accepted) => {
+            if (accepted) {
+              removeQueued(chatId, item.id);
+            } else {
+              holdQueued(chatId, item.id);
+            }
+            resolve();
+          },
+        );
+      });
+      release();
+    },
+    [holdQueued, removeQueued, sendTo],
+  );
+  // 逐条投递：每个会话各自只发队首一条（发送把该会话 busy 翻回 true，下一轮收尾
+  // 再发下一条）；某个会话被预检拦下只阻塞它自己，不拖住其他会话（R15 P1-08）。
   useEffect(() => {
     for (const [chatId, items] of Object.entries(queueByChat)) {
-      const next = items[0];
-      if (!next || busyByChat[chatId]) continue;
-      removeQueued(chatId, next.id);
-      sendTo(chatId, next.text);
-      break;
+      if (busyByChat[chatId]) continue;
+      // 只看真实队首：队首在预检/保留期间不能启动后项（R17 P1-07）。
+      const head = items[0];
+      if (!head || head.hold || queueInflight.current.has(head.id)) continue;
+      void dispatchQueuedItem(chatId, head);
     }
-  }, [queueByChat, busyByChat, removeQueued, sendTo]);
+  }, [queueByChat, busyByChat, dispatchQueuedItem]);
 
   const handleCancel = useCallback(() => {
     cancelChat(activeId);
@@ -3500,6 +3837,7 @@ ${event.payload.command}
                 onImportBundle={importBundle}
                 onOpenBotChat={(name) => openChatChecked(`bot-${name}`)}
                 onOpenGroupCreate={() => setGroupCreateOpen(true)}
+                onOpenMultiChat={() => setMultiOpen(true)}
                 onManageBots={() => openSettings("bots")}
                 onOpenActivity={() => openActivity("tasks")}
                 onOpenBrowser={() => {
@@ -3564,6 +3902,7 @@ ${event.payload.command}
               onImportBundle={importBundle}
               onOpenBotChat={(name) => openChatChecked(`bot-${name}`)}
               onOpenGroupCreate={() => setGroupCreateOpen(true)}
+                onOpenMultiChat={() => setMultiOpen(true)}
               onManageBots={() => openSettings("bots")}
               onOpenActivity={() => openActivity("tasks")}
               loadBots={loadBots}
@@ -3607,6 +3946,9 @@ ${event.payload.command}
               <Chat
                 key={`chat-${activeRecordNonce}`}
                 recordEpoch={chatEpochLiveRef.current[activeId] ?? 0}
+                recordId={
+                  chats.find((c) => c.chat_id === activeId)?.record_id
+                }
                 entries={activeEntries}
                 busy={activeBusy}
                 onSend={handleSend}
@@ -3624,8 +3966,26 @@ ${event.payload.command}
                 plans={plans}
                 onPlanPause={handlePlanPause}
                 queue={queueByChat[activeId] ?? []}
-                onQueueEnqueue={(text) => enqueueQueued(activeId, text)}
+                onQueueEnqueue={(
+                  text,
+                  attachments,
+                  expected,
+                  sendTicket,
+                  clientSendId,
+                ) =>
+                  enqueueQueued(
+                    activeId,
+                    text,
+                    attachments,
+                    expected,
+                    sendTicket,
+                    clientSendId,
+                  )
+                }
                 onQueueRemove={(id) => removeQueued(activeId, id)}
+                onQueueSendNow={(item) => {
+                  void dispatchQueuedItem(activeId, item, true);
+                }}
                 suspended={settings !== null || activity !== null || roomId !== null}
                 futureThinkingCollapsed={futureThinkingCollapsed[activeId] ?? false}
                 onToggleThinking={(collapsed) =>
@@ -3647,6 +4007,14 @@ ${event.payload.command}
                   onClose={() => setRoomId(null)}
                 />
               </div>
+            )}
+            {multiOpen && (
+              <MultiChatView
+                onClose={() => setMultiOpen(false)}
+                onError={(msg) => {
+                  if (msg) setErrorToast(msg);
+                }}
+              />
             )}
             {settings && (
               <SettingsOverlay

@@ -15,6 +15,7 @@ pub mod hotswap;
 pub mod openai_compat;
 pub mod protocol;
 pub mod provider;
+pub mod web;
 
 // 顶层 re-export。
 pub use config::{
@@ -26,6 +27,11 @@ pub use hotswap::SwappableProvider;
 pub use openai_compat::OpenAiCompat;
 pub use protocol::{ChatProtocol, StreamDelta, StreamParser};
 pub use provider::{build_provider, OnReasoning, OnText, ProtocolProvider, Provider};
+pub use web::credential::{CredentialPersistence, MemoryWebCredentialStore, WebCredentialStore};
+pub use web::{
+    canonical_id, parse_canonical, CatalogRegistry, StreamEnd, WebCredential, WebModel,
+    WebProvider, WebReply, WebVendor,
+};
 
 /// Crate 版本(关于页「版本信息」用)。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

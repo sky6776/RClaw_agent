@@ -4438,6 +4438,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "jni",
+ "libc",
  "rclaw-channels",
  "rclaw-cli",
  "rclaw-core",
@@ -4512,6 +4513,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4551,12 +4553,16 @@ dependencies = [
  "sha2",
  "tauri",
  "tauri-build",
+ "tauri-runtime",
+ "tauri-utils",
  "tempfile",
  "tokio",
  "tokio-util",
  "toml_edit 0.23.10+spec-1.0.0",
  "tracing",
+ "url",
  "windows-sys 0.59.0",
+ "wry",
  "zip",
 ]
 
@@ -4614,15 +4620,20 @@ name = "rclaw-llm"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "futures",
+ "percent-encoding",
+ "rand 0.8.6",
  "rclaw-core",
  "reqwest 0.12.28",
  "secrecy",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -4670,6 +4681,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "fs2",
+ "libc",
  "lunar-lite",
  "percent-encoding",
  "rand 0.8.6",
@@ -4682,6 +4694,7 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "toml_edit 0.23.10+spec-1.0.0",
  "tracing",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4846,6 +4859,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",

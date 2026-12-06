@@ -916,6 +916,12 @@ pub fn land_msg(
             data = rewritten;
         }
     }
+    // §4.3：同步落地行没有本机可信来源。已证 Web（1）保持；纯本地（0）降为
+    // 未知（NULL），外部摘要准入不会再把它当成可外发的纯付费材料。
+    conn.execute(
+        "UPDATE session SET has_web_origin = CASE            WHEN has_web_origin = 1 THEN 1 ELSE NULL END,          source_version = IFNULL(source_version, 0) + 1          WHERE id = ?1",
+        rusqlite::params![landing.session_id],
+    )?;
     let message_id = raw::insert_raw_message(
         conn,
         landing.session_id,

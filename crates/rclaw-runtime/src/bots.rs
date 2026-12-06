@@ -423,6 +423,15 @@ pub struct BotRouter {
     waiters: Mutex<HashMap<String, VecDeque<WaiterEntry>>>,
     /// 其 turn 正阻塞在交接等待上的会话键（防死锁的即时失败集）。
     dispatching: Mutex<HashSet<String>>,
+    /// 已被取消、但可能尚未开始执行的交接（(chat_key, handoff_id)）：
+    /// 排队中的交接启动前先消费该标记，避免取消帧落到下一次交接。
+    cancelled_handoffs: Mutex<HashSet<(String, u64)>>,
+}
+
+/// 一次已经投递的交接：关联 id + 回执接收端。
+pub struct DispatchHandle {
+    pub handoff_id: u64,
+    pub receiver: oneshot::Receiver<HandoffOutcome>,
 }
 
 /// 统一的会话键（waiters / dispatching / BotTurnCtx.chat_key 共用）。
@@ -438,6 +447,7 @@ impl BotRouter {
             next_handoff_id: AtomicU64::new(1),
             waiters: Mutex::new(HashMap::new()),
             dispatching: Mutex::new(HashSet::new()),
+            cancelled_handoffs: Mutex::new(HashSet::new()),
         }
     }
 
@@ -457,6 +467,33 @@ impl BotRouter {
             .remove(key);
     }
 
+    /// 向某会话投递一次「取消当前任务」控制帧（会话级；仅用户 UI 使用）。
+    /// 群聊成员轮/总结请用 [`Self::cancel_handoff`]，避免迟到取消波及下一轮。
+    pub async fn cancel_chat(&self, target_chat_id: &str) -> bool {
+        let msg = BusMessage::new_control(BOT_CHANNEL, target_chat_id, "/cancel");
+        self.inbound_tx.send(msg).await.is_ok()
+    }
+
+    /// 按交接身份取消：只停止这一条已派发的交接（含尚未开始的排队交接）。
+    pub async fn cancel_handoff(&self, target_chat_id: &str, handoff_id: u64) -> bool {
+        let key = chat_key(BOT_CHANNEL, target_chat_id);
+        if let Ok(mut guard) = self.cancelled_handoffs.lock() {
+            guard.insert((key, handoff_id));
+        }
+        let msg =
+            BusMessage::new_control_handoff(BOT_CHANNEL, target_chat_id, "/cancel", handoff_id);
+        self.inbound_tx.send(msg).await.is_ok()
+    }
+
+    /// 排队中的交接在启动前消费取消标记（一次有效）。
+    pub fn take_cancelled_handoff(&self, channel: &str, chat_id: &str, handoff_id: u64) -> bool {
+        let key = chat_key(channel, chat_id);
+        self.cancelled_handoffs
+            .lock()
+            .map(|mut guard| guard.remove(&(key, handoff_id)))
+            .unwrap_or(false)
+    }
+
     /// 校验并投递一次交接；成功返回回执接收端。
     ///
     /// `sender_name` 为发送者链上身份（"RClaw" / bot 名 / "group:<gid>"），
@@ -472,7 +509,7 @@ impl BotRouter {
         sender_display: &str,
         chain: Vec<String>,
         text: &str,
-    ) -> Result<oneshot::Receiver<HandoffOutcome>, HandoffError> {
+    ) -> Result<DispatchHandle, HandoffError> {
         let persona = self
             .registry
             .get(target_bot)
@@ -534,7 +571,10 @@ impl BotRouter {
             target_chat = %target_chat_id,
             "Bot Mode 交接已投递"
         );
-        Ok(rx)
+        Ok(DispatchHandle {
+            handoff_id,
+            receiver: rx,
+        })
     }
 
     /// turn 收尾回调：把结果配给该轮 Agent 消息关联 id 对应的等待者。
@@ -716,7 +756,7 @@ impl Tool for MessageAgentTool {
             )
             .await
         {
-            Ok(rx) => rx,
+            Ok(handle) => handle.receiver,
             Err(e) => return ToolResult::err(e.to_string()),
         };
         let outcome = router.wait_reply(rx).await;
@@ -955,8 +995,8 @@ mod tests {
             Some(id1),
             HandoffOutcome::Replied("一".into()),
         );
-        assert_eq!(router.wait_reply(rx).await.unwrap(), "一");
-        assert_eq!(router.wait_reply(rx2).await.unwrap(), "二");
+        assert_eq!(router.wait_reply(rx.receiver).await.unwrap(), "一");
+        assert_eq!(router.wait_reply(rx2.receiver).await.unwrap(), "二");
     }
 
     #[test]

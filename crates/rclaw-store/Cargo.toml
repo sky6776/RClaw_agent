@@ -36,4 +36,12 @@ rand = { workspace = true }
 rusqlite = { workspace = true }   # agent/state.sqlite：会话 / checkpoint / 锚点 / journal
 tempfile = "3"                     # 原子「仅当不存在时创建」（persist_noclobber）
 
+[target.'cfg(unix)'.dependencies]
+# 锁文件 O_NOFOLLOW/O_NONBLOCK 的平台常量（R18 P1-08）。
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# 锁文件句柄身份（卷序列 + 文件索引）：std 的 windows_by_handle 尚未稳定。
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]

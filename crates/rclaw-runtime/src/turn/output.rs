@@ -13,18 +13,110 @@ use super::*;
 /// （完成闸门「目标点名的动作必须本 turn 回执证明」据此覆盖补充内容）；空 vec 表示
 /// 没有真实用户补充。调用方在 tool_calls 执行前用它决定是否跳过旧 tool_calls 并重新
 /// 请求 LLM。
+/// 插队复核用的冻结身份：本轮活动 provider 的路由标签 + 会话选择版本 + 会话记录。
+///
+/// 三者都必须与点击/入队时一致，正文才允许并入本轮（§15.1/§16.1/§17.1）。
+pub(super) struct InterjectWitness<'a> {
+    pub slash: &'a SlashRegistry,
+    pub channel: &'a str,
+    pub chat_id: &'a str,
+    pub revision: u64,
+    pub record: Option<i64>,
+}
+
+impl InterjectWitness<'_> {
+    /// 复核一条插队消息的**提交身份**与当前状态都仍成立（R7）。
+    ///
+    /// 除了端点标签，还要比它在提交时冻结的选择版本与会话行：这两项能区分
+    /// 「同名同模型但换过会话/切过模型又切回来」的情形。
+    fn accepts(&self, session: &SessionStore, msg: &BusMessage) -> bool {
+        self.accepts_inner(session, msg, false)
+    }
+
+    /// 已持会话变更闸门的复核（R24-07）：路由标签必须走锁内读取路径。
+    fn accepts_locked(&self, session: &SessionStore, msg: &BusMessage) -> bool {
+        self.accepts_inner(session, msg, true)
+    }
+
+    fn accepts_inner(&self, session: &SessionStore, msg: &BusMessage, locked: bool) -> bool {
+        if let Some(revision) = msg.submit_revision() {
+            if revision != self.revision {
+                return false;
+            }
+        }
+        if let Some(record) = msg.submit_record() {
+            if Some(record) != self.record {
+                return false;
+            }
+        }
+        // 明确缺席（R18-08/B8）：提交时要求「会话不存在」的消息不能并入一个
+        // 已有记录的活动轮——本轮首条写入后记录必然存在。
+        if msg.submit_record_absent() && self.record.is_some() {
+            return false;
+        }
+        self.still_matches(session, msg.route_tag(), locked)
+    }
+
+    /// 复核「当前选择/版本/记录」仍等于冻结值（不取厂商锁）。
+    fn still_matches(&self, session: &SessionStore, submitted: Option<&str>, locked: bool) -> bool {
+        if self.slash.session_revision_of(self.channel, self.chat_id) != self.revision {
+            return false;
+        }
+        if session
+            .session_row_id(self.channel, self.chat_id)
+            .ok()
+            .flatten()
+            != self.record
+        {
+            return false;
+        }
+        match submitted {
+            Some(tag) => {
+                let current = if locked {
+                    self.slash
+                        .current_route_tag_locked(self.channel, self.chat_id)
+                } else {
+                    self.slash.current_route_tag(self.channel, self.chat_id)
+                };
+                current.as_deref() == Some(tag)
+            }
+            None => true,
+        }
+    }
+}
+
 pub(super) async fn drain_append_interjections(
     session: &SessionStore,
     messages: &mut Vec<Message>,
     event_rx: &mut mpsc::Receiver<Interjection>,
     deferred: &mut Vec<BusMessage>,
+    turn_route_tag: Option<&str>,
+    witness: Option<&InterjectWitness<'_>>,
 ) -> Vec<String> {
     let mut appended = Vec::new();
     while let Ok(Interjection::AppendMessage(extra)) = event_rx.try_recv() {
-        if extra.source() == MessageSource::User {
-            persist_and_push_user(session, messages, &extra).await;
+        // 带 Web 发送票据的插队消息必须由 Web 轮处理：绝不能并入当前付费上下文，
+        // 否则用户确认的正文会发给付费 provider（§16.1/§18.1）。
+        // 提交路由身份（provider:model）与当前 turn 不同（含付费 A→B）也一律延期，
+        // 由路由层重新起 turn，避免正文被并入错误模型的上下文。
+        let same_route = match (extra.route_tag(), turn_route_tag) {
+            (Some(submitted), Some(active)) => submitted == active,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        // 同一会话可能已被切走/切回或删除重建：按冻结身份再复核一次。
+        let identity_ok = witness
+            .map(|witness| witness.accepts(session, &extra))
+            .unwrap_or(true);
+        if extra.source() == MessageSource::User
+            && extra.web_send_id().is_none()
+            && same_route
+            && identity_ok
+            && persist_and_push_user(session, messages, &extra, witness).await
+        {
             appended.push(extra.display_content().to_string());
         } else {
+            // 落库失败/身份失配/被消费过：不注入本轮上下文，交给路由层重试（R7）。
             deferred.push(extra);
         }
     }
@@ -33,31 +125,81 @@ pub(super) async fn drain_append_interjections(
 
 /// 把一条补充文本作为 user 消息：先持久化到 session 安全位置（tail），再追加进内存 messages。
 ///
-/// 即使持久化失败也仍注入内存（保证本轮 LLM 能看到），仅告警——本轮后续的 assistant
-/// 若成功落盘，下轮 load_history 仍能拿到这条 user（持久化是尽力而为）。落库成功时回填
-/// `id`：usage 锚点按「请求里最后一条已持久化消息」定位，没有 id 的插队消息会让锚点退回
-/// 更早的消息、把这条的 token 在下一轮重复计入增量。
+/// 返回 `true` 表示**已落库并注入上下文**；落库失败时返回 `false` 且不注入——调用方
+/// 应把它交回路由层重试，避免「上游看到正文、本地没有记录」的分叉（R7）。落库成功时
+/// 回填 `id`：usage 锚点按「请求里最后一条已持久化消息」定位。
 pub(super) async fn persist_and_push_user(
     session: &SessionStore,
     messages: &mut Vec<Message>,
     msg: &BusMessage,
-) {
-    let persisted = Message::plain(Role::User, msg.display_content().to_string());
+    witness: Option<&InterjectWitness<'_>>,
+) -> bool {
+    let mut persisted = Message::plain(Role::User, msg.display_content().to_string());
+    persisted
+        .content
+        .extend(msg.attachment_refs().iter().cloned());
     let mut m = Message::plain(Role::User, msg.model_content().to_string());
+    // 结构化附件随插队消息一起进入上下文（与普通付费 turn 的附件处理一致）。
+    m.content.extend(msg.attachment_refs().iter().cloned());
     // 工作流通知先认领（CAS，与 run_turn_inner 同口径）：重发副本直接丢弃，不进上下文。
     if let Some(notification_id) = msg.workflow_notification_id() {
         if let Some(service) = crate::agent_tools::global_workflow_service() {
             if !service.mark_notification_consumed(notification_id) {
                 tracing::info!(notification_id, "插队的工作流通知已被消费过，丢弃重发副本");
-                return;
+                return false;
             }
         }
     }
-    match session.append(&msg.channel, &msg.chat_id, &persisted) {
+    // 来源元数据（R18 P1）：普通付费插队的用户行与主轮同口径打 NormalChat 标记，
+    // 否则 Web 历史查询的 INNER JOIN 会把插队正文排除在外。
+    let interject_meta = (msg.source() == MessageSource::User
+        && msg.workflow_notification_id().is_none())
+    .then(rclaw_store::web_store::MessageMeta::user_chat);
+    // 有见证时：在**会话变更闸门内**复核选择/版本/记录/缺席语义仍成立（R18-08），
+    // 然后条件追加（会话行必须仍是本轮开始时那一行，同事务检查，R7）。
+    let appended = match witness {
+        Some(witness) => {
+            // 取不到闸门一律不注入（R19-02）：不能在锁外复核后写入。
+            let _gate = match witness.slash.session_mutation_guard() {
+                Ok(guard) => guard,
+                Err(error) => {
+                    tracing::warn!(%error, "插队追加取会话闸门失败，本轮不注入");
+                    return false;
+                }
+            };
+            if !witness.accepts_locked(session, msg) {
+                tracing::info!("插队提交身份在闸门内复核失败，交给路由层重试");
+                return false;
+            }
+            session
+                .append_if_session_record(
+                    &msg.channel,
+                    &msg.chat_id,
+                    &persisted,
+                    interject_meta.as_ref(),
+                    witness.record,
+                    msg.submit_record_absent(),
+                )
+                .and_then(|appended| {
+                    appended.map(|(_sid, id)| id).ok_or_else(|| {
+                        rclaw_store::StoreError::Other("会话记录已变化，补充消息未保存".to_string())
+                    })
+                })
+        }
+        None => match interject_meta.as_ref() {
+            Some(meta) => session.append_with_meta(&msg.channel, &msg.chat_id, &persisted, meta),
+            None => session.append(&msg.channel, &msg.chat_id, &persisted),
+        },
+    };
+    match appended {
         Ok(id) => m.id = id,
-        Err(e) => tracing::warn!("插队补充消息持久化失败（仍注入内存）: {e}"),
+        Err(error) => {
+            tracing::warn!(%error, "插队补充消息持久化失败，本轮不注入上下文");
+            return false;
+        }
     }
     messages.push(m);
+    true
 }
 
 /// 排空接收端，收集未处理消息（供上层保留原始 [`MessageSource`] 重新路由）。

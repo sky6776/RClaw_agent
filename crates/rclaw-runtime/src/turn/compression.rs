@@ -23,6 +23,14 @@ pub(super) enum HistoryLoad {
 pub(super) struct LoadedHistory {
     pub(super) messages: Vec<Message>,
     pub(super) provenance: ViewProvenance,
+    /// 与 `messages` **同一读快照**的会话身份/消息水位/来源版本。轮内压缩要用它
+    /// 证明「摘要材料仍是装载时那一份」（R18 P1-04）；无快照（裁剪/未压缩加载）
+    /// 为 None，此时不启用轮内压缩的落库 CAS。装载期压缩成功时这里是**写后**
+    /// 水位（含这次 boundary 行，R20 P1-05）。
+    pub(super) watermark: Option<rclaw_store::session::SessionWatermark>,
+    /// 本次加载自己刚落库的 boundary 行 id（无 = None）。boundary 行被折叠进摘要、
+    /// 不作为消息出现在视图里：轮内压缩核对「新增行都在视图见证里」时要把它算上。
+    pub(super) boundary_id: Option<i64>,
 }
 
 impl LoadedHistory {
@@ -34,6 +42,8 @@ impl LoadedHistory {
                 complete: false,
                 trimmed_summary: None,
             },
+            watermark: None,
+            boundary_id: None,
         }
     }
 }
@@ -86,12 +96,18 @@ pub(super) struct CompletedCompaction {
     pub(super) summary: String,
     pub(super) compressed: Vec<Message>,
     pub(super) used_fallback: bool,
+    /// 因来源策略（入口/重投/来源未知）主动选择的本地摘要：不是 LLM 故障，
+    /// 不记 fallback 冷却（R15 P2-02）。
+    pub(super) used_local_policy: bool,
     /// 独立形态的摘要消息（`role=user`，正文 = 摘要块）。
     pub(super) summary_message: Message,
     /// 受保护头部最后一条消息的 id（无受保护头部 = None）。
     pub(super) head_until: Option<i64>,
     /// 尾窗第一条保留消息的 id；`0` = 该消息尚未持久化，boundary 无法落库（只压内存）。
     pub(super) tail_from: i64,
+    /// 生成摘要计划时的会话来源版本（`session.source_version`，与材料同一读快照）。
+    /// 落库事务复读不一致 → `COMPACTION_SUPERSEDED`（只改来源标记时水位不变，§4.3）。
+    pub(super) source_version: Option<i64>,
 }
 
 pub(super) struct CompressionPlan {
@@ -99,6 +115,29 @@ pub(super) struct CompressionPlan {
     pub(super) to_summarize: Vec<Message>,
     pub(super) compressed: Vec<Message>,
     pub(super) previous_summary: Option<String>,
+}
+
+/// `/compact` 外部摘要准入（§4.3，三入口共用）。
+pub(super) struct CompactAdmission {
+    /// 提交时 C2 入口门禁成立（桌面受守卫 IPC）；CLI/无头/重投为 false。
+    pub(super) entry_ok: bool,
+    /// 会话来源标记：`Some(false)` 纯本地、`Some(true)` 含 Web、`None` 未知。
+    pub(super) has_web_origin: Option<bool>,
+    /// 材料同一读快照的来源版本（落库 CAS 用）。
+    pub(super) source_version: Option<i64>,
+    /// 启动重投：跨进程材料不能作为外部摘要依据。
+    pub(super) from_replay: bool,
+}
+
+impl CompactAdmission {
+    /// `0` → 可外部；`1` → 仅 `entry_ok && !from_replay`；`NULL/缺失` → 本地。
+    pub(super) fn external_allowed(&self) -> bool {
+        match self.has_web_origin {
+            Some(false) => true,
+            Some(true) => self.entry_ok && !self.from_replay,
+            None => false,
+        }
+    }
 }
 
 impl CompressionPlan {
@@ -433,6 +472,13 @@ pub(super) fn estimate_message_tokens(msg: &Message) -> usize {
             }
             ContentBlock::ToolResult { content, .. } => tokens += estimate_text_tokens(content),
             ContentBlock::MediaUrl { .. } => images += 1,
+            ContentBlock::AttachmentRef {
+                name, mime, size, ..
+            } => {
+                // 附件正文不内联；按文件名/MIME + 固定成本估算。
+                tokens += estimate_text_tokens(name) + estimate_text_tokens(mime);
+                tokens += (*size as usize).saturating_div(1024).min(200) + 50;
+            }
         }
     }
     tokens + images * IMAGE_TOKEN_COST
@@ -1678,6 +1724,12 @@ pub(super) struct SummaryExtras<'a> {
     /// 可能不比原文少（中间只有一条大消息时尤其明显），但 token 收益仍可能为正；
     /// 是否落库由调用方按同一视图口径的 token 收益门决定。
     pub(super) allow_count_equal_plan: bool,
+    /// 生成计划时的会话来源版本（与材料同一读快照）。`None` = 调用方无法证明，
+    /// summarize 会自行补读一次当前版本（`/compact` 与 load 期必须传入快照值）。
+    pub(super) source_version: Option<i64>,
+    /// 生成计划时的会话行主键：与来源一起证明材料仍属于同一条会话记录
+    ///（同键删除重建不能复用旧版本号，R15 P1-05）。
+    pub(super) source_row: Option<i64>,
 }
 
 /// [`merge_prefix_into_summary_material`] 的结果。

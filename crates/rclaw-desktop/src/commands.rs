@@ -265,7 +265,12 @@ pub async fn update_download_install(app: AppHandle) -> Result<(), String> {
     }
     #[cfg(not(all(target_os = "android", feature = "apk-host")))]
     {
-        spawn_windows_self_update(&dest)?;
+        let state = app.state::<AppState>();
+        let base = state
+            .layout()
+            .map(|layout| layout.base)
+            .unwrap_or_else(|| state.home.join("agent"));
+        spawn_windows_self_update(&dest, &base, &latest)?;
         // 脚本已脱离启动，本进程退出后由它完成换文件 + 重启。
         app.exit(0);
     }
@@ -328,7 +333,11 @@ async fn download_update_asset(
 /// 等待用 ping——脚本以 DETACHED 启动无控制台，`timeout /t` 会因无 stdin 失败），
 /// 脱离启动后由它等本进程退出 → move 覆盖 → 重启 → 自删。
 #[cfg(not(all(target_os = "android", feature = "apk-host")))]
-fn spawn_windows_self_update(new_exe: &std::path::Path) -> Result<(), String> {
+fn spawn_windows_self_update(
+    new_exe: &std::path::Path,
+    base: &std::path::Path,
+    release: &str,
+) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let current = std::env::current_exe().map_err(|e| format!("定位当前程序失败: {e}"))?;
     let image = current
@@ -336,12 +345,29 @@ fn spawn_windows_self_update(new_exe: &std::path::Path) -> Result<(), String> {
         .and_then(|n| n.to_str())
         .unwrap_or("rclaw-desktop.exe");
     let script_path = new_exe.with_extension("update.cmd");
+    // C2（§8.15，R21 P0-01）：升级交接——绑定规范数据根与本次发布，供新宿主在
+    // 停旧扫描之外取得「这次启动来自一次受控升级」的证据。实际停旧/抑制重启由
+    // 下面脚本完成：先 taskkill 独立 CLI/服务，再在迁移提交前循环杀死重启。
+    let canonical = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    let handoff_path = canonical.join("state.migration.handoff.json");
+    let handoff = serde_json::json!({
+        "format": 1,
+        "base_dir": canonical.to_string_lossy(),
+        "target_version": release,
+        "issued_at_ms": chrono::Utc::now().timestamp_millis(),
+    })
+    .to_string();
+    std::fs::write(&handoff_path, handoff).map_err(|e| format!("写升级交接失败: {e}"))?;
+    // 完成哨兵 = handoff 被 finalize 消费（删除）。比在 marker JSON 里做子串
+    // 匹配可靠：数据根路径可以包含任意文本（R22 P2-01）。
+    let handoff_sentinel = handoff_path.clone();
     let script = format!(
-        "@echo off\r\nchcp 65001 >nul\r\n:waitpid\r\ntasklist /FI \"PID eq {pid}\" | find /I \"{image}\" >nul\r\nif not errorlevel 1 (\r\n  ping -n 2 127.0.0.1 >nul\r\n  goto waitpid\r\n)\r\nmove /Y \"{new}\" \"{current}\"\r\nif errorlevel 1 goto done\r\nstart \"\" \"{current}\"\r\n:done\r\ndel \"%~f0\"\r\n",
+        "@echo off\r\nchcp 65001 >nul\r\n:waitpid\r\ntasklist /FI \"PID eq {pid}\" | find /I \"{image}\" >nul\r\nif not errorlevel 1 (\r\n  ping -n 2 127.0.0.1 >nul\r\n  goto waitpid\r\n)\r\ntaskkill /F /IM rclaw.exe /T >nul 2>&1\r\nmove /Y \"{new}\" \"{current}\"\r\nif errorlevel 1 goto done\r\nstart \"\" \"{current}\"\r\nset /a guard=0\r\n:guard\r\nif not exist \"{sentinel}\" goto done\r\nset /a guard+=1\r\nif %guard% GEQ 600 goto done\r\ntaskkill /F /IM rclaw.exe /T >nul 2>&1\r\nping -n 2 127.0.0.1 >nul\r\ngoto guard\r\n:done\r\ndel \"%~f0\"\r\n",
         pid = std::process::id(),
         image = image,
         new = new_exe.display(),
         current = current.display(),
+        sentinel = handoff_sentinel.display(),
     );
     std::fs::write(&script_path, script).map_err(|e| format!("写自更新脚本失败: {e}"))?;
     // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP：脱离本进程存活，不弹控制台窗口。
@@ -492,8 +518,10 @@ pub async fn chat_llm_state(
                 provider: String::new(),
                 model: String::new(),
                 models: Vec::new(),
+                unavailable_reason: None,
             },
             thinking: rclaw_runtime::ThinkingState::unsupported(String::new(), String::new()),
+            search: Default::default(),
         }),
     }
 }
@@ -751,22 +779,887 @@ pub async fn wizard_save(
 }
 
 /// 发送一条对话消息到指定会话（以 `/` 开头即斜杠命令，复用既有 slash 管道）。
+/// 发送附件时由前端提交的身份（选择时 probe 得到，发送时复核）。
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct AttachmentInput {
+    pub rel_path: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+/// 发送时 UI 所见的选择身份（§18.1 提交条件签票：不匹配不落库、不入队）。
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct SendExpectation {
+    pub provider: String,
+    pub model: String,
+    pub revision: u64,
+}
+
+const ATTACHMENT_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// 与暂存同一解析器（R17 P1-03）：签票冻结的有序**外发字段**（name/MIME/size/SHA）。
+/// 名称取源路径的 basename、MIME 按同一张扩展名表推导——**不采用客户端声明**，
+/// 因为暂存副本时同样忽略声明（`read_workspace_attachment`）；这样票面与实际
+/// 副本按构造一致。外层信封 `{"v":2,"items":[...]}` 与运行时同口径。
+fn media_description_inputs(list: &[AttachmentInput]) -> String {
+    let items: Vec<serde_json::Value> = list
+        .iter()
+        .map(|attachment| {
+            // 与暂存用同一个 OS 路径解析（`base.join(trim).file_name()`）：
+            // 反斜杠在 POSIX 平台是普通字符、路径外缘空白会被 trim，字符串
+            // 切分与 OS 解析会给出不同 basename（R18 P1-03）。
+            let trimmed = attachment.rel_path.trim();
+            let name = std::path::Path::new(trimmed)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "attachment".to_string());
+            let mime = attachment_mime(&name);
+            serde_json::json!({
+                "name": name,
+                "mime": mime,
+                "size": attachment.size,
+                // 暂存核对 SHA 是大小写不敏感的，票面统一小写后才能与实际
+                // 副本（哈希输出小写）逐字相等（R18 P1-03）。
+                "sha256": attachment.sha256.as_deref().map(str::to_ascii_lowercase),
+            })
+        })
+        .collect();
+    if items.is_empty() {
+        String::new()
+    } else {
+        rclaw_runtime::web_models::media_signature_envelope(items)
+    }
+}
+
+/// 票面媒体描述与本次实际副本的外发字段比较（顺序敏感；size 缺省视为未提供，
+/// SHA 必须一致——UI 已强制 64 位 hex）。只认 v2 信封（R17 P1-03）：裸数组形态
+/// 的旧票一律拒绝。
+fn media_signature_matches(expected_json: &str, refs: &[rclaw_core::ContentBlock]) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(expected_json) else {
+        return false;
+    };
+    if value.get("v").and_then(|value| value.as_i64()) != Some(2) {
+        return false;
+    }
+    let Some(expected) = value.get("items").and_then(|value| value.as_array()) else {
+        return false;
+    };
+    let actual: Vec<(String, String, u64, String)> = refs
+        .iter()
+        .filter_map(|block| match block {
+            rclaw_core::ContentBlock::AttachmentRef {
+                name,
+                mime,
+                size,
+                sha256,
+                ..
+            } => Some((name.clone(), mime.clone(), *size, sha256.clone())),
+            _ => None,
+        })
+        .collect();
+    if expected.len() != actual.len() {
+        return false;
+    }
+    expected
+        .iter()
+        .zip(actual.iter())
+        .all(|(expected, actual)| {
+            expected.get("name").and_then(|value| value.as_str()) == Some(actual.0.as_str())
+                && expected.get("mime").and_then(|value| value.as_str()) == Some(actual.1.as_str())
+                && expected.get("sha256").and_then(|value| value.as_str())
+                    == Some(actual.3.as_str())
+                && expected
+                    .get("size")
+                    .and_then(|value| value.as_u64())
+                    .map(|size| size == actual.2)
+                    .unwrap_or(true)
+        })
+}
+
+fn attachment_mime(name: &str) -> String {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "log" => "text/plain",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+/// 句柄真实路径（§17.4：不再「先 canonicalize 再 open」，避免两次解析之间的替换）。
+#[cfg(windows)]
+fn handle_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            file: *mut core::ffi::c_void,
+            path: *mut u16,
+            len: u32,
+            flags: u32,
+        ) -> u32;
+    }
+    let handle = file.as_raw_handle();
+    let mut buffer = vec![0u16; 4096];
+    let len =
+        unsafe { GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, 0) };
+    if len == 0 || len as usize >= buffer.len() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(
+        &buffer[..len as usize],
+    )))
+}
+
+#[cfg(unix)]
+fn handle_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::unix::io::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(not(any(windows, unix)))]
+fn handle_path(_file: &std::fs::File) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// 路径比较键：Windows 去 `\\?\` 前缀并按大小写不敏感比较。
+/// 句柄真实路径规范化：去 verbatim 前缀，`\\?\UNC\` 还原为 UNC（R19 P1-08）。
+fn normalize_handle_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return std::path::PathBuf::from(rest);
+    }
+    path
+}
+
+/// 两个路径按 [`path_key`] 口径是否同一条目（Windows：verbatim/UNC 归一 + 大小写折叠）。
+fn same_path_key(left: &std::path::Path, right: &std::path::Path) -> bool {
+    path_key(left) == path_key(right)
+}
+
+/// `path` 是否等于 `base` 或在 `base` 之下（按 [`path_key`] 口径、按目录边界判断）。
+fn path_key_starts_with(path: &std::path::Path, base: &std::path::Path) -> bool {
+    // 按组件比较（Path::starts_with 处理根/尾分隔符/盘符 UNC），避免字符串前缀
+    // 把 `C:\foo` 与 `C:\foobar` 或 Unix 反斜杠目录混为一谈（R21 P1-08）。
+    std::path::Path::new(&path_key(path)).starts_with(std::path::Path::new(&path_key(base)))
+}
+
+fn path_key(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    // verbatim 前缀：`\\?\C:\...` 去掉前缀；`\\?\UNC\server\share` 还原成
+    // `\\server\share`，否则 base 与句柄路径在 UNC 工作区永远不相等（R19 P1-08）。
+    let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+    };
+    let text = text.as_str();
+    if cfg!(windows) {
+        // Unicode 大小写折叠：NTFS/ReFS 的不区分大小写不只覆盖 ASCII。
+        text.to_lowercase()
+    } else {
+        text.to_string()
+    }
+}
+
+/// 校验工作区边界并读取源文件（**同一句柄**核对真实路径后读取，返回字节/身份）。
+fn read_workspace_attachment(
+    base: &std::path::Path,
+    rel_path: &str,
+) -> Result<(Vec<u8>, String, String, String), String> {
+    use std::io::Read as _;
+
+    let rel = std::path::Path::new(rel_path.trim());
+    if rel.as_os_str().is_empty()
+        || rel.is_absolute()
+        || rel
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err("附件路径非法".to_string());
+    }
+    let base_canonical = base
+        .canonicalize()
+        .map_err(|error| format!("工作区不可用: {error}"))?;
+    let requested = base.join(rel);
+    let mut file =
+        std::fs::File::open(&requested).map_err(|_| format!("附件不存在或不可读: {rel_path}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("读取附件失败: {error}"))?;
+    if !metadata.is_file() {
+        return Err("附件不是普通文件".to_string());
+    }
+    if metadata.len() > ATTACHMENT_MAX_BYTES {
+        return Err("单个附件不能超过 20 MiB".to_string());
+    }
+    // 句柄真实路径必须仍在工作区内（符号链接/替换都按真实对象判定）。
+    let real = handle_path(&file).ok_or_else(|| "无法核对附件真实路径".to_string())?;
+    let base_key = path_key(&base_canonical);
+    let real_key = path_key(&real);
+    let inside = real_key == base_key
+        || real_key
+            .strip_prefix(&base_key)
+            .map(|rest| rest.starts_with(std::path::MAIN_SEPARATOR) || rest.starts_with('/'))
+            .unwrap_or(false);
+    if !inside {
+        return Err("附件越出工作区".to_string());
+    }
+    // 附件源也不能是运行时保留对象（R17 P1-08）：把 state.sqlite / marker /
+    // 房间文件当附件读进外发内容，等于绕过面板与文件工具的禁令。
+    if is_state_db_target(&base_canonical, &real) {
+        return Err("附件不能是 RClaw 运行时状态文件".to_string());
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    // 从同一句柄限量读取：读取期间文件增长不会造成无界分配。
+    std::io::Read::take(&mut file, ATTACHMENT_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("读取附件失败: {error}"))?;
+    if bytes.len() as u64 != metadata.len() {
+        return Err("附件在读取期间发生变化，请重新选择".to_string());
+    }
+    let name = requested
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "attachment".to_string());
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(&bytes);
+    let sha256: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mime = attachment_mime(&name);
+    Ok((bytes, name, mime, sha256))
+}
+
+/// probe：只读一次并返回身份（不落副本）。
+#[tauri::command]
+pub async fn attachment_probe(
+    state: State<'_, AppState>,
+    rel_paths: Vec<String>,
+) -> Result<Vec<AttachmentInput>, String> {
+    let base = state.layout().ok_or("agent 尚未启动")?.base;
+    rel_paths
+        .into_iter()
+        .map(|rel_path| {
+            let (bytes, name, mime, sha256) = read_workspace_attachment(&base, &rel_path)?;
+            Ok(AttachmentInput {
+                rel_path,
+                name: Some(name),
+                mime: Some(mime),
+                size: Some(bytes.len() as u64),
+                sha256: Some(sha256),
+            })
+        })
+        .collect()
+}
+
+/// 拒绝发送时清理本次暂存的附件副本（只删本次刚写的、真实位于工作区
+/// `.attachments/` 下的文件）。
+///
+/// 删除前对 `base/.attachments` 与目标父目录都做一次 canonicalize 并核对包含关系：
+/// 路径里的符号链接/重解析点不能把删除带到工作区之外（B4 的可行部分；
+/// 目录句柄级别的固定见 A03）。
+fn cleanup_staged_attachments(base: &std::path::Path, refs: &[rclaw_core::ContentBlock]) {
+    let Ok(root) = std::fs::canonicalize(base.join(".attachments")) else {
+        return;
+    };
+    for block in refs {
+        if let rclaw_core::ContentBlock::AttachmentRef { path, .. } = block {
+            if !path.starts_with(".attachments/") || path.split('/').any(|part| part == "..") {
+                continue;
+            }
+            // 逐级句柄删除：Unix 用 unlinkat（不跟随链接），Windows 逐级核对后删（C3）。
+            let _ = &root;
+            let relative = std::path::Path::new(path);
+            let Some(file_name) = relative.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            // 从**工作区根**逐级下钻（`.attachments` 只是普通组件）：根本身也
+            // 按句柄核对，不会被换成链接/重解析点（R15-06）。
+            if let Some(parent_relative) = relative.parent() {
+                if let Ok(chain) =
+                    rclaw_tools::files::trusted_dir::DirChain::open(base, parent_relative)
+                {
+                    let _ = chain.remove(file_name);
+                }
+            }
+        }
+    }
+}
+
+/// 发送时：再次 probe 核对身份 → 写不可变副本（create_new）→ 校验副本字节。
+#[allow(clippy::too_many_arguments)]
+fn stage_attachment(
+    base: &std::path::Path,
+    record_id: i64,
+    send_id: &str,
+    index: usize,
+    vendor: Option<&str>,
+    input: &AttachmentInput,
+) -> Result<rclaw_core::ContentBlock, String> {
+    let _ = record_id; // 会话绑定改在提交后（R18-02）；此参数仅供未来许可扩展。
+                       // §17.4/§19.3：没有选择时身份（size+sha256）的输入一律拒绝，杜绝「先读后验」窗口。
+    let expected_sha = input
+        .sha256
+        .as_deref()
+        .filter(|sha| sha.len() == 64)
+        .ok_or_else(|| "附件缺少选择时的 SHA-256，请重新选择".to_string())?;
+    let expected_size = input
+        .size
+        .ok_or_else(|| "附件缺少选择时的大小，请重新选择".to_string())?;
+    let (bytes, name, mime, sha256) = read_workspace_attachment(base, &input.rel_path)?;
+    if !expected_sha.eq_ignore_ascii_case(&sha256) {
+        return Err(format!("附件「{name}」在选择后被修改，请重新选择"));
+    }
+    if expected_size != bytes.len() as u64 {
+        return Err(format!("附件「{name}」大小已变化，请重新选择"));
+    }
+    // 副本目录绑定会话记录 + 本次 send_id：不同记录/发送之间不能互相覆盖。
+    // 从**工作区根**逐级句柄建链（mkdirat / NtCreateFile 相对解析）：不再
+    // create_dir_all + canonicalize 复核——那一先一后正是可被替换的窗口（A03/C3）。
+    // 副本叶名由服务端生成（R19-16）：受信目录的公共校验只接受可打印 ASCII，
+    // 中文等原文件名只作为附件元数据（`name` 字段），不参与落盘；保留 ASCII
+    // 扩展名以便读取侧按扩展名判定媒体类型（不改变分隔符/重解析点检查）。
+    let extension = std::path::Path::new(&name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| {
+            !ext.is_empty()
+                && ext.len() <= 16
+                && ext.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_default();
+    let safe_name = format!(
+        "copy-{}-{}{}",
+        chrono::Utc::now().timestamp_millis(),
+        rand::random::<u32>(),
+        extension
+    );
+    let parent_relative = std::path::Path::new(".attachments").join(format!("{send_id}/{index}"));
+    let chain = rclaw_tools::files::trusted_dir::DirChain::create_dir_chain(base, &parent_relative)
+        .map_err(|error| format!("创建附件目录失败: {error}"))?;
+    use std::io::Write;
+    let mut file = chain
+        .create_exclusive(&safe_name)
+        .map_err(|error| format!("创建附件副本失败: {error}"))?;
+    // 句柄级复核：必须是普通文件（拒绝目录/设备/重解析点）。
+    if !file
+        .metadata()
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+    {
+        let _ = chain.remove(&safe_name);
+        return Err("附件副本不是普通文件".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if let Ok(meta) = file.metadata() {
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                drop(file);
+                let _ = chain.remove(&safe_name);
+                return Err("附件副本是重解析点".to_string());
+            }
+        }
+    }
+    file.write_all(&bytes).map_err(|error| {
+        let _ = chain.remove(&safe_name);
+        format!("写入附件副本失败: {error}")
+    })?;
+    // 用同一个句柄回读复核（不按路径重新打开，避免复核对象被替换）。
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    file.seek(SeekFrom::Start(0)).map_err(|error| {
+        let _ = chain.remove(&safe_name);
+        format!("复核附件副本失败: {error}")
+    })?;
+    let mut copied = Vec::with_capacity(bytes.len());
+    std::io::Read::take(&mut file, ATTACHMENT_MAX_BYTES + 1)
+        .read_to_end(&mut copied)
+        .map_err(|error| {
+            let _ = chain.remove(&safe_name);
+            format!("复核附件副本失败: {error}")
+        })?;
+    drop(file);
+    if copied.len() != bytes.len() {
+        let _ = chain.remove(&safe_name);
+        return Err("附件副本校验失败，请重新选择".to_string());
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(&copied);
+    let copy_sha: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    if copy_sha != sha256 {
+        let _ = chain.remove(&safe_name);
+        return Err("附件副本校验失败，请重新选择".to_string());
+    }
+    // 路径只按 send_id 绑定（send_id 与票据同事务落库）；record_id 由票据复核。
+    let _ = record_id;
+    // 读取授权不在此登记（R19-01）：运行时按**持久记录**判定——副本只有随
+    // 发送被接受落库后才属于该会话，取消/被拒/跨会话都不可读。
+    let rel_path = format!(".attachments/{send_id}/{index}/{safe_name}");
+    Ok(rclaw_core::ContentBlock::AttachmentRef {
+        path: rel_path,
+        name,
+        mime,
+        size: copied.len() as u64,
+        sha256: copy_sha,
+        send_id: send_id.to_string(),
+        vendor: vendor.unwrap_or("").to_string(),
+    })
+}
+
+/// 点击发送时签发身份票据：绑定会话行、路由、模型版本与凭据代际。
+/// 出队/提交只消费该票据（§17.1/§18.1），排队期间换号或重建会话即失效。
+///
+/// 锁序（§18.1/§19.1）：Web 路由在 **vendor 闸门 → 会话变更锁 → SQLite** 内冻结
+/// 票据；闸门期间只做只读选择身份复核（不回调会重新取厂商锁的 `session_route`/
+/// `resolve`）。付费/默认路由无厂商闸门，只走 会话变更锁 → SQLite。
+/// 签发结果：票 id 与**服务端唯一** send_id（R19-11）。预览/确认/提交/落库
+/// 都只认这一份身份；客户端不能自带或复用。
+#[derive(serde::Serialize)]
+pub struct SendTicketIssued {
+    pub ticket_id: String,
+    pub send_id: String,
+}
+
+/// C2/UI 分流：只读消息分类（`ordinary | local_only | compact | starts_turn |
+/// web_forbidden | pairing_code`）。它只是 UI 分流，不是审批凭据——`send_message`
+/// 仍按提交原文自行复核。
+#[tauri::command]
+pub fn classify_message(text: String) -> String {
+    if rclaw_store::redact::contains_pairing_code_in_chat_text(&text) {
+        return "pairing_code".to_string();
+    }
+    match rclaw_runtime::turn::classify_command(&text) {
+        rclaw_runtime::turn::CommandClass::Ordinary => "ordinary",
+        rclaw_runtime::turn::CommandClass::LocalOnly => "local_only",
+        rclaw_runtime::turn::CommandClass::Compact => "compact",
+        rclaw_runtime::turn::CommandClass::StartsTurn => "starts_turn",
+        rclaw_runtime::turn::CommandClass::WebForbidden => "web_forbidden",
+    }
+    .to_string()
+}
+
+#[tauri::command]
+// Tauri 命令参数由前端按名传入，拆 struct 会改变协议面。
+#[allow(clippy::too_many_arguments)]
+pub async fn send_ticket_issue(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    chat_id: String,
+    // 点击时的正文：配对码必须在票据写入之前拦截（R12 P0-1）。
+    text: Option<String>,
+    expected_record_id: Option<i64>,
+    expected: Option<SendExpectation>,
+    // 客户端传入的 id 只作提示，服务端一律重新生成（R19-11）。
+    _client_send_id: Option<String>,
+    // 点击时 UI 看到的附件身份（有序）：服务端冻结为版本化媒体描述（R15 P1-09）。
+    attachments: Option<Vec<AttachmentInput>>,
+) -> Result<SendTicketIssued, String> {
+    if text
+        .as_deref()
+        .map(rclaw_store::redact::contains_pairing_code_in_chat_text)
+        .unwrap_or(false)
+    {
+        return Err(
+            "消息包含多端同步配对码，已拦截；配对码请只在「设置 → 多端同步」中使用".to_string(),
+        );
+    }
+    let slash_owner = state.slash().ok_or("agent 尚未启动")?;
+    // C2：先只读识别选择种类。Web 选择在 `session_route` 的规范化/持久化之前
+    // 就过硬门禁；付费/默认路由不受免费网页入口限制。
+    let identity = slash_owner.session_selection_identity(CHANNEL_DESKTOP, &chat_id)?;
+    if matches!(identity, rclaw_runtime::SelectionIdentity::Web { .. }) {
+        crate::c2_entry::require_entry(&webview)?;
+    }
+    // ① 路由解析：Web 选择在这里按当前目录规范化并持久化修正（该步需要厂商锁，
+    //    因此必须在厂商闸门之外完成）。
+    let route = slash_owner.session_route(CHANNEL_DESKTOP, &chat_id)?;
+    // 守卫用的是只读身份；解析出的路由若升级为 Web（守卫后切模型），不得继续签票。
+    if matches!(route, rclaw_runtime::SessionRoute::Web { .. })
+        && !matches!(identity, rclaw_runtime::SelectionIdentity::Web { .. })
+    {
+        return Err("模型已切换，消息未发送（请确认当前模型后重试）".to_string());
+    }
+    // C2：带参 `/workflow` 在 Web 上禁止（设计 v20 §4.1：展开前拒绝）。签票阶段
+    // 就拒绝，避免先签票/进入预览再在派发时失败（票据与预览都不产生持久副作用）。
+    if matches!(route, rclaw_runtime::SessionRoute::Web { .. })
+        && text.as_deref().is_some_and(|text| {
+            rclaw_runtime::turn::classify_command(text)
+                == rclaw_runtime::turn::CommandClass::WebForbidden
+        })
+    {
+        return Err(
+            "工作流命令不能在免费网页模型上运行，请切换到付费模型或去掉 /workflow".to_string(),
+        );
+    }
+    if let Some(expected) = expected.as_ref() {
+        let (provider, model) = match &route {
+            rclaw_runtime::SessionRoute::Web { model, .. } => {
+                (model.vendor().id().to_string(), model.canonical.clone())
+            }
+            rclaw_runtime::SessionRoute::Paid { config, .. } => {
+                (config.name.clone(), config.default_model.clone())
+            }
+            rclaw_runtime::SessionRoute::Default => {
+                slash_owner.live_provider_summary().unwrap_or_default()
+            }
+        };
+        if expected.provider != provider || expected.model != model {
+            return Err("模型已切换，消息未发送（请确认当前模型后重试）".to_string());
+        }
+    }
+    let session = state.session().ok_or("agent 尚未启动")?;
+    let now = chrono::Utc::now().timestamp();
+    // 服务端唯一发送身份（R19-11）：两张同文票也不可能共用同一个 send_id。
+    let issued_send_id = format!(
+        "send-{}-{}",
+        chrono::Utc::now().timestamp_millis(),
+        rand::random::<u32>()
+    );
+    let expected_revision = expected.as_ref().map(|expectation| expectation.revision);
+
+    let media = attachments
+        .as_deref()
+        .map(media_description_inputs)
+        .filter(|value| !value.is_empty());
+    let ticket = match (&route, &identity) {
+        (
+            rclaw_runtime::SessionRoute::Web {
+                model,
+                effort,
+                search,
+            },
+            rclaw_runtime::SelectionIdentity::Web { canonical, .. },
+        ) => {
+            let vendor = model.vendor();
+            let web = slash_owner.web_models().ok_or("免费网页模型未启用")?;
+            let want = canonical.clone();
+            let want_effort = effort.clone();
+            let want_search = *search;
+            let identity_frozen = identity.clone();
+            let chat = chat_id.clone();
+            let slash = slash_owner.clone();
+            let web_gate = web.clone();
+            // 票面 send_id 由服务端签发（R19-11）：闭包只捕获克隆，返回值仍用原件。
+            let ticket_send_id = issued_send_id.clone();
+            let frozen = web.with_credential_gate(
+                vendor,
+                move |snapshot| -> Result<crate::state::SendTicket, String> {
+                    // 会话变更锁：模型/档位/搜索 setter 与签票互斥。
+                    let _freeze = slash.session_mutation_guard()?;
+                    if slash.session_selection_identity_locked(CHANNEL_DESKTOP, &chat)?
+                        != identity_frozen
+                    {
+                        return Err("模型已切换，消息未发送（请确认当前模型后重试）".to_string());
+                    }
+                    let revision = slash.session_revision_of(CHANNEL_DESKTOP, &chat);
+                    if let Some(expected) = expected_revision {
+                        if expected != revision {
+                            return Err(
+                                "模型状态已更新，消息未发送（请确认当前模型后重试）".to_string()
+                            );
+                        }
+                    }
+                    let model_now = web_gate
+                        .resolve_at_fingerprint(&want, &snapshot.fingerprint)
+                        .ok_or_else(|| format!("免费模型「{want}」已不可用，请重新选择"))?;
+                    if model_now.normalize_effort(want_effort.as_deref()) != want_effort {
+                        return Err(
+                            "思考档位已更新，消息未发送（请确认当前模型后重试）".to_string()
+                        );
+                    }
+                    if want_search && !model_now.web_search {
+                        return Err(
+                            "联网搜索能力已撤销，消息未发送（请确认当前模型后重试）".to_string()
+                        );
+                    }
+                    // SQLite：会话行主键必须在同一临界区内复核。
+                    let record = session
+                        .session_row_id(CHANNEL_DESKTOP, &chat)
+                        .map_err(|e| format!("校验会话记录失败：{e}"))?;
+                    Ok(crate::state::SendTicket {
+                        chat_id: chat.clone(),
+                        record_id: record,
+                        provider: vendor.id().to_string(),
+                        model: want.clone(),
+                        revision,
+                        generation: Some(snapshot.generation),
+                        route_tag: Some(format!("web:{}:{}", vendor.id(), want)),
+                        account_fingerprint: Some(snapshot.fingerprint.clone()),
+                        send_id: Some(ticket_send_id),
+                        media: media.clone(),
+                        created_at: now,
+                    })
+                },
+            );
+            match frozen {
+                Some(result) => result?,
+                None => return Err("登录态正在变更，请稍后重试".to_string()),
+            }
+        }
+        _ => {
+            // 付费 / 默认路由：会话变更锁 → SQLite（没有厂商闸门）。
+            let _freeze = slash_owner.session_mutation_guard()?;
+            if slash_owner.session_selection_identity_locked(CHANNEL_DESKTOP, &chat_id)? != identity
+            {
+                return Err("模型已切换，消息未发送（请确认当前模型后重试）".to_string());
+            }
+            let revision = slash_owner.session_revision_of(CHANNEL_DESKTOP, &chat_id);
+            if let Some(expected) = expected_revision {
+                if expected != revision {
+                    return Err("模型状态已更新，消息未发送（请确认当前模型后重试）".to_string());
+                }
+            }
+            let record = session
+                .session_row_id(CHANNEL_DESKTOP, &chat_id)
+                .map_err(|e| format!("校验会话记录失败：{e}"))?;
+            // §4.2：Default 端点身份必须完整（provider/model/paid_route_tag 都可核对），
+            // 且三项必须从**同一份 live ProviderConfig** 派生（R15 P2-01）；任一缺失
+            // 都拒绝该消息，不允许以「未知端点」继续。
+            let (provider, model, route_tag) = match &route {
+                rclaw_runtime::SessionRoute::Paid { config, .. } => (
+                    config.name.clone(),
+                    config.default_model.clone(),
+                    Some(rclaw_runtime::SlashRegistry::paid_route_tag(config)),
+                ),
+                rclaw_runtime::SessionRoute::Web { model, .. } => (
+                    model.vendor().id().to_string(),
+                    model.canonical.clone(),
+                    None,
+                ),
+                rclaw_runtime::SessionRoute::Default => {
+                    let config = slash_owner.live_provider_config().ok_or_else(|| {
+                        "当前默认模型端点身份不完整（缺少 provider/model/端点标签），消息未发送；请选择一个明确的模型后重试"
+                            .to_string()
+                    })?;
+                    (
+                        config.name.clone(),
+                        config.default_model.clone(),
+                        Some(rclaw_runtime::SlashRegistry::paid_route_tag(&config)),
+                    )
+                }
+            };
+            crate::state::SendTicket {
+                chat_id: chat_id.clone(),
+                record_id: record,
+                provider,
+                model,
+                revision,
+                generation: None,
+                route_tag,
+                account_fingerprint: None,
+                send_id: Some(issued_send_id.clone()),
+                media: media.clone(),
+                created_at: now,
+            }
+        }
+    };
+    // 会话行身份与 UI 所见值一致才签票（锁内已复核，这里比对 UI 的期望值）。
+    if ticket.record_id != expected_record_id {
+        return Err("会话记录已变化，消息未发送".to_string());
+    }
+    let id = format!(
+        "st-{}-{}",
+        chrono::Utc::now().timestamp_millis(),
+        rand::random::<u32>()
+    );
+    if let Ok(mut guard) = state.send_tickets.lock() {
+        guard.retain(|_, ticket| now - ticket.created_at <= 600);
+        guard.insert(id.clone(), ticket);
+    }
+    Ok(SendTicketIssued {
+        ticket_id: id,
+        send_id: issued_send_id,
+    })
+}
+
+/// 发送等待（presend / 容量预约）的作用域守卫（R14-09/P2）：future 被丢弃
+/// （页面关闭/命令取消）时也必然回收待投递登记与暂存附件副本；提交成功移交后
+/// `disarm` 解除，正常路径的显式清理保持不变。
+struct PendingSendScope {
+    pending_sends: std::sync::Arc<crate::state::PendingSends>,
+    chat_id: String,
+    token: u64,
+    base: std::path::PathBuf,
+    attachments: std::sync::Arc<std::sync::Mutex<Vec<rclaw_core::ContentBlock>>>,
+    web_send_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    disarmed: bool,
+}
+
+impl Drop for PendingSendScope {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        self.pending_sends.end(&self.chat_id, self.token);
+        let refs = self
+            .attachments
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        if !refs.is_empty() {
+            cleanup_staged_attachments(&self.base, &refs);
+        }
+        // future 被丢弃 → 提交闸门未跑：Web 票据不存在（签票在闸门内），无需收尾。
+        let _ = &self.web_send_id;
+    }
+}
+
+/// §4.2 票据 lease 的 take 半段：只消费与 peek 时同一张票（send_id + created_at），
+/// 重复使用、已被别的提交取走或过期清理后重签都按失效处理。
+fn take_send_ticket(
+    state: &AppState,
+    ticket_id: &str,
+    expected: &crate::state::SendTicket,
+) -> Result<(), String> {
+    let mut guard = state
+        .send_tickets
+        .lock()
+        .map_err(|_| "发送确认已失效，请重新发送".to_string())?;
+    // 先比较身份与现时有效期，再移出原值：被替代的票不能被本次失败误删
+    // （R15 P1-03）。
+    let Some(actual) = guard.get(ticket_id) else {
+        return Err("发送确认已失效，请重新发送".to_string());
+    };
+    if actual.send_id != expected.send_id || actual.created_at != expected.created_at {
+        return Err("发送确认已失效，请重新发送".to_string());
+    }
+    if chrono::Utc::now().timestamp() - actual.created_at > 600 {
+        let expired = guard.remove(ticket_id);
+        drop(expired);
+        return Err("发送确认已失效，请重新发送".to_string());
+    }
+    guard.remove(ticket_id);
+    Ok(())
+}
+
+/// 提交事务失败时把仍有效的原票放回（仅当槽位未被别的请求占用）：
+/// lease 语义要求「未落库/未入队前不消耗」（§4.2、R15 P1-03）。
+fn restore_send_ticket(state: &AppState, ticket_id: &str, ticket: crate::state::SendTicket) {
+    if let Ok(mut guard) = state.send_tickets.lock() {
+        // 时间检查与回填在同一票锁内（R16 P1-03）。
+        if chrono::Utc::now().timestamp() - ticket.created_at > 600 {
+            return;
+        }
+        guard.entry(ticket_id.to_string()).or_insert(ticket);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn send_message(
+    webview: tauri::Webview,
     app: AppHandle,
     state: State<'_, AppState>,
     chat_id: String,
     content: String,
     expected_record_id: Option<i64>,
+    attachments: Option<Vec<AttachmentInput>>,
+    expected: Option<SendExpectation>,
+    send_ticket: Option<String>,
+    // 客户端生成的稳定发送 id（Web 票据/登录失效恢复按它配对）。
+    client_send_id: Option<String>,
 ) -> Result<(), String> {
     // typed `/cancel`（精确匹配）走同一条命令时也要撤销在途待投递（后端兜底；前端已把
     // typed `/cancel` 路由到停止入口）。`/cancellation` 之类的正文不算。
     if content.trim() == "/cancel" {
         state.pending_sends.cancel(&chat_id);
     }
+    // C2 控制命令前置分类：必须在 `PendingSends::begin`/presend/路由之前完成。
+    // 本地命令与 /compact 走控制通道（无票据、无 pending_turns、不创建 Web 发送）。
+    // 注意：begin 仍保留在最前（设计 v20 §4.1：承接 typed `/cancel` 的早到撤销），
+    // 分类只决定后续派发路径——LocalOnly/Compact 的 `route_candidate` 会被强制为
+    // None，绝不会进入 Web 提交/持久票据。
+    let command_class = rclaw_runtime::turn::classify_command(&content);
+    let guarded_turn = matches!(
+        command_class,
+        rclaw_runtime::turn::CommandClass::Ordinary
+            | rclaw_runtime::turn::CommandClass::StartsTurn
+            | rclaw_runtime::turn::CommandClass::WebForbidden
+    );
     // 用户「停止」可能早于内容入队：先登记待投递，presend 结束再复核是否已被取消
     // （否则 /cancel 会被 runtime 当成「没有正在运行的任务」，原消息随后照常发出）。
-    let token = state.pending_sends.begin(&chat_id);
+    let (token, cancel_token) = state.pending_sends.begin(&chat_id);
+    // 作用域守卫紧跟登记构造（R19-15）：之后任何等待（presend / 记录复核 / 容量
+    // 预约）期间 future 被丢弃，都会回收登记与暂存副本。
+    let base = match state.layout() {
+        Some(layout) => layout.base,
+        None => {
+            state.pending_sends.end(&chat_id, token);
+            return Err("agent 尚未启动".to_string());
+        }
+    };
+    let scope_attachments =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::<rclaw_core::ContentBlock>::new()));
+    let scope_web_send_id = std::sync::Arc::new(std::sync::Mutex::<Option<String>>::new(None));
+    let mut scope = PendingSendScope {
+        pending_sends: state.pending_sends.clone(),
+        chat_id: chat_id.clone(),
+        token,
+        base: base.clone(),
+        attachments: scope_attachments.clone(),
+        web_send_id: scope_web_send_id.clone(),
+        disarmed: false,
+    };
+    // 普通桌面提交必须带点击时签发的票据（§17.1/§18.1）；只有运行时认识的
+    // 本地控制命令（`/cancel`、`/context`…）走独立入口、不需要票。
+    if guarded_turn && send_ticket.is_none() {
+        state.pending_sends.end(&chat_id, token);
+        return Err("缺少发送凭证，请重新发送".to_string());
+    }
+    // C2：本地控制命令不受免费网页入口门禁影响；Web 选择在 presend（可能写同步）/
+    // 附件暂存/票据消费之前守卫；带参 /workflow 在展开前拒绝。
+    // 守卫时冻结一次选择种类；派发前再与解析出的路由比较，不允许「守卫时 Paid、
+    // 派发时 Web」的切换窗口（§4.2：一次读取冻结，禁止再读升级为 Web）。
+    let mut selection_was_web = false;
+    if guarded_turn {
+        selection_was_web = match state.slash() {
+            Some(slash) => match slash.session_selection_identity(CHANNEL_DESKTOP, &chat_id) {
+                Ok(identity) => {
+                    matches!(identity, rclaw_runtime::SelectionIdentity::Web { .. })
+                }
+                Err(error) => {
+                    state.pending_sends.end(&chat_id, token);
+                    return Err(error);
+                }
+            },
+            None => false,
+        };
+        if selection_was_web {
+            let denied = match command_class {
+                rclaw_runtime::turn::CommandClass::WebForbidden => Err(
+                    "工作流命令不能在免费网页模型上运行，请切换到付费模型或去掉 /workflow"
+                        .to_string(),
+                ),
+                _ => crate::c2_entry::require_entry(&webview),
+            };
+            if let Err(error) = denied {
+                state.pending_sends.end(&chat_id, token);
+                return Err(error);
+            }
+        }
+    }
     // 多端同步：这个会话在别的设备上刚写的内容先拉下来，尽量不分叉。不是每次发送都拉：
     // 同步没开或暂停、会话不参与同步、五秒内刚拉过、斜杠命令、上次访问存储失败都直接
     // 跳过；真要拉的时候最多等 `presend_pull_wait_ms`（默认 1.5 秒），到点照常发送。
@@ -800,9 +1693,608 @@ pub async fn send_message(
             return Err("会话记录已变化，消息未发送".to_string());
         }
     }
-    let result = agent::send(&app, chat_id.clone(), content).await;
+    // C2（设计 v20 §4.1 第 94/121 行，R2 P1-01）：LocalOnly/Compact 在路由解析、
+    // 票据消费与附件暂存之前分流。保存的 Web 选择、凭据缺失或目录规范化都不得
+    // 影响本地命令；控制消息不需要票据，也不消费附件。
+    if !guarded_turn {
+        if attachments.as_ref().is_some_and(|list| !list.is_empty()) {
+            state.pending_sends.end(&chat_id, token);
+            return Err("本地命令不支持附件".to_string());
+        }
+        let commit_chat = chat_id.clone();
+        let pending_sends = state.pending_sends.clone();
+        let session_for_commit = state.session();
+        // §4.3 CompactAdmission 的 entry_ok：控制命令（`/compact` 等）也必须在
+        // 提交闭包里求真实入口位（R17 P1-02）——此前固定传 false 会让有 Web
+        // 来源的手动摘要永远落回本地策略。
+        let entry_ok_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entry_ok_for_commit = entry_ok_flag.clone();
+        let webview_for_entry = webview.clone();
+        // R3 P1-10：控制命令同样要在容量允许、真正提交时复核记录身份——此前的
+        // 检查与入队之间记录可能被删除并重建（/compact、/goal clear 按键执行）。
+        let commit: Box<dyn FnOnce() -> Result<(), String> + Send> = Box::new(move || {
+            if let Some(session) = session_for_commit.as_ref() {
+                let actual = session
+                    .session_row_id(CHANNEL_DESKTOP, &commit_chat)
+                    .map_err(|error| format!("校验会话记录失败：{error}"))?;
+                if actual != expected_record_id {
+                    return Err("会话记录已变化，消息未发送".to_string());
+                }
+            }
+            entry_ok_for_commit.store(
+                crate::c2_entry::require_entry(&webview_for_entry).is_ok(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            if !pending_sends.try_commit(&commit_chat, token) {
+                return Err(crate::agent::CANCELLED_SEND.to_string());
+            }
+            Ok(())
+        });
+        let send_result = crate::agent::send_with_web_send_id(
+            &app,
+            chat_id.clone(),
+            content,
+            None,
+            Vec::new(),
+            None,
+            None,
+            expected_record_id,
+            Some(commit),
+            Some(cancel_token),
+            false,
+            expected_record_id.is_none(),
+            entry_ok_flag,
+            None,
+            None,
+        )
+        .await;
+        scope.disarmed = true;
+        state.pending_sends.end(&chat_id, token);
+        return send_result;
+    }
+    // ① 提交冻结（§18.1）：路由解析、期望校验、票据消费与身份复核在同一把会话变更锁内
+    //    完成，随后立即释放——附件落盘是文件 I/O，不能把锁跨到 I/O 上。
+    let slash_owner = state.slash();
+    // 锁序（B1）：路由解析可能读厂商状态，**必须在会话变更锁之外**完成；
+    // 锁内的分支只做只读复核（`session_selection_identity` 不取厂商锁）。
+    // 这两步失败也必须清理待投递登记（R14-09）：不能用 `?` 直接返回。
+    let route_candidate = match slash_owner.as_ref() {
+        Some(slash) => match slash.session_route("desktop", &chat_id) {
+            Ok(route) => Some(route),
+            Err(error) => {
+                state.pending_sends.end(&chat_id, token);
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+    // `/goal <目标>` 是 starts_turn：Web 路由下必须有点击时票据，否则伪造页面/
+    // 队列可直接创建 Web 发送（§4.1）。
+    if matches!(command_class, rclaw_runtime::turn::CommandClass::StartsTurn)
+        && selection_was_web
+        && send_ticket.is_none()
+    {
+        state.pending_sends.end(&chat_id, token);
+        return Err("该命令需要点击发送（缺少发送凭证），请重新发送".to_string());
+    }
+    // 守卫之后、派发之前选择可能被切走/切回：解析出的路由是 Web 而守卫时不是
+    // Web（或守卫未执行），一律按「模型已切换」中止——否则 Paid 守卫 → 切 Web →
+    // 派发会绕过免费网页入口门禁。
+    if guarded_turn
+        && !selection_was_web
+        && matches!(
+            route_candidate.as_ref(),
+            Some(rclaw_runtime::SessionRoute::Web { .. })
+        )
+    {
+        state.pending_sends.end(&chat_id, token);
+        return Err("模型已切换，消息未发送（请确认当前模型后重试）".to_string());
+    }
+    // 代际也要在会话锁外读：`web.generation` 取厂商锁，锁内取会与
+    // 「厂商锁 → 会话锁」的签票/落库形成环（B1）。
+    let generation_candidate = match route_candidate.as_ref() {
+        Some(rclaw_runtime::SessionRoute::Web { model, .. }) => slash_owner
+            .as_ref()
+            .and_then(|slash| slash.web_models())
+            .map(|web| web.generation(model.vendor())),
+        _ => None,
+    };
+    let identity_candidate = match slash_owner.as_ref() {
+        Some(slash) => match slash.session_selection_identity("desktop", &chat_id) {
+            Ok(identity) => Some(identity),
+            Err(error) => {
+                state.pending_sends.end(&chat_id, token);
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+    let submit = (|| -> Result<Option<crate::state::SendTicket>, String> {
+        let _freeze = match slash_owner.as_ref() {
+            Some(slash) => Some(slash.session_mutation_guard()?),
+            None => None,
+        };
+        // 会话锁内重验原始选择未被并发切换（不取厂商锁）。
+        if let (Some(slash), Some(identity)) = (slash_owner.as_ref(), identity_candidate.as_ref()) {
+            if slash.session_selection_identity_locked("desktop", &chat_id)? != *identity {
+                return Err("模型已切换，消息未发送（请确认当前模型后重试）".to_string());
+            }
+        }
+        // 路由在附件落盘前确定：Web 发送的附件绑定本次 send_id 与厂商（§16.5/§17.4），
+        // 非法 Web 选择在写副本之前就拒绝（不留下孤儿副本）。
+        let route = &route_candidate;
+        // §18.1：提交条件签票——UI 按下发送时所见的选择必须仍是服务端当前选择。
+        if let Some(expected) = expected.as_ref() {
+            let (provider, model) = match route.as_ref() {
+                Some(rclaw_runtime::SessionRoute::Web { model, .. }) => {
+                    (model.vendor().id().to_string(), model.canonical.clone())
+                }
+                Some(rclaw_runtime::SessionRoute::Paid { config, .. }) => {
+                    (config.name.clone(), config.default_model.clone())
+                }
+                _ => slash_owner
+                    .as_ref()
+                    .and_then(|slash| slash.live_provider_summary())
+                    .unwrap_or_default(),
+            };
+            if expected.provider != provider || expected.model != model {
+                return Err("模型已切换，消息未发送（请确认当前模型后重试）".to_string());
+            }
+            if let Some(slash) = slash_owner.as_ref() {
+                if expected.revision != slash.session_revision_of("desktop", &chat_id) {
+                    return Err("模型状态已更新，消息未发送（请确认当前模型后重试）".to_string());
+                }
+            }
+        }
+        // 点击时签发的票据：先只读 peek + 逐项复核（§4.2 票据 lease），真正
+        // take 延后到提交闭包里、落库/入队前最后一刻——校验失败不吞掉票据。
+        let mut consumed_ticket: Option<crate::state::SendTicket> = None;
+        if let Some(ticket_id) = send_ticket.as_deref() {
+            let ticket = state
+                .send_tickets
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(ticket_id).cloned());
+            let Some(ticket) = ticket else {
+                return Err("发送确认已失效，请重新发送".to_string());
+            };
+            let now = chrono::Utc::now().timestamp();
+            let current_generation = generation_candidate;
+            let same_route = match route.as_ref() {
+                Some(rclaw_runtime::SessionRoute::Web { model, .. }) => {
+                    ticket.provider == model.vendor().id() && ticket.model == model.canonical
+                }
+                Some(rclaw_runtime::SessionRoute::Paid { config, .. }) => {
+                    ticket.provider == config.name && ticket.model == config.default_model
+                }
+                Some(rclaw_runtime::SessionRoute::Default) | None => slash_owner
+                    .as_ref()
+                    .and_then(|slash| slash.live_provider_summary())
+                    .map(|(provider, model)| ticket.provider == provider && ticket.model == model)
+                    .unwrap_or(false),
+            };
+            let revision_now = slash_owner
+                .as_ref()
+                .map(|slash| slash.session_revision_of(CHANNEL_DESKTOP, &chat_id))
+                .unwrap_or_default();
+            // 端点身份也必须与点击时一致（同名同模型换 URL 不能复用原票）。
+            let current_route_tag = match route.as_ref() {
+                Some(rclaw_runtime::SessionRoute::Web { model, .. }) => {
+                    Some(format!("web:{}:{}", model.vendor().id(), model.canonical))
+                }
+                Some(rclaw_runtime::SessionRoute::Paid { config, .. }) => {
+                    Some(rclaw_runtime::SlashRegistry::paid_route_tag(config))
+                }
+                Some(rclaw_runtime::SessionRoute::Default) | None => slash_owner
+                    .as_ref()
+                    .and_then(|slash| slash.live_route_tag()),
+            };
+            if now - ticket.created_at > 600
+                || ticket.chat_id != chat_id
+                || (ticket.record_id.is_some() && ticket.record_id != expected_record_id)
+                || !same_route
+                || ticket.revision != revision_now
+                || ticket.generation != current_generation
+                || (ticket.route_tag.is_some() && ticket.route_tag != current_route_tag)
+            {
+                return Err("排队期间模型或会话已变化，消息未发送；请重新发送".to_string());
+            }
+            consumed_ticket = Some(ticket);
+        }
+        Ok(consumed_ticket)
+    })();
+    let consumed_ticket = match submit {
+        Ok(value) => value,
+        Err(error) => {
+            state.pending_sends.end(&chat_id, token);
+            return Err(error);
+        }
+    };
+    // 本地命令/`/compact`：即使会话保存着 Web 选择，也绝不进入 Web 普通发送
+    // （无 web_send_id、无 pending_turns、不创建发送副本）。/compact 的来源准入
+    // 由摘要 provider 的 has_web_origin 门单独负责。
+    let route_candidate = if guarded_turn { route_candidate } else { None };
+    let route = route_candidate;
+    let web_vendor = match route.as_ref() {
+        Some(rclaw_runtime::SessionRoute::Web { model, .. }) => {
+            Some(model.vendor().id().to_string())
+        }
+        _ => None,
+    };
+    // 结构化附件：先把源文件读成不可变副本（一次读取 + sha256 + create_new），
+    // 之后所有路径（Web/付费/排队重发）都只引用副本。
+    let client_send_id = client_send_id.and_then(|id| {
+        let trimmed = id.trim().to_string();
+        let valid = trimmed.len() >= 12
+            && trimmed.len() <= 80
+            && trimmed.starts_with("send-")
+            && trimmed
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+        valid.then_some(trimmed)
+    });
+    let staging_send_id = match web_vendor.as_deref() {
+        Some(_) => client_send_id.unwrap_or_else(|| {
+            format!(
+                "send-{}-{}",
+                chrono::Utc::now().timestamp_millis(),
+                rand::random::<u32>()
+            )
+        }),
+        None => format!(
+            "att-{}-{}",
+            chrono::Utc::now().timestamp_millis(),
+            rand::random::<u32>()
+        ),
+    };
+    // C2 配对码（R16–R19 P0）：整批校验在**任何发送副本写入之前**。正文用与配对
+    // 解析同口径（先移除全部空白）的规则；文件名用去空白/去前置边界的专用规则。
+    // 命中只回固定提示，不回显候选内容。
+    let attachment_name_hits = attachments.as_ref().is_some_and(|inputs| {
+        inputs.iter().any(|input| {
+            let name = input
+                .name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    std::path::Path::new(&input.rel_path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                })
+                .unwrap_or("");
+            rclaw_store::redact::contains_pairing_code_in_filename(name)
+        })
+    });
+    if rclaw_store::redact::contains_pairing_code_in_chat_text(&content) || attachment_name_hits {
+        state.pending_sends.end(&chat_id, token);
+        return Err(
+            "消息包含多端同步配对码，已拦截；配对码请只在「设置 → 多端同步」中使用".to_string(),
+        );
+    }
+    // ② 附件副本（锁外）：一次读取 + sha256 + create_new；之后所有路径都只引用副本。
+    let mut attachment_refs: Vec<rclaw_core::ContentBlock> = Vec::new();
+    if let Some(inputs) = attachments.as_ref() {
+        for (index, input) in inputs.iter().enumerate() {
+            match stage_attachment(
+                &base,
+                expected_record_id.unwrap_or(0),
+                &staging_send_id,
+                index,
+                web_vendor.as_deref(),
+                input,
+            ) {
+                Ok(block) => {
+                    // 实际落盘名称再查一次（客户端传入的 name 只是提示）。命中时
+                    // 清理本批已创建的副本，保证拒绝后不留任何发送副本。
+                    if let rclaw_core::ContentBlock::AttachmentRef { name, .. } = &block {
+                        if rclaw_store::redact::contains_pairing_code_in_filename(name) {
+                            // 当前副本也要清理：stage_attachment 已写入磁盘。
+                            let mut all = attachment_refs.clone();
+                            all.push(block.clone());
+                            cleanup_staged_attachments(&base, &all);
+                            state.pending_sends.end(&chat_id, token);
+                            return Err("附件文件名包含多端同步配对码，已拦截；请改名后重新选择"
+                                .to_string());
+                        }
+                    }
+                    attachment_refs.push(block.clone());
+                    if let Ok(mut staged) = scope_attachments.lock() {
+                        staged.push(block);
+                    }
+                }
+                Err(error) => {
+                    cleanup_staged_attachments(&base, &attachment_refs);
+                    state.pending_sends.end(&chat_id, token);
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    // ③ 提交闸门（§18.1 / A01）：下面的闭包在 `send_with_web_send_id` **拿到总线容量
+    //    之后、入队之前**执行，中间没有 await。锁序 vendor 闸门 → 会话变更锁 → SQLite；
+    //    闸门与锁内只做只读复核（不回调会重新取厂商锁的入口）。
+    // §4.3 CompactAdmission 的 entry_ok：由提交闭包在**实际提交边界**写入（求值在
+    // 总线容量预约之后），消费方入队前读取（R16 P1-04）。
+    let entry_ok_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pending_sends = state.pending_sends.clone();
+    let slash_for_commit = slash_owner.clone();
+    let app_for_commit = app.clone();
+    let webview_for_entry = webview.clone();
+    let entry_ok_for_commit = entry_ok_flag.clone();
+    // 总线消息上的 Web 票据 id：只有提交闸门成功（票据已落库）后它才会随消息入队。
+    // B06：带票时以**票内 send_id**为准——客户端独立改写即拒绝（防同文票借道）。
+    let web_send_id = web_vendor.as_deref().map(|_| {
+        if let Some(frozen) = consumed_ticket
+            .as_ref()
+            .and_then(|ticket| ticket.send_id.as_deref())
+        {
+            if frozen != staging_send_id {
+                return Err("发送凭证与提交身份不一致，消息未发送；请重新发送".to_string());
+            }
+        }
+        Ok(staging_send_id.clone())
+    });
+    let web_send_id = match web_send_id {
+        Some(result) => Some(result?),
+        None => None,
+    };
+    let commit: Box<dyn FnOnce() -> Result<(), String> + Send> =
+        if let Some(rclaw_runtime::SessionRoute::Web { model, .. }) = route.as_ref() {
+            let vendor = model.vendor();
+            let canonical = model.canonical.clone();
+            // 票面选择身份用**实际生效**的档位/搜索（R19-03）：运行时按目录规范化
+            // 后的值执行（无效档位回退默认、无搜索能力按关闭），签票必须同口径，
+            // 否则「KV 未写档位 + 目录有默认档位」会让重投把 null 与默认值判成漂移。
+            let (route_effort, route_search) = match route.as_ref() {
+                Some(rclaw_runtime::SessionRoute::Web { effort, search, .. }) => {
+                    (effort.clone(), *search)
+                }
+                _ => (None, false),
+            };
+            let ticket = consumed_ticket.clone();
+            let ticket_id = send_ticket.clone();
+            let chat = chat_id.clone();
+            let send_id = staging_send_id.clone();
+            let mut message = rclaw_core::Message::plain(rclaw_core::Role::User, content.clone());
+            message.content.extend(attachment_refs.iter().cloned());
+            let persist_record = ticket
+                .as_ref()
+                .map(|ticket| ticket.record_id)
+                .unwrap_or(expected_record_id);
+            let persist_require_absent = ticket
+                .as_ref()
+                .map(|ticket| ticket.record_id.is_none())
+                .unwrap_or(expected_record_id.is_none());
+            Box::new(move || {
+                let slash = slash_for_commit.clone().ok_or("agent 尚未启动")?;
+                let web = slash.web_models().ok_or("免费网页模型未启用")?;
+                let web_gate = web.clone();
+                let state = app_for_commit.state::<AppState>();
+                let gated = web.with_credential_gate(vendor, |snapshot| {
+                    // 会话变更锁：模型/档位/搜索 setter 与落库互斥。
+                    let _freeze = slash.session_mutation_guard()?;
+                    let identity =
+                        slash.session_selection_identity_locked(CHANNEL_DESKTOP, &chat)?;
+                    let canonical_now = match &identity {
+                        rclaw_runtime::SelectionIdentity::Web { canonical, .. } => {
+                            canonical.clone()
+                        }
+                        _ => String::new(),
+                    };
+                    if canonical_now != canonical {
+                        return Err("提交时模型已变化，消息未发送；请重新发送".to_string());
+                    }
+                    let revision = slash.session_revision_of(CHANNEL_DESKTOP, &chat);
+                    if let Some(ticket) = ticket.as_ref() {
+                        if ticket.provider != vendor.id()
+                            || ticket.model != canonical
+                            || ticket.revision != revision
+                            || ticket.generation != Some(snapshot.generation)
+                        {
+                            return Err(
+                                "提交时模型或登录态已变化，消息未发送；请重新发送".to_string()
+                            );
+                        }
+                    }
+                    // §8.19：点击时冻结的有序**外发字段**（name/MIME/size/SHA/顺序）
+                    // 必须与本次实际副本一致；路径不比较（源路径 vs 副本路径必然不同，
+                    // R16 P0-01）。旧票缺描述时有附件必须重新确认；确认后附件被移除
+                    // 同样要求重新确认。
+                    if let Some(lease) = ticket.as_ref() {
+                        let actual_non_empty = message.content.iter().any(|block| {
+                            matches!(block, rclaw_core::ContentBlock::AttachmentRef { .. })
+                        });
+                        match (lease.media.as_deref(), actual_non_empty) {
+                            (Some(expected), true)
+                                if !media_signature_matches(expected, &message.content) =>
+                            {
+                                return Err(
+                                "附件的名称/MIME/大小与确认时不一致，消息未发送；请重新选择后发送"
+                                    .to_string(),
+                            );
+                            }
+                            (None, true) => {
+                                return Err(
+                                    "附件缺少确认时的媒体见证，消息未发送；请重新发送并确认"
+                                        .to_string(),
+                                );
+                            }
+                            (Some(_), false) => {
+                                return Err("确认后的附件已被移除，消息未发送；请重新发送并确认"
+                                    .to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                    // 目录按闸门冻结的账号复核：模型仍在（资格门已删，仅保留存在性）。
+                    web_gate
+                        .resolve_at_fingerprint(&canonical, &snapshot.fingerprint)
+                        .ok_or_else(|| {
+                            format!(
+                                "免费模型「{}」已不可用，请重新选择",
+                                rclaw_store::redact::safe_display_text(&canonical, "未知模型")
+                            )
+                        })?;
+                    // §4.3：在提交边界（容量已取得、纯校验已过）计算入口事实。
+                    // 普通 Web 发送要求入口此刻真实成立（Ready）：Closed/Waiting 时
+                    // 必须在这里拒绝，不能只采样一个 false 继续取票/落库/入队
+                    //（R17 P1-02——删除入口后旧队列项仍能发出去就是绕过）。
+                    if let Err(error) = crate::c2_entry::require_entry(&webview_for_entry) {
+                        return Err(format!("{error}；消息未发送"));
+                    }
+                    entry_ok_for_commit.store(true, std::sync::atomic::Ordering::SeqCst);
+                    // 会话句柄在校验阶段就取好：take 之后不再有会失败的获取步骤。
+                    let session = state.session().ok_or("agent 尚未启动")?;
+                    // 取消提交点紧邻取票、位于全部纯校验之后（R16 P1-03）：取消先赢
+                    // 则完全不接管票据/持久票；过了这一点只剩「取票 + 落库 + 入队」。
+                    if !pending_sends.try_commit(&chat, token) {
+                        return Err(crate::agent::CANCELLED_SEND.to_string());
+                    }
+                    // §4.2 票据 lease：落库前最后一刻 take（必须是 peek 时的同一张票）。
+                    if let (Some(ticket_id), Some(lease)) = (ticket_id.as_deref(), ticket.as_ref())
+                    {
+                        take_send_ticket(state.inner(), ticket_id, lease)?;
+                    }
+                    let created = session
+                        .create_web_send(
+                            "desktop",
+                            &chat,
+                            &message,
+                            &rclaw_store::web_store::MessageMeta::user_chat(),
+                            &send_id,
+                            &canonical,
+                            revision,
+                            snapshot.generation,
+                            persist_record,
+                            persist_require_absent,
+                            // 闸门快照就是本次发布的账号身份：票据代际一致即同一账号，
+                            // 跨进程重启后靠它证明「还是这个人」（R14-02）。
+                            &snapshot.fingerprint,
+                            &rclaw_runtime::web_models::attachments_digest(&message.content),
+                            // 跨重启见证：正文摘要 + 凭据发布身份（A02）。
+                            &rclaw_runtime::web_models::content_digest(&message),
+                            &rclaw_runtime::web_models::credential_publish_id(
+                                vendor,
+                                &snapshot.credential,
+                            ),
+                            // 选择身份（v11，R18-06）：effort/search 与 canonical 一起冻结。
+                            &serde_json::json!({
+                                "effort": route_effort,
+                                "search": route_search,
+                            })
+                            .to_string(),
+                            chrono::Utc::now().timestamp(),
+                        )
+                        .map_err(|error| format!("保存发送失败: {error}"))
+                        .map(|_row| ());
+                    match created {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            // 事务失败时还没有持久票：仅当槽位未被替代时把原票放回，
+                            // 让用户可原样重试（§4.2 lease 回退；R15 P1-03）。
+                            if let (Some(ticket_id), Some(lease)) =
+                                (ticket_id.as_deref(), ticket.as_ref())
+                            {
+                                restore_send_ticket(state.inner(), ticket_id, lease.clone());
+                            }
+                            Err(error)
+                        }
+                    }
+                });
+                match gated {
+                    Some(result) => result,
+                    None => Err("登录态正在变更，消息未发送；请稍后重试".to_string()),
+                }
+            })
+        } else {
+            // 付费 / 默认 / 控制命令：没有持久票据，提交点只推进登记状态。
+            // 附件读取授权不在这里登记（R19-01）：运行时按持久记录判定——
+            // 只有被接受并落库的发送，其副本才属于该会话（跨会话不可见、
+            // 取消/被拒不留许可、重启后历史仍可读）。
+            let commit_chat = chat_id.clone();
+            let commit_ticket_id = send_ticket.clone();
+            let commit_lease = consumed_ticket.clone();
+            let entry_ok_for_paid = entry_ok_for_commit.clone();
+            let webview_for_paid = webview_for_entry.clone();
+            Box::new(move || {
+                entry_ok_for_paid.store(
+                    crate::c2_entry::require_entry(&webview_for_paid).is_ok(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                if !pending_sends.try_commit(&commit_chat, token) {
+                    return Err(crate::agent::CANCELLED_SEND.to_string());
+                }
+                // §4.2 票据 lease：入队前最后一刻 take（必须是 peek 时的同一张票）。
+                if let (Some(ticket_id), Some(lease)) =
+                    (commit_ticket_id.as_deref(), commit_lease.as_ref())
+                {
+                    take_send_ticket(app_for_commit.state::<AppState>().inner(), ticket_id, lease)?;
+                }
+                Ok(())
+            })
+        };
+    // 投递身份只用票据冻结的那一份（R15 P2-01）：带票时**不再**从 live 回填缺失
+    // 字段；票面标签缺失直接失败。无票入口（本地控制命令）才按当前路由生成。
+    let route_tag = if let Some(ticket) = consumed_ticket.as_ref() {
+        match ticket.route_tag.clone() {
+            Some(tag) => Some(tag),
+            None => {
+                // scope Drop 负责回收登记与暂存副本。
+                return Err("发送凭证缺少冻结路由身份，消息未发送；请重新发送".to_string());
+            }
+        }
+    } else {
+        match route.as_ref() {
+            Some(rclaw_runtime::SessionRoute::Web { model, .. }) => {
+                Some(format!("web:{}:{}", model.vendor().id(), model.canonical))
+            }
+            Some(rclaw_runtime::SessionRoute::Paid { config, .. }) => {
+                Some(rclaw_runtime::SlashRegistry::paid_route_tag(config))
+            }
+            Some(rclaw_runtime::SessionRoute::Default) | None => {
+                state.slash().and_then(|slash| slash.live_route_tag())
+            }
+        }
+    };
+    // 付费插队/延期入口要用「提交时的会话身份」复核（R7）：把票据冻结的
+    // 选择版本与会话记录一并带上。
+    let submit_revision = consumed_ticket.as_ref().map(|ticket| ticket.revision);
+    let submit_record = consumed_ticket.as_ref().and_then(|ticket| ticket.record_id);
+    // 首条消息（票据/期望都无记录）：提交时要求会话不存在（R7/B8 的缺席语义）。
+    let submit_record_absent = consumed_ticket
+        .as_ref()
+        .map(|ticket| ticket.record_id.is_none())
+        .unwrap_or(expected_record_id.is_none());
+    let send_result = crate::agent::send_with_web_send_id(
+        &app,
+        chat_id.clone(),
+        content,
+        web_send_id,
+        attachment_refs.clone(),
+        route_tag,
+        submit_revision,
+        submit_record,
+        Some(commit),
+        Some(cancel_token),
+        false,
+        submit_record_absent,
+        entry_ok_flag,
+        None,
+        None,
+    )
+    .await;
+    // 正常返回：守卫 disarm（登记/清理已由上方显式路径处理，R14-09/P2）。
+    scope.disarmed = true;
     state.pending_sends.end(&chat_id, token);
-    result
+    if send_result.is_err() {
+        // 闸门返回 Err 时**本请求**没有持久票据（签票在闸门内、成功后同步入队），
+        // 只需回收暂存副本。不得按 staging_send_id 做 pending 收口：同一张票可能
+        // 已被并发请求成功提交（赢家即将入队），输家拒绝会把赢家的票改成
+        // rejected（R15 P0-04）。持久票的收尾只属于成功创建/取得交接的所有者。
+        cleanup_staged_attachments(&base, &attachment_refs);
+    }
+    send_result
 }
 
 /// 取消指定会话的 running turn（复用 /cancel 语义：路由层立即回执）。
@@ -3996,7 +5488,7 @@ pub async fn slogans_set(
 /// 标题栏，由前端用同一文案渲染）。空标语由前端回退应用名。
 #[tauri::command]
 pub fn set_window_title(app: AppHandle, title: String) -> Result<(), String> {
-    app.get_webview_window("main")
+    app.get_webview_window(&crate::c2_entry::main_label())
         .ok_or_else(|| "主窗口不存在".to_string())?
         .set_title(&title)
         .map_err(|e| format!("设置标题失败: {e}"))
@@ -4010,7 +5502,7 @@ pub fn set_window_title(app: AppHandle, title: String) -> Result<(), String> {
 
 /// 取主窗口句柄；缺失时报错文案。
 fn main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
-    app.get_webview_window("main")
+    app.get_webview_window(&crate::c2_entry::main_label())
         .ok_or_else(|| "主窗口不存在".to_string())
 }
 
@@ -4931,25 +6423,25 @@ mod tests {
                 .is_symlink());
             // 复制要读内容：跟随后仍在工作区内的普通文件才放行。
             assert_eq!(
-                super::resolve_workspace_file_content(&base, &entry).unwrap(),
+                super::resolve_workspace_file_content(&base, &base, &entry).unwrap(),
                 base.join("media").join("a.txt")
             );
             // 指向工作区外 / 指向运行时数据库的链接：条目可删可改名，但内容不可复制。
             std::os::unix::fs::symlink("/etc/passwd", root.join("media/escape")).unwrap();
             let (base, entry) = super::resolve_workspace_entry(&root, "media/escape").unwrap();
-            assert!(super::resolve_workspace_file_content(&base, &entry).is_err());
+            assert!(super::resolve_workspace_file_content(&base, &base, &entry).is_err());
             std::fs::write(root.join("state.sqlite"), b"db").unwrap();
             std::os::unix::fs::symlink(root.join("state.sqlite"), root.join("media/dblink"))
                 .unwrap();
             let (base, entry) = super::resolve_workspace_entry(&root, "media/dblink").unwrap();
             assert_eq!(
-                super::resolve_workspace_file_content(&base, &entry).unwrap_err(),
+                super::resolve_workspace_file_content(&base, &base, &entry).unwrap_err(),
                 super::STATE_DB_PROTECTED
             );
             // 数据库本体也不可复制。
             let (base, entry) = super::resolve_workspace_entry(&root, "state.sqlite").unwrap();
             assert_eq!(
-                super::resolve_workspace_file_content(&base, &entry).unwrap_err(),
+                super::resolve_workspace_file_content(&base, &base, &entry).unwrap_err(),
                 super::STATE_DB_PROTECTED
             );
         }
@@ -5447,7 +6939,7 @@ mod tests {
         // 普通文件：搬进目标目录，暂存清空，返回 ok:<名>。
         std::fs::write(staging.join("notes.txt"), b"hello").unwrap();
         assert_eq!(
-            super::admit_pasted_file(&home, &base, true, &staging, "ok:notes.txt").unwrap(),
+            super::admit_pasted_file(&home, &base, &base, true, &staging, "ok:notes.txt").unwrap(),
             "ok:notes.txt"
         );
         assert_eq!(std::fs::read(base.join("notes.txt")).unwrap(), b"hello");
@@ -5455,7 +6947,7 @@ mod tests {
         // 同名已存在：按「名(n).扩展」递增，不覆盖。
         std::fs::write(staging.join("notes.txt"), b"second").unwrap();
         assert_eq!(
-            super::admit_pasted_file(&home, &base, true, &staging, "ok:notes.txt").unwrap(),
+            super::admit_pasted_file(&home, &base, &base, true, &staging, "ok:notes.txt").unwrap(),
             "ok:notes(1).txt"
         );
         assert_eq!(std::fs::read(base.join("notes.txt")).unwrap(), b"hello");
@@ -5463,8 +6955,15 @@ mod tests {
         // 根下的运行时数据库保留名：暂存文件删掉、拒绝，工作区根从未出现过它。
         std::fs::write(staging.join("state.sqlite-journal"), b"fake").unwrap();
         assert_eq!(
-            super::admit_pasted_file(&home, &base, true, &staging, "ok:state.sqlite-journal")
-                .unwrap_err(),
+            super::admit_pasted_file(
+                &home,
+                &base,
+                &base,
+                true,
+                &staging,
+                "ok:state.sqlite-journal"
+            )
+            .unwrap_err(),
             super::STATE_DB_PROTECTED
         );
         assert!(!staging.join("state.sqlite-journal").exists());
@@ -5474,15 +6973,24 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(staging.join("state.sqlite-journal"), b"fake").unwrap();
         assert_eq!(
-            super::admit_pasted_file(&home, &sub, false, &staging, "ok:state.sqlite-journal")
-                .unwrap(),
+            super::admit_pasted_file(
+                &home,
+                &base,
+                &sub,
+                false,
+                &staging,
+                "ok:state.sqlite-journal"
+            )
+            .unwrap(),
             "ok:state.sqlite-journal"
         );
         // 桥接返回异常 / 非法名：不碰文件系统。
-        assert!(super::admit_pasted_file(&home, &base, true, &staging, "error:x").is_err());
-        assert!(super::admit_pasted_file(&home, &base, true, &staging, "ok:").is_err());
-        assert!(super::admit_pasted_file(&home, &base, true, &staging, "ok:a/b.txt").is_err());
-        assert!(super::admit_pasted_file(&home, &base, true, &staging, "ok:..").is_err());
+        assert!(super::admit_pasted_file(&home, &base, &base, true, &staging, "error:x").is_err());
+        assert!(super::admit_pasted_file(&home, &base, &base, true, &staging, "ok:").is_err());
+        assert!(
+            super::admit_pasted_file(&home, &base, &base, true, &staging, "ok:a/b.txt").is_err()
+        );
+        assert!(super::admit_pasted_file(&home, &base, &base, true, &staging, "ok:..").is_err());
     }
 
     #[test]
@@ -6531,6 +8039,7 @@ pub struct GroupDto {
     pub id: String,
     pub name: String,
     pub members: Vec<String>,
+    pub web_members: Vec<rclaw_store::WebMember>,
     pub running: bool,
     pub created_ts: i64,
     pub lines: Vec<rclaw_store::GroupLine>,
@@ -6543,6 +8052,7 @@ impl From<rclaw_store::GroupRoom> for GroupDto {
             id: r.id,
             name: r.name,
             members: r.members,
+            web_members: r.web_members,
             running: r.running,
             created_ts: r.created_ts,
             lines: r.lines,
@@ -6649,6 +8159,7 @@ pub async fn group_create(
     state: State<'_, AppState>,
     name: String,
     members: Vec<String>,
+    web_members: Option<Vec<rclaw_store::WebMember>>,
 ) -> Result<GroupDto, String> {
     let (registry, _) = bot_components(&state)?;
     let layout = state.layout().ok_or("agent 尚未启动")?;
@@ -6667,14 +8178,56 @@ pub async fn group_create(
             break;
         }
     }
-    let room = rclaw_store::GroupRoom::new(&id, &name, members, chrono::Utc::now().timestamp())
-        .map_err(|e| e.to_string())?;
+    let mut web_members = web_members.unwrap_or_default();
+    // 免费模型成员必须在当前目录里，且档位/搜索按目录能力校验（不要求已登录）。
+    if let Some(web) = state.slash().and_then(|slash| slash.web_models()) {
+        for member in &mut web_members {
+            let entry = web.resolve(&member.model).ok_or_else(|| {
+                format!(
+                    "免费模型「{}」不在当前目录",
+                    rclaw_store::redact::safe_display_text(&member.label, "未知模型")
+                )
+            })?;
+            if let Some(effort) = member
+                .effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                if !entry.accepts_effort(effort) {
+                    return Err(format!(
+                        "{} 不支持档位 {}",
+                        rclaw_store::redact::safe_display_text(&entry.label, "未知模型"),
+                        rclaw_store::redact::safe_display_text(effort, "未知档位")
+                    ));
+                }
+            }
+            if member.search && !entry.web_search {
+                return Err(format!(
+                    "{} 未声明联网搜索能力",
+                    rclaw_store::redact::safe_display_text(&entry.label, "未知模型")
+                ));
+            }
+            member.effort = entry.normalize_effort(member.effort.as_deref());
+            member.search = member.search && entry.web_search;
+        }
+    } else if !web_members.is_empty() {
+        return Err("免费网页模型未启用".to_string());
+    }
+    let mut room = rclaw_store::GroupRoom::new_with_web(
+        &id,
+        &name,
+        members,
+        web_members,
+        chrono::Utc::now().timestamp(),
+    )
+    .map_err(|e| e.to_string())?;
     for member in &room.members {
         if registry.get(member).is_none() {
             return Err(format!("成员 {member} 不是已注册的 bot"));
         }
     }
-    store.save(&room).map_err(|e| e.to_string())?;
+    store.create(&mut room).map_err(|e| e.to_string())?;
     Ok(GroupDto::from(room))
 }
 
@@ -6703,9 +8256,28 @@ pub async fn group_history(state: State<'_, AppState>, id: String) -> Result<Gro
     Ok(GroupDto::from(room))
 }
 
+/// C2：房间名称/席位名不能带配对码——群发送/总结/预览会把它们拼进提示词，
+/// 旧记录无法自动清洗，按拒绝处理（设计 §4.1）。名称是任意文本（没有词边界保证），
+/// 用去空白、不要求前置边界的文件名口径（R6 P0-03）。
+///
+/// 旧**行**文本不在这里拒绝：它们由 `summarize_transcript`/`web_room_projected_view`
+/// 从材料中过滤（已有含码行只过滤、不阻塞整个房间）。
+fn group_room_names_have_pairing_code(room: &rclaw_store::GroupRoom) -> bool {
+    rclaw_store::redact::contains_pairing_code_in_filename(&room.name)
+        || room
+            .web_members
+            .iter()
+            .any(|member| rclaw_store::redact::contains_pairing_code_in_filename(&member.label))
+        || room
+            .members
+            .iter()
+            .any(|member| rclaw_store::redact::contains_pairing_code_in_filename(member))
+}
+
 /// 向群聊发送一条用户消息并触发一轮编排（结果经 `group` 事件推送）。
 #[tauri::command]
 pub async fn group_send(
+    webview: tauri::Webview,
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
@@ -6714,15 +8286,677 @@ pub async fn group_send(
     let (registry, router) = bot_components(&state)?;
     let layout = state.layout().ok_or("agent 尚未启动")?;
     let groups = rclaw_store::GroupStore::new(&layout.base);
+    // C2：配对码先于 `try_begin` 与用户行写入（设计 v20 §4.1）——纯付费房间同样拦：
+    // 命中会作为用户行明文落盘。房间既有材料（名称/席位名/历史行）也一并检查，
+    // 它们会进入成员与总结提示词。
+    let room = groups.get(&id).map_err(|e| e.to_string())?;
+    if rclaw_store::redact::contains_pairing_code_in_chat_text(&text)
+        || group_room_names_have_pairing_code(&room)
+    {
+        return Err(
+            "消息或房间名称包含多端同步配对码，已拦截；配对码请只在「设置 → 多端同步」中使用"
+                .to_string(),
+        );
+    }
+    // C2：只有含 Web 席位或 Web 行的房间才走免费网页入口门禁；纯付费房间不受影响。
+    let web_involved = !room.web_members.is_empty()
+        || room.lines.iter().any(|line| {
+            line.source == "web" || (line.source.is_empty() && line.who.starts_with("web:"))
+        });
+    if web_involved {
+        crate::c2_entry::require_entry(&webview)?;
+    }
+    // R8 P0-02：分类所用快照摘要随提交下传；内部受理与编排都必须消费同一版本。
+    let snapshot_digest = crate::groups::room_snapshot_digest(&room);
+    let slash = state.slash();
+    let web = slash.as_ref().and_then(|slash| slash.web_models());
     crate::groups::group_send(
         app,
         &state.group_runs,
         &registry,
         &router,
         &groups,
+        web,
+        slash,
         &id,
         &text,
+        &snapshot_digest,
     )
+}
+
+/// 更新群聊里某个免费模型成员的档位/搜索/显示名（§22.4「成员设置」）。
+#[tauri::command]
+pub async fn group_update_web_member(
+    state: State<'_, AppState>,
+    id: String,
+    model: String,
+    effort: Option<String>,
+    search: Option<bool>,
+    label: Option<String>,
+) -> Result<GroupDto, String> {
+    let layout = state.layout().ok_or("agent 尚未启动")?;
+    let store = rclaw_store::GroupStore::new(&layout.base);
+    // 与编排/总结写房间共用登记槽：有进行中的编排时拒绝（避免收尾覆盖刚保存的设置）。
+    let _guard = state
+        .group_runs
+        .try_delete_guard(&id)
+        .ok_or_else(|| "该群有进行中的编排，请等待完成后再修改成员".to_string())?;
+    let mut room = store.get(&id).map_err(|e| e.to_string())?;
+    let web = state.slash().and_then(|slash| slash.web_models());
+    if web.is_none() && !room.web_members.is_empty() {
+        return Err("免费网页模型未启用，无法修改免费模型成员".to_string());
+    }
+
+    let Some(index) = room
+        .web_members
+        .iter()
+        .position(|member| member.model == model)
+    else {
+        return Err("免费模型成员不存在".to_string());
+    };
+
+    // 档位/搜索：按当前目录校验并规范化（能力撤销时拒绝开启）。
+    let mut next_effort: Option<Option<String>> = None;
+    let mut next_search: Option<bool> = None;
+    if let Some(web) = web {
+        let entry = web.resolve(&model).ok_or_else(|| {
+            format!(
+                "模型 {} 不在当前目录",
+                rclaw_store::redact::safe_display_text(&model, "未知模型")
+            )
+        })?;
+        if let Some(effort) = effort.as_deref() {
+            next_effort = Some(entry.normalize_effort(Some(effort)));
+        }
+        if let Some(search) = search {
+            if search && !entry.web_search {
+                return Err(format!(
+                    "{} 未声明联网搜索能力",
+                    rclaw_store::redact::safe_display_text(&entry.label, "未知模型")
+                ));
+            }
+            next_search = Some(search && entry.web_search);
+        }
+    }
+    // 显示名：1..=20 字符，房内唯一（bot 名与其它 web 成员都不重复）。
+    let next_label = match label {
+        Some(label) => {
+            let label = label.trim().to_string();
+            if label.is_empty() || label.chars().count() > 20 {
+                return Err("显示名须为 1..=20 字符".to_string());
+            }
+            let lower = label.to_lowercase();
+            let duplicate = room
+                .members
+                .iter()
+                .any(|member| member.to_lowercase() == lower)
+                || room
+                    .web_members
+                    .iter()
+                    .enumerate()
+                    .any(|(i, member)| i != index && member.label.to_lowercase() == lower);
+            if duplicate {
+                return Err(format!("显示名「{label}」在房内重复"));
+            }
+            Some(label)
+        }
+        None => None,
+    };
+
+    if let Some(member) = room.web_members.get_mut(index) {
+        if let Some(effort) = next_effort {
+            member.effort = effort;
+        }
+        if let Some(search) = next_search {
+            member.search = search;
+        }
+        if let Some(label) = next_label {
+            member.label = label;
+        }
+    }
+    store.save(&mut room).map_err(|e| e.to_string())?;
+    Ok(GroupDto::from(room))
+}
+
+/// 「让某成员总结」：指定成员对房间讨论做一次总结发言（§20.4）。
+#[tauri::command]
+pub async fn group_summarize(
+    webview: tauri::Webview,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    member_id: String,
+) -> Result<(), String> {
+    let (registry, router) = bot_components(&state)?;
+    let layout = state.layout().ok_or("agent 尚未启动")?;
+    let groups = rclaw_store::GroupStore::new(&layout.base);
+    // C2：总结材料 = 房间名 + 席位名 + 过滤含码行后的全量转录；名称/席位名含码
+    // 直接拒绝，转录由 `group_summary_material` 提供。
+    // 因此按房间快照分类：含 Web 席位/Web 行的房间一律走入口门禁；纯付费房间照常。
+    // `source` 缺省时按可信 `who=web:…` 判 Web 行（设计 v20 §4.4）。
+    let room = groups.get(&id).map_err(|e| e.to_string())?;
+    // C2：总结材料含房间名、席位名与原始行文本；命中配对码直接拒绝（先于
+    // try_begin/活动记录/提示词派发）。
+    if group_room_names_have_pairing_code(&room) {
+        return Err("房间名称或席位名包含多端同步配对码，已拦截总结".to_string());
+    }
+    let web_involved = !room.web_members.is_empty()
+        || room.lines.iter().any(|line| {
+            line.source == "web" || (line.source.is_empty() && line.who.starts_with("web:"))
+        });
+    if web_involved {
+        crate::c2_entry::require_entry(&webview)?;
+    }
+    // R8 P0-02：总结材料必须来自分类时的同一份房间快照。
+    let snapshot_digest = crate::groups::room_snapshot_digest(&room);
+    let slash = state.slash();
+    let web = slash.as_ref().and_then(|slash| slash.web_models());
+    crate::groups::group_summarize(
+        app,
+        &state.group_runs,
+        &registry,
+        &router,
+        &groups,
+        web,
+        slash,
+        &id,
+        &member_id,
+        &snapshot_digest,
+    )
+    .await
+}
+
+/// 群聊外发预览（§21.4/§27.6）：绑定房间、厂商、实际投影范围与账号代际。
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupEgressPreviewDto {
+    pub preview_id: String,
+    pub vendor: String,
+    pub vendor_label: String,
+    pub messages: usize,
+    pub chars: usize,
+}
+
+#[allow(dead_code)]
+fn group_history_messages(room: &rclaw_store::GroupRoom) -> Vec<rclaw_core::Message> {
+    let latest_user_seq = room
+        .lines
+        .iter()
+        .rev()
+        .find(|line| line.who == "user")
+        .map(|line| line.seq)
+        .unwrap_or(0);
+    room.lines
+        .iter()
+        .filter(|line| {
+            line.seq != latest_user_seq && matches!(line.source.as_str(), "user" | "bot" | "web")
+        })
+        .rev()
+        .take(40)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|line| {
+            let role = if line.source == "user" {
+                rclaw_core::Role::User
+            } else {
+                rclaw_core::Role::Assistant
+            };
+            let mut message = rclaw_core::Message::plain(role, line.text.clone());
+            message.id = line.seq as i64;
+            message
+        })
+        .collect()
+}
+
+#[allow(dead_code)]
+fn group_latest_question(room: &rclaw_store::GroupRoom) -> String {
+    room.lines
+        .iter()
+        .rev()
+        .find(|line| line.who == "user")
+        .map(|line| line.text.clone())
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn group_egress_preview(
+    state: State<'_, AppState>,
+    webview: tauri::Webview,
+    proof: String,
+    id: String,
+    vendor: String,
+    purpose: Option<String>,
+    draft: Option<String>,
+    // 总结目标席位（R3 P1-02）：与确认/派发传同一个冻结 id。
+    member_id: Option<String>,
+) -> Result<GroupEgressPreviewDto, String> {
+    crate::c2_entry::require_entry(&webview)?;
+    crate::web_commands::require_proof(&webview, &proof)?;
+    let slash = state.slash().ok_or("agent 尚未启动")?;
+    let web = slash
+        .web_models()
+        .ok_or_else(|| "免费网页模型未启用".to_string())?;
+    let vendor = rclaw_llm::web::WebVendor::from_id(&vendor).ok_or("未知厂商")?;
+    let layout = state.layout().ok_or("agent 尚未启动")?;
+    let groups = rclaw_store::GroupStore::new(&layout.base);
+    let room = groups.get(&id).map_err(|e| e.to_string())?;
+    // C2：配对码先于预览写入（设计 v20 §4.1）：拟发正文与房间材料（名称/席位名/
+    // 历史行会进入提示词）。
+    if group_room_names_have_pairing_code(&room)
+        || draft
+            .as_deref()
+            .is_some_and(rclaw_store::redact::contains_pairing_code_in_chat_text)
+    {
+        return Err(
+            "消息或房间名称包含多端同步配对码，已拦截；配对码请只在「设置 → 多端同步」中使用"
+                .to_string(),
+        );
+    }
+    let summary = purpose.as_deref() == Some("summary");
+    let summary_member = if summary {
+        Some(
+            member_id
+                .clone()
+                .ok_or_else(|| "缺少总结席位".to_string())?,
+        )
+    } else {
+        None
+    };
+    let scope = if let Some(member_id) = summary_member.as_deref() {
+        format!("{id}/summary/{member_id}/{}", vendor.id())
+    } else {
+        format!("{id}/{}", vendor.id())
+    };
+    // 成员轮与总结各用实际投影：成员=房间 40 条视图；总结=完整提示词（含房间名与
+    // 目标标签，R3 P1-02）。
+    let (history, question, messages, chars) = if let Some(member_id) = summary_member.as_deref() {
+        let (lines, transcript, prompt) = crate::groups::group_summary_material(&room, member_id)?;
+        (Vec::new(), prompt, lines, transcript.chars().count())
+    } else {
+        // 确认范围必须与真实首发一致：拟发正文在发送前追加为用户行、随后被投影
+        // 排除。R6 P1-01：在房间副本上模拟这次追加（含 500 行裁剪），确认/预览
+        // 与实际派发共用同一份「追加后」视图，避免确认一份注定被裁掉的最老行。
+        let draft = draft.unwrap_or_default();
+        let draft = draft.trim().to_string();
+        if draft.is_empty() {
+            return Err("请先输入要发送的内容".to_string());
+        }
+        let Some((history, _)) = crate::groups::web_room_projected_view(&room, &draft) else {
+            return Err("房间还没有需要确认的历史".to_string());
+        };
+        let chars: usize = history
+            .iter()
+            .map(|message| {
+                message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        rclaw_core::ContentBlock::Text { text } => Some(text.chars().count()),
+                        _ => None,
+                    })
+                    .sum::<usize>()
+            })
+            .sum();
+        let count = history.len();
+        // r8-P2/r10-P2：展示计数按**各席真实投影**——current 用该席的真实指令
+        // （房间名 + @标签 + 群聊规则，与派发一致），预算用该席模型；确认是
+        // 外发同意书，展示各席范围的**最大值**（上界，覆盖任何一席的实际
+        // 外发）。确认摘要链仍按完整房间视图（与派发核对一致），此处只影响
+        // 展示。
+        let mut max_count: Option<usize> = None;
+        let mut max_chars: Option<usize> = None;
+        let mut seats_seen = 0usize;
+        for member in room.web_members.iter().filter(|m| m.vendor == vendor.id()) {
+            seats_seen += 1;
+            let Some(model) = web.resolve(&member.model) else {
+                continue;
+            };
+            let seat_current = rclaw_core::Message::plain(
+                rclaw_core::Role::User,
+                crate::groups::web_member_current_text(&room.name, &member.label, &draft),
+            );
+            let projected =
+                rclaw_llm::web::projection::project(rclaw_llm::web::projection::WebChatInput {
+                    reference: &[],
+                    history: &history,
+                    current: &seat_current,
+                    media: &[],
+                    max_input_tokens: model
+                        .context_length
+                        .saturating_sub(model.max_tokens as usize)
+                        .saturating_sub(512),
+                    max_prompt_chars: rclaw_llm::web::projection::vendor_prompt_char_cap(vendor),
+                });
+            match projected {
+                Ok(prompt) => {
+                    max_count = Some(max_count.unwrap_or(0).max(prompt.history.len()));
+                    max_chars = Some(
+                        max_chars
+                            .unwrap_or(0)
+                            .max(prompt.plain_text().chars().count()),
+                    );
+                }
+                // 任一席位投影失败（超限）：该席发不了——给具体原因，
+                // 不再回退展示原始条数（那会「预览两条、实发一条」）。
+                Err(error) => return Err(format!("无法计算外发范围：{error}；请精简讨论后重试")),
+            }
+        }
+        match (max_count, max_chars) {
+            (Some(c), Some(ch)) => (history, draft, c, ch),
+            // 有席位但全部形成不了投影（模型下架等）→ 明确原因，不回退展示
+            // 原始条数（r9-P2）。
+            _ if seats_seen > 0 => {
+                return Err(
+                    "该厂商的席位无法形成可发送的投影（模型缺失或超出输入上限），请检查席位模型"
+                        .to_string(),
+                );
+            }
+            // 无席位（确认流程要求席位存在，理论不可达）→ 原计数。
+            _ => (history, draft, count, chars),
+        }
+    };
+    let history_digest = rclaw_llm::web::web_history_digest(&history);
+    // 拟发正文的摘要：确认与派发绑定的就是这段字节。
+    let question_digest = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(question.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    // 每席投影（R6）：同一厂商可能有多席，群聊规则里带各自 @label，摘要逐席冻结。
+    let seats: Vec<(String, String)> = if summary {
+        Vec::new()
+    } else {
+        room.web_members
+            .iter()
+            .filter(|member| member.vendor == vendor.id())
+            .map(|member| {
+                (
+                    member.member_id(),
+                    rclaw_llm::web::web_payload_digest(
+                        &history_digest,
+                        &crate::groups::web_member_current_text(
+                            &room.name,
+                            &member.label,
+                            &question,
+                        ),
+                        &[],
+                    ),
+                )
+            })
+            .collect()
+    };
+    // 拟发正文将占用的行序号（群聊内不可复用，确认与派发都钉这一个）。
+    let next_seq = if summary {
+        None
+    } else {
+        Some(room.next_seq as i64)
+    };
+    let payload = rclaw_llm::web::web_payload_digest(&history_digest, &question, &[]);
+    let fingerprint = web.account_fingerprint(vendor).unwrap_or_default();
+    if fingerprint.is_empty() {
+        // 空指纹无法证明「还是同一个人」：历史外发不得建立在未知身份上（R17-03）。
+        return Err(format!(
+            "{} 的账号身份无法确认，请重新登录后再试",
+            vendor.label()
+        ));
+    }
+    let generation = web.generation(vendor);
+    let preview_id = format!(
+        "gp-{}-{}",
+        chrono::Utc::now().timestamp_millis(),
+        rand::random::<u32>()
+    );
+    slash
+        .set_egress_preview(
+            "group",
+            &scope,
+            &serde_json::json!({
+                "preview_id": preview_id,
+                "vendor": vendor.id(),
+                "fingerprint": fingerprint,
+                "generation": generation,
+                "history_digest": history_digest,
+                "history_len": history.len(),
+                "history_seq": history
+                    .iter()
+                    .map(|message| message.id)
+                    .collect::<Vec<_>>(),
+                "question_seq": next_seq,
+                "draft_digest": question_digest,
+                "seats": seats.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+                "payload_digest": payload,
+                "member_id": summary_member.clone().unwrap_or_default(),
+                "created_at": chrono::Utc::now().timestamp(),
+            }),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(GroupEgressPreviewDto {
+        preview_id,
+        vendor: vendor.id().to_string(),
+        vendor_label: vendor.label().to_string(),
+        messages,
+        chars,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+/// 确认向某厂商发送房间历史（首次派发 web 成员前的一次性确认）。
+#[tauri::command]
+pub async fn group_confirm_web_egress(
+    state: State<'_, AppState>,
+    webview: tauri::Webview,
+    proof: String,
+    id: String,
+    vendor: String,
+    preview_id: String,
+    purpose: Option<String>,
+    draft: Option<String>,
+    // 总结目标席位（R3 P1-02）：必须与预览时同一个冻结 id。
+    member_id: Option<String>,
+) -> Result<(), String> {
+    crate::c2_entry::require_entry(&webview)?;
+    crate::web_commands::require_proof(&webview, &proof)?;
+    let slash = state.slash().ok_or("agent 尚未启动")?;
+    let web = slash
+        .web_models()
+        .ok_or_else(|| "免费网页模型未启用".to_string())?;
+    let vendor = rclaw_llm::web::WebVendor::from_id(&vendor).ok_or("未知厂商")?;
+    let summary = purpose.as_deref() == Some("summary");
+    let summary_member = if summary {
+        Some(
+            member_id
+                .clone()
+                .ok_or_else(|| "缺少总结席位".to_string())?,
+        )
+    } else {
+        None
+    };
+    let scope = if let Some(member_id) = summary_member.as_deref() {
+        format!("{id}/summary/{member_id}/{}", vendor.id())
+    } else {
+        format!("{id}/{}", vendor.id())
+    };
+    // C2：确认（消费预览）之前先检查实际正文与房间材料（设计 v20 §4.1）。放在
+    // `take_egress_preview` 之前，命中时预览仍可重新确认，且零外发绑定写入。
+    let layout = state.layout().ok_or("agent 尚未启动")?;
+    let groups = rclaw_store::GroupStore::new(&layout.base);
+    let room = groups.get(&id).map_err(|e| e.to_string())?;
+    if group_room_names_have_pairing_code(&room)
+        || draft
+            .as_deref()
+            .is_some_and(rclaw_store::redact::contains_pairing_code_in_chat_text)
+    {
+        return Err(
+            "消息或房间名称包含多端同步配对码，已拦截；配对码请只在「设置 → 多端同步」中使用"
+                .to_string(),
+        );
+    }
+    let Some(preview) = slash.take_egress_preview("group", &scope, &preview_id) else {
+        return Err("房间外发预览已失效，请重新确认".to_string());
+    };
+    if preview.get("preview_id").and_then(|value| value.as_str()) != Some(preview_id.as_str()) {
+        return Err("房间外发预览不匹配，请重新确认".to_string());
+    }
+    let created_at = preview
+        .get("created_at")
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0);
+    if chrono::Utc::now().timestamp() - created_at > 600 {
+        return Err("房间外发预览已过期，请重新确认".to_string());
+    }
+    let draft = draft.unwrap_or_default();
+    let draft = draft.trim().to_string();
+    let (history, question) = if let Some(member_id) = summary_member.as_deref() {
+        // 与预览/派发同一份完整提示词（房间名 + 目标标签 + 转录）。
+        let (_, _, prompt) = crate::groups::group_summary_material(&room, member_id)?;
+        (Vec::new(), prompt)
+    } else {
+        if draft.is_empty() {
+            return Err("请先输入要发送的内容".to_string());
+        }
+        (
+            // R6 P1-01：与预览同一份「模拟追加后」视图。
+            crate::groups::web_room_projected_view(&room, &draft)
+                .map(|(history, _)| history)
+                .ok_or_else(|| "房间还没有需要确认的历史".to_string())?,
+            draft,
+        )
+    };
+    let history_digest = rclaw_llm::web::web_history_digest(&history);
+    let payload = rclaw_llm::web::web_payload_digest(&history_digest, &question, &[]);
+    let draft_digest = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(question.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    // 每席投影必须与预览时逐席一致（成员被增删/换模型都意味着重新确认）。
+    let seats: Vec<(String, String)> = if summary {
+        Vec::new()
+    } else {
+        room.web_members
+            .iter()
+            .filter(|member| member.vendor == vendor.id())
+            .map(|member| {
+                (
+                    member.member_id(),
+                    rclaw_llm::web::web_payload_digest(
+                        &history_digest,
+                        &crate::groups::web_member_current_text(
+                            &room.name,
+                            &member.label,
+                            &question,
+                        ),
+                        &[],
+                    ),
+                )
+            })
+            .collect()
+    };
+    let seats_bound: Option<std::collections::BTreeMap<String, String>> = preview
+        .get("seats")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    // 账号/代际/发布身份取同一份快照（R19-03）：确认写入发布身份，跨重启
+    // 接管历史授权时用它证明仍是同一份持久凭据。
+    let Some((credential_snapshot, generation)) = web.credential_snapshot(vendor) else {
+        return Err("登录态已变化，请重新确认".to_string());
+    };
+    let fingerprint = rclaw_llm::web::catalog::account_fingerprint(vendor, &credential_snapshot);
+    if fingerprint.is_empty() {
+        return Err(format!(
+            "{} 的账号身份无法确认，请重新登录后再试",
+            vendor.label()
+        ));
+    }
+    let publish_id = rclaw_runtime::web_models::credential_publish_id(vendor, &credential_snapshot);
+    let same = |field: &str, expected: &str| {
+        preview
+            .get(field)
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            == expected
+    };
+    let next_seq = if summary {
+        None
+    } else {
+        Some(room.next_seq as i64)
+    };
+    let order_ok = summary
+        || (preview.get("question_seq").and_then(|value| value.as_i64()) == next_seq
+            && preview.get("draft_digest").and_then(|value| value.as_str())
+                == Some(draft_digest.as_str()));
+    let seats_ok = summary || seats_bound.as_ref() == Some(&seats.iter().cloned().collect());
+    let member_ok = summary_member
+        .as_deref()
+        .map(|member_id| same("member_id", member_id))
+        .unwrap_or(true);
+    if !same("vendor", vendor.id())
+        || !same("fingerprint", &fingerprint)
+        || !same("history_digest", &history_digest)
+        || !same("payload_digest", &payload)
+        || preview.get("generation").and_then(|value| value.as_u64()) != Some(generation)
+        || !order_ok
+        || !seats_ok
+        || !member_ok
+    {
+        return Err("预览后房间内容或账号已变化，请重新确认".to_string());
+    }
+    // 绑定键：成员={room}，总结={room}/summary/{member_id}（confirm 内部再拼 vendor）。
+    // 目标席位进入键：同厂商的另一个席位不能共用这次确认（R3 P1-02）。
+    let binding_scope = if summary {
+        format!(
+            "{id}/summary/{}",
+            summary_member.as_deref().unwrap_or_default()
+        )
+    } else {
+        id.clone()
+    };
+    // 绑定写入走**同一厂商闸门**（R20-03）：确认与入轮/派发共享代际，
+    // 期间换号/轮换/进屏障即拒绝（不留下与入轮快照不一致的绑定）。
+    let write = web.commit_with(vendor, generation, || {
+        slash.confirm_web_egress_full(
+            "group",
+            &binding_scope,
+            vendor,
+            &preview_id,
+            &fingerprint,
+            generation,
+            &history_digest,
+            history.len(),
+            &payload,
+            // 群聊的确认暂不共享「单轮投影摘要」（R6 单独处理）；空串表示未绑定。
+            "",
+            preview
+                .get("history_seq")
+                .and_then(|value| value.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_i64())
+                        .collect::<Vec<_>>()
+                })
+                .as_deref(),
+            next_seq,
+            &draft_digest,
+            Some(seats.as_slice()),
+            // 群聊按席位/序号/正文绑定，不按票据 send_id（B06 单聊语义）。
+            "",
+            &publish_id,
+            // 总结席位：同一个厂商的另一个席位不能共用这次确认（R3 P1-02）。
+            summary_member.as_deref().unwrap_or(""),
+            // 群聊席位没有单聊预览的会话行身份。
+            None,
+        )
+    });
+    match write {
+        Some(result) => result?,
+        None => return Err("登录态已变化，请重新确认".to_string()),
+    }
+    Ok(())
 }
 
 /// 取消进行中的群聊编排：置取消令牌（轮间检查）+ 向正在执行的成员轮会话
@@ -6734,9 +8968,9 @@ pub async fn group_cancel(
     id: String,
 ) -> Result<(), String> {
     let cancelled = state.group_runs.cancel(&id);
-    if let Some(chat) = state.group_runs.current_chat(&id) {
-        let _ = crate::agent::send(&app, chat, "/cancel".to_string()).await;
-    }
+    // 取消只由编排器下发一次静默控制帧（成员轮 timeout/取消路径），
+    // 这里不再额外投递用户 `/cancel`（避免重复取消与用户命令回执）。
+    let _ = &app;
     if cancelled {
         Ok(())
     } else {
@@ -6815,6 +9049,7 @@ fn read_memory_preview(key: &str) -> Option<(Vec<u8>, &'static str)> {
 /// 带会话上下文的媒体读取：给了 `chat_id`/`blob` 就按对象核对一下这个文件——内联卡
 /// 与画廊都是按路径读的，清单核对过之后文件仍可能被别的程序改写，读之前再对它一次。
 /// 没有登记、读不出密钥时核不了，按老行为继续。
+#[cfg_attr(target_os = "android", allow(dead_code))]
 async fn check_media_read(
     state: &AppState,
     chat_id: Option<String>,
@@ -6871,6 +9106,7 @@ async fn check_media_read_cached(
     }
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 async fn verify_media_read(
     state: &AppState,
     chat_id: Option<String>,
@@ -7609,6 +9845,7 @@ static BROWSER_TRANSPORT: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 /// 取（或首次创建）桌面浏览器 transport——命令层与 agent 装配共用唯一实例。
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub fn browser_transport_or_init(
     screenshot_dir: impl Into<std::path::PathBuf>,
 ) -> std::sync::Arc<rclaw_tools::cdp_browser::HeadlessChromiumTransport> {
@@ -7958,6 +10195,7 @@ fn prune_cache_dir(dir: &std::path::Path, keep: usize) {
     }
 }
 
+#[cfg_attr(target_os = "android", allow(clippy::needless_return))]
 /// 转发工作区媒体到其它应用（安卓系统分享面板：微信/QQ / 保存到文件等）。
 #[tauri::command]
 pub async fn share_media(
@@ -8362,6 +10600,13 @@ const STATE_DB_NAMES: &[&str] = &[
     "state.sqlite-wal",
     "state.sqlite-shm",
     "state.sqlite-journal",
+    // C2 清扫锁与迁移结果（§8.15，R16 P1-08）：与数据库同等保护。
+    "state.sqlite.lock",
+    "state.migration.json",
+    // APK 首迁见证（R17 P1-09）：与库同等保护，面板/文件工具不得覆盖伪造。
+    "state.apk_install.json",
+    // 升级交接（R21 P0-01）：与迁移结果同等保护。
+    "state.migration.handoff.json",
 ];
 
 /// 条目名是否是运行时数据库保留名。Windows 另剥掉 Win32 会静默丢弃的尾随点/空格
@@ -8382,11 +10627,53 @@ fn is_state_db_name(name: &str) -> bool {
 /// 按真实路径判断而不是入参字面——`./state.sqlite`、尾随点等拼写差异不影响结论。
 /// 叶子未 canonicalize 的调用方（删除 / 重命名）要用 [`is_state_db_target`]。
 fn is_state_db_entry(base: &std::path::Path, canonical: &std::path::Path) -> bool {
-    canonical.parent() == Some(base)
+    // 房间目录与祖先先判：`<base>/bots` 的父级就是 base，若先走根级保留名分支
+    // 会提前返回 false（R19 P1-06）。
+    if is_room_state_target(base, canonical) {
+        return true;
+    }
+    canonical
+        .parent()
+        .is_some_and(|parent| same_path_key(parent, base))
         && canonical
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(is_state_db_name)
+}
+
+/// 运行时真实数据根（GroupStore / 运行时库 / 迁移结果所在）：已装配布局时取
+/// `layout.base`（APK 可以为 filesDir/agent 的自定义子根），否则退回默认
+/// `home/agent`（R20 P1-06）。面板根管**访问范围**，这个根管**保留对象**。
+fn runtime_base(state: &AppState) -> std::path::PathBuf {
+    let base = state
+        .layout()
+        .map(|layout| layout.base)
+        // GUI 尚未采用共享 runtime 时，用装配期登记的进程级真实根（R21 P1-06）。
+        .or_else(rclaw_cli::bootstrap::runtime_base_hint)
+        .unwrap_or_else(|| state.home.join("agent"));
+    std::fs::canonicalize(&base).unwrap_or(base)
+}
+
+/// 与 [`runtime_base`] 同口径的默认值（测试 / 无布局路径）。
+#[cfg(test)]
+fn default_runtime_base(home: &std::path::Path) -> std::path::PathBuf {
+    let base = home.join("agent");
+    std::fs::canonicalize(&base).unwrap_or(base)
+}
+
+/// 群房间状态（`<base>/bots/groups/<id>.json`）及其祖先目录/别名落点。
+/// 受 GroupStore 的版本/实例 CAS 保护：删除/改名祖先会递归移除房间，
+/// 改写 JSON 会绕过共享临界区（R19 P1-06）。
+fn is_room_state_target(base: &std::path::Path, entry: &std::path::Path) -> bool {
+    let rooms = base.join("bots").join("groups");
+    let matches = |path: &std::path::Path| {
+        // 路径组件按平台口径可比（Windows 大小写折叠 + verbatim 归一，R20 P1-06）：
+        // 真实房间目录保留其它大小写拼写时不能与硬编码小写目录错配。
+        // 房间目录本身、其整个子树（与文件工具一致），以及作为祖先的路径。
+        path_key_starts_with(path, &rooms)
+            || (!same_path_key(path, base) && path_key_starts_with(&rooms, path))
+    };
+    matches(entry) || entry.canonicalize().is_ok_and(|real| matches(&real))
 }
 
 /// 叶子【未跟随】解析出的条目是否落在运行时数据库文件上：先按条目自己的名字判，再按
@@ -8590,12 +10877,29 @@ pub async fn workspace_list(
     path: String,
 ) -> Result<Vec<WorkspaceEntryDto>, String> {
     let home = state.home.clone();
+    let runtime_base = runtime_base(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let dir = resolve_workspace_dir(&home.join("agent"), &path)?;
+        // 房间目录内部不在面板里浏览（房间 JSON 只能经 GroupStore 访问，
+        // R21 P1-06）。
+        let rooms = runtime_base.join("bots").join("groups");
+        if path_key_starts_with(&dir, &rooms) {
+            return Err("群聊房间数据目录不能在文件面板里浏览".into());
+        }
+        // 根目录的运行时保留对象（库/锁/迁移结果/APK 见证）不出现在面板里：
+        // 面板不展示也就无从打开、编辑或保存它们（R17 P1-08）。
+        let root = home
+            .join("agent")
+            .canonicalize()
+            .unwrap_or_else(|_| home.join("agent"));
         let mut out = Vec::new();
         for entry in std::fs::read_dir(&dir).map_err(|e| format!("读取目录失败: {e}"))? {
             let entry = entry.map_err(|e| format!("读取目录项失败: {e}"))?;
             let name = entry.file_name().to_string_lossy().to_string();
+            // 面板根与运行时根下的保留对象都不展示（R20 P1-06：APK 自定义子根）。
+            if (dir == root || same_path_key(&dir, &runtime_base)) && is_state_db_name(&name) {
+                continue;
+            }
             let meta = entry.metadata().ok();
             let modified_ms = meta
                 .as_ref()
@@ -8674,6 +10978,7 @@ fn is_workspace_editable_text(name: &str) -> bool {
 #[tauri::command]
 pub async fn workspace_read(state: State<'_, AppState>, path: String) -> Result<String, String> {
     let home = state.home.clone();
+    let runtime_base = runtime_base(&state);
     tauri::async_runtime::spawn_blocking(move || {
         validate_workspace_rel_path(&path).map_err(|_| "非法文件路径".to_string())?;
         let root = home.join("agent");
@@ -8692,6 +10997,14 @@ pub async fn workspace_read(state: State<'_, AppState>, path: String) -> Result<
             .map_err(|e| format!("文件不存在: {e}"))?;
         if !canonical.starts_with(&base) {
             return Err("文件越出工作区".into());
+        }
+        // 运行时保留对象（库/锁/迁移结果/APK 见证）禁止经面板读取：句柄级内容
+        // 读取同样要过这条判断（R17 P1-08）。
+        if is_state_db_target(&runtime_base, &canonical) {
+            return Err("运行时状态文件不能通过文件面板读取".into());
+        }
+        if is_room_state_target(&runtime_base, &canonical) {
+            return Err("群聊房间数据不能通过文件面板读取".into());
         }
         let name = canonical
             .file_name()
@@ -8728,6 +11041,7 @@ pub async fn workspace_write(
     content: String,
 ) -> Result<(), String> {
     let home = state.home.clone();
+    let runtime_base = runtime_base(&state);
     tauri::async_runtime::spawn_blocking(move || {
         validate_workspace_rel_path(&path).map_err(|_| "非法文件路径".to_string())?;
         let root = home.join("agent");
@@ -8752,6 +11066,14 @@ pub async fn workspace_write(
             if !canonical_parent.starts_with(&base) {
                 return Err("目标目录越出工作区".into());
             }
+        }
+        // 保留对象在**截断之前**拒绝（R17 P1-08）：面板保存一次就能毁掉下次
+        // 启动依赖的 marker / 锁。
+        if is_state_db_target(&runtime_base, &target) {
+            return Err("运行时状态文件不能通过文件面板保存".into());
+        }
+        if is_room_state_target(&runtime_base, &target) {
+            return Err("群聊房间数据不能通过文件面板保存".into());
         }
         let name = target
             .file_name()
@@ -8779,6 +11101,32 @@ pub async fn workspace_write(
         // 核对通过才截断、写入。
         let mut file =
             open_for_write_nofollow(&target, false).map_err(|e| format!("保存失败: {e}"))?;
+        // 截断前按**持有句柄**再核一次实际目标（R18/R19 P1-08）：检查与打开之间
+        // 被换成别名路径（8.3 短名 / 大小写变体 / 指向保留对象的链接）也拦得住。
+        match handle_path(&file) {
+            Some(real) => {
+                // 句柄落点带 verbatim/UNC 前缀时按 path_key 同口径规范化后再比。
+                let real = normalize_handle_path(real);
+                // 打开前的父目录检查挡不住「打开后名字对应关系已变」：截断前按
+                // **句柄落点**复核工作区边界与保留对象（R20 P1-08）。
+                if !path_key_starts_with(&real, &base) {
+                    return Err("目标越出工作区".into());
+                }
+                if is_state_db_target(&runtime_base, &real) {
+                    return Err("运行时状态文件不能通过文件面板保存".into());
+                }
+                if is_room_state_target(&runtime_base, &real) {
+                    return Err("群聊房间数据不能通过文件面板保存".into());
+                }
+            }
+            None => {
+                // 支持句柄查询的平台（Windows / Linux / Android）上，拿不到句柄
+                // 落点就不能证明要截断的是哪个对象——拒绝写入（R19 P1-08）。
+                if cfg!(any(windows, target_os = "linux", target_os = "android")) {
+                    return Err("无法核对写入目标的真实落点，已拒绝保存".into());
+                }
+            }
+        }
         file.set_len(0)
             .and_then(|()| std::io::Write::write_all(&mut file, content.as_bytes()))
             .map_err(|e| format!("保存失败: {e}"))?;
@@ -8848,13 +11196,18 @@ fn remove_symlink(entry: &std::path::Path) -> std::io::Result<()> {
 /// 运行时数据库（`copyme -> state.sqlite` 这类链接名字无害、内容却是正在写的库）。
 fn resolve_workspace_file_content(
     base: &std::path::Path,
+    runtime_base: &std::path::Path,
     entry: &std::path::Path,
 ) -> Result<std::path::PathBuf, String> {
     let target = entry.canonicalize().map_err(|e| format!("不存在: {e}"))?;
     if !target.starts_with(base) {
         return Err("链接指向工作区外，拒绝复制".into());
     }
-    if is_state_db_entry(base, entry) || is_state_db_entry(base, &target) {
+    // 保留对象按**实际运行根**判（R20 P1-06）：源 / 解析后的真实落点都要查。
+    if is_room_state_target(runtime_base, entry) || is_room_state_target(runtime_base, &target) {
+        return Err("群聊房间数据不能通过文件面板复制".into());
+    }
+    if is_state_db_entry(runtime_base, entry) || is_state_db_entry(runtime_base, &target) {
         return Err(STATE_DB_PROTECTED.into());
     }
     let meta = target
@@ -8873,9 +11226,12 @@ pub async fn workspace_copy_file(
     path: String,
 ) -> Result<String, String> {
     let home = state.home.clone();
-    tauri::async_runtime::spawn_blocking(move || copy_workspace_file(&home, &path))
-        .await
-        .map_err(|e| format!("复制任务失败: {e}"))?
+    let runtime_base = runtime_base(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        copy_workspace_file_with_runtime(&home, &runtime_base, &path)
+    })
+    .await
+    .map_err(|e| format!("复制任务失败: {e}"))?
 }
 
 /// 在 `dir` 下找一个尚不存在的副本名并把 `write` 的内容写进去（最多 999 个候选）。
@@ -8923,7 +11279,16 @@ fn write_fresh_file(
 }
 
 /// [`workspace_copy_file`] 的核心（与 Tauri 状态解耦便于测试）：返回相对工作区根的副本路径。
+#[cfg(test)]
 fn copy_workspace_file(home: &std::path::Path, path: &str) -> Result<String, String> {
+    copy_workspace_file_with_runtime(home, &default_runtime_base(home), path)
+}
+
+fn copy_workspace_file_with_runtime(
+    home: &std::path::Path,
+    runtime_base: &std::path::Path,
+    path: &str,
+) -> Result<String, String> {
     let root = home.join("agent");
     // 主配置虚拟条目：复制为 agent 根下的真实副本（改动主配置前的手动备份路径）。
     if is_config_virtual(&root, path) {
@@ -8950,7 +11315,7 @@ fn copy_workspace_file(home: &std::path::Path, path: &str) -> Result<String, Str
     }
     let (base, entry) = resolve_workspace_entry(&root, path)?;
     // 副本放在条目所在目录、以条目名命名；内容取跟随链接后的真实文件（已校验落点与保留名）。
-    let source = resolve_workspace_file_content(&base, &entry)?;
+    let source = resolve_workspace_file_content(&base, runtime_base, &entry)?;
     let src_name = entry
         .file_name()
         .and_then(|n| n.to_str())
@@ -8960,6 +11325,10 @@ fn copy_workspace_file(home: &std::path::Path, path: &str) -> Result<String, Str
         None => (src_name, None),
     };
     let parent = entry.parent().ok_or("父目录不可解析")?;
+    // 落点目录本身也不能是房间数据（groups 下的非 .json 文件同样属于房间子树）。
+    if is_room_state_target(runtime_base, parent) {
+        return Err("群聊房间数据目录不能作为复制落点".into());
+    }
     // 副本名一定含「-副本」，不可能撞上根目录保留名（state.sqlite*），无需再核。
     let candidate_name = |n: u32| match (n, ext) {
         (1, Some(e)) => format!("{stem}-副本.{e}"),
@@ -8983,18 +11352,28 @@ fn copy_workspace_file(home: &std::path::Path, path: &str) -> Result<String, Str
 #[tauri::command]
 pub async fn workspace_delete(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let home = state.home.clone();
+    let runtime_base = runtime_base(&state);
     tauri::async_runtime::spawn_blocking(move || {
         if is_config_virtual(&home.join("agent"), &path) {
             return Err("主配置 rclaw.toml 是虚拟条目，不能删除（可清空内容或复制副本）".into());
         }
-        delete_workspace_entry(&home, &path)
+        delete_workspace_entry_with_runtime(&home, &runtime_base, &path)
     })
     .await
     .map_err(|e| format!("删除任务失败: {e}"))?
 }
 
 /// [`workspace_delete`] 的核心（与 Tauri 状态解耦便于测试）。
+#[cfg(test)]
 fn delete_workspace_entry(home: &std::path::Path, path: &str) -> Result<(), String> {
+    delete_workspace_entry_with_runtime(home, &default_runtime_base(home), path)
+}
+
+fn delete_workspace_entry_with_runtime(
+    home: &std::path::Path,
+    runtime_base: &std::path::Path,
+    path: &str,
+) -> Result<(), String> {
     let (base, entry) = resolve_workspace_entry(&home.join("agent"), path)?;
     // 路径校验已保证非空且全是普通分量，解析不到根本身；留作兜底。
     if entry == base {
@@ -9002,11 +11381,28 @@ fn delete_workspace_entry(home: &std::path::Path, path: &str) -> Result<(), Stri
     }
     // 叶子不跟随链接：删的是链接本身，不是它指向的目录 / 文件。
     let meta = std::fs::symlink_metadata(&entry).map_err(|e| format!("读取信息失败: {e}"))?;
+    // 运行根本身及其祖先：删目录会递归带走库、锁、房间与迁移结果
+    //（R21 P1-06：正式根可能是面板下的自定义子目录）。叶子不是符号链接时还要
+    // 按**真实落点**判（R22 P1-06：Windows 8.3 短名 `AGENT~1` 是合法分量）。
+    let real_entry = if meta.file_type().is_symlink() {
+        None
+    } else {
+        entry.canonicalize().ok()
+    };
+    let protects_runtime = |path: &std::path::Path| {
+        same_path_key(path, runtime_base) || path_key_starts_with(runtime_base, path)
+    };
+    if protects_runtime(&entry) || real_entry.as_deref().is_some_and(protects_runtime) {
+        return Err("运行时数据目录不能在文件面板里删除".into());
+    }
     // 运行时数据库守卫只拦库文件本身与叫保留名的链接：一个叫 `state.sqlite-journal/` 的
     // 【真实目录】不可能是库文件，却会让 SQLite 下次打开失败——安卓上文件面板是应用私有
     // 目录唯一的文件管理器，不放行它用户就只剩清空应用数据一条路。
     // 字面之外还按真实落点判（Windows 8.3 短名 `STATE~1.SQL`、指向库文件的链接）。
-    if !meta.is_dir() && is_state_db_target(&base, &entry) {
+    if is_room_state_target(runtime_base, &entry) {
+        return Err("群聊房间数据不能在文件面板里删除（会绕过房间版本/实例 CAS）".into());
+    }
+    if !meta.is_dir() && is_state_db_target(runtime_base, &entry) {
         return Err(STATE_DB_PROTECTED.into());
     }
     if meta.file_type().is_symlink() {
@@ -9027,14 +11423,27 @@ pub async fn workspace_rename(
     new_name: String,
 ) -> Result<(), String> {
     let home = state.home.clone();
-    tauri::async_runtime::spawn_blocking(move || rename_workspace_entry(&home, &path, &new_name))
-        .await
-        .map_err(|e| format!("重命名任务失败: {e}"))?
+    let runtime_base = runtime_base(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        rename_workspace_entry_with_runtime(&home, &runtime_base, &path, &new_name)
+    })
+    .await
+    .map_err(|e| format!("重命名任务失败: {e}"))?
 }
 
 /// [`workspace_rename`] 的核心（与 Tauri 状态解耦便于测试）。
+#[cfg(test)]
 fn rename_workspace_entry(
     home: &std::path::Path,
+    path: &str,
+    new_name: &str,
+) -> Result<(), String> {
+    rename_workspace_entry_with_runtime(home, &default_runtime_base(home), path, new_name)
+}
+
+fn rename_workspace_entry_with_runtime(
+    home: &std::path::Path,
+    runtime_base: &std::path::Path,
     path: &str,
     new_name: &str,
 ) -> Result<(), String> {
@@ -9051,13 +11460,33 @@ fn rename_workspace_entry(
         return Err("不能重命名工作区根目录".into());
     }
     let parent = entry.parent().ok_or("父目录不可解析")?;
-    let at_root = parent == base;
+    // 面板根（虚拟配置条目位置）与运行时根（库/锁/房间）分开判：正式根可能是
+    // 自定义子根（R20 P1-06）。
+    let at_root = same_path_key(parent, &base);
+    let parent_is_runtime_root = same_path_key(parent, runtime_base);
     // 运行时数据库：既不能被改名（含 8.3 短名 / 指向它的链接，见 is_state_db_target），
     // 也不能让别的文件改成它的名字（伴生文件可能此刻不存在，一个假 WAL 足以让 SQLite
     // 读坏库）。叫保留名的【真实目录】与 delete 同口径放行：它不是库文件，改走名字
     // 同样能让 SQLite 重新打开库。
     let meta = std::fs::symlink_metadata(&entry).map_err(|e| format!("读取信息失败: {e}"))?;
-    if (!meta.is_dir() && is_state_db_target(&base, &entry)) || (at_root && is_state_db_name(name))
+    // 运行根本身及其祖先不能改名（等同搬走整个运行时目录，R21 P1-06）；叶子
+    // 不是符号链接时按真实落点判（R22 P1-06：8.3 短名别名）。
+    let real_entry = if meta.file_type().is_symlink() {
+        None
+    } else {
+        entry.canonicalize().ok()
+    };
+    let protects_runtime = |path: &std::path::Path| {
+        same_path_key(path, runtime_base) || path_key_starts_with(runtime_base, path)
+    };
+    if protects_runtime(&entry) || real_entry.as_deref().is_some_and(protects_runtime) {
+        return Err("运行时数据目录不能在文件面板里改名".into());
+    }
+    if is_room_state_target(runtime_base, &entry) {
+        return Err("群聊房间数据不能在文件面板里改名（会绕过房间版本/实例 CAS）".into());
+    }
+    if (!meta.is_dir() && is_state_db_target(runtime_base, &entry))
+        || (parent_is_runtime_root && is_state_db_name(name))
     {
         return Err(STATE_DB_PROTECTED.into());
     }
@@ -9068,6 +11497,9 @@ fn rename_workspace_entry(
     }
     // 占用判定不跟随链接：悬空链接也算占着这个名字（与 write_fresh_copy 同口径；
     // `exists()` 会把它当成空位，rename 随后静默换掉链接条目）。
+    if is_room_state_target(runtime_base, &target) {
+        return Err("不能把条目改成群聊房间数据路径".into());
+    }
     if std::fs::symlink_metadata(&target).is_ok() {
         return Err("同名文件/目录已存在".into());
     }
@@ -9086,6 +11518,7 @@ pub async fn workspace_new_folder(
     name: String,
 ) -> Result<(), String> {
     let home = state.home.clone();
+    let runtime_base = runtime_base(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let clean = name.trim();
         validate_entry_name(clean)?;
@@ -9108,9 +11541,13 @@ pub async fn workspace_new_folder(
         if at_root && config_virtual_active(&root) && clean.eq_ignore_ascii_case(CONFIG_NAME) {
             return Err("rclaw.toml 是主配置保留名（在根目录直接编辑即改主配置）".into());
         }
-        // 运行时数据库伴生文件名同样保留（此刻可能不存在，一个同名目录会让 SQLite 开不了 WAL）。
-        if at_root && is_state_db_name(clean) {
+        // 运行时数据库伴生文件名同样保留（此刻可能不存在，一个同名目录会让 SQLite
+        // 开不了 WAL）；按**运行根**判（R20 P1-06）。
+        if is_state_db_entry(&runtime_base, &target) {
             return Err(STATE_DB_PROTECTED.into());
+        }
+        if is_room_state_target(&runtime_base, &target) {
+            return Err("不能在群聊房间数据目录下新建文件夹".into());
         }
         std::fs::create_dir(&target).map_err(|e| format!("创建文件夹失败: {e}"))
     })
@@ -9132,6 +11569,7 @@ const PASTE_STAGING_DIR: &str = ".clipboard-staging";
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn admit_pasted_file(
     home: &std::path::Path,
+    runtime_base: &std::path::Path,
     base: &std::path::Path,
     at_root: bool,
     staging: &std::path::Path,
@@ -9152,15 +11590,27 @@ fn admit_pasted_file(
         return Err(format!("剪贴板桥接返回了非法文件名: {landed}"));
     }
     let staged = staging.join(landed);
-    if at_root {
-        if landed.eq_ignore_ascii_case(CONFIG_NAME) && config_virtual_active(&home.join("agent")) {
-            let _ = std::fs::remove_file(&staged);
-            return Err("rclaw.toml 是主配置保留名（在根目录直接编辑即改主配置）".into());
-        }
-        if is_state_db_name(landed) {
-            let _ = std::fs::remove_file(&staged);
-            return Err(STATE_DB_PROTECTED.into());
-        }
+    // 粘贴目标目录本身不能是房间数据（非 .json 文件也会进入房间子树）。
+    if is_room_state_target(runtime_base, base) {
+        let _ = std::fs::remove_file(&staged);
+        return Err("不能把文件粘贴到群聊房间数据目录".into());
+    }
+    // 粘贴目标不能落在房间目录（新 JSON 会被 GroupStore 当成房间枚举）。
+    if is_room_state_target(runtime_base, &base.join(landed)) {
+        let _ = std::fs::remove_file(&staged);
+        return Err("不能把文件粘贴到群聊房间数据目录".into());
+    }
+    if at_root
+        && landed.eq_ignore_ascii_case(CONFIG_NAME)
+        && config_virtual_active(&home.join("agent"))
+    {
+        let _ = std::fs::remove_file(&staged);
+        return Err("rclaw.toml 是主配置保留名（在根目录直接编辑即改主配置）".into());
+    }
+    // 保留名按**运行根**判（R20 P1-06）：自定义子根下粘贴 state.sqlite 同样拒绝。
+    if is_state_db_entry(runtime_base, &base.join(landed)) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(STATE_DB_PROTECTED.into());
     }
     let (stem, ext) = match landed.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
@@ -9196,6 +11646,7 @@ pub async fn workspace_paste_from_clipboard(
     #[cfg(target_os = "android")]
     {
         let home = state.home.clone();
+        let runtime_base = runtime_base(&state);
         tauri::async_runtime::spawn_blocking(move || {
             let base = resolve_workspace_dir(&home.join("agent"), &dir)?;
             // Java 先落到工作区【外】的暂存目录，Rust 校验名字后再搬进目标目录：保留名
@@ -9215,7 +11666,7 @@ pub async fn workspace_paste_from_clipboard(
                 .canonicalize()
                 .map(|root| root == base)
                 .unwrap_or(dir.is_empty());
-            admit_pasted_file(&home, &base, at_root, &staging, &result)
+            admit_pasted_file(&home, &runtime_base, &base, at_root, &staging, &result)
         })
         .await
         .map_err(|e| format!("粘贴任务失败: {e}"))?
@@ -9237,6 +11688,7 @@ pub async fn workspace_copy_to_clipboard(
     #[cfg(target_os = "android")]
     {
         let home = state.home.clone();
+        let runtime_base = runtime_base(&state);
         tauri::async_runtime::spawn_blocking(move || {
             // 主配置虚拟条目：以 home 根实体的绝对路径进 FileProvider。
             let abs = if is_config_virtual(&home.join("agent"), &path) {
@@ -9244,7 +11696,7 @@ pub async fn workspace_copy_to_clipboard(
             } else {
                 // 跟随链接取真实文件；落点越区 / 运行时数据库 / 目录都拒绝。
                 let (base, entry) = resolve_workspace_entry(&home.join("agent"), &path)?;
-                resolve_workspace_file_content(&base, &entry)?
+                resolve_workspace_file_content(&base, &runtime_base, &entry)?
             };
             rclaw_android::copy_file_to_clipboard(&abs.to_string_lossy())
                 .map_err(|e| format!("复制到系统剪贴板失败: {e}"))
@@ -9346,6 +11798,22 @@ pub async fn consume_pending_share(
             .filter(|s| !s.trim().is_empty());
         if files.is_empty() && text.is_none() {
             return Ok(None);
+        }
+        // C2：系统分享的文件名与独立文本都按配对码规则检查（新旧收件箱共用此入口）。
+        // 命中只给固定提示，不把候选内容回显给 UI/模型。
+        let filename_hit = files.iter().any(|file| {
+            std::path::Path::new(file)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(rclaw_store::redact::contains_pairing_code_in_filename)
+                .unwrap_or(false)
+        });
+        let text_hit = text
+            .as_deref()
+            .map(rclaw_store::redact::contains_pairing_code_in_chat_text)
+            .unwrap_or(false);
+        if filename_hit || text_hit {
+            return Err("分享内容包含多端同步配对码，已按敏感内容拦截".to_string());
         }
         Ok(Some(PendingShareDto { files, text }))
     })

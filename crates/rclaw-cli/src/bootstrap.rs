@@ -46,9 +46,25 @@ fn media_dir_consistent(channel_media_dir: Option<&str>, derived_media_dir: &str
 ///
 /// 必须先于日志初始化（日志默认写入 `agent/logs`）。CLI 与桌面版共用。
 pub fn prepare_storage(cfg: &Config) -> Result<Layout> {
+    // Windows：迁移事务提交前再复核一次停旧条件（发现新拉起的旧 worker 即回滚）。
+    #[cfg(windows)]
+    {
+        let guard: rclaw_store::db::MigrationPreCommitGuard =
+            std::sync::Arc::new(no_foreign_rclaw_processes);
+        rclaw_store::db::set_migration_pre_commit_guard(Some(guard));
+    }
     let layout = Layout::new(&cfg.agent.base_dir);
+    // 先登记真实根（桌面面板可能与装配并行读取）。
+    let canonical_base =
+        std::fs::canonicalize(&layout.base).unwrap_or_else(|_| layout.base.clone());
+    let _ = RUNTIME_BASE.set(canonical_base);
     rclaw_store::fs::init_layout(&layout)
         .with_context(|| format!("初始化存储布局失败: {}", layout.base.display()))?;
+    // C2（§4.2/§8.15）：进程级清扫锁。必须在任何重投/清扫之前取得并持有到进程退出；
+    // 取不到 = 同数据目录还有活着的 worker（或本进程的另一个装配点已持有），
+    // 直接挡住新 worker，保持待领票/运行行/预览/授权原状。
+    hold_cleanup_lock(&layout)?;
+    publish_migration_result(&layout)?;
     SkillUsageStore::new(layout.skills_dir.clone())
         .install_repository_manifest()
         .map_err(anyhow::Error::msg)?;
@@ -68,6 +84,965 @@ pub fn prepare_storage(cfg: &Config) -> Result<Layout> {
         Err(error) => tracing::warn!("SOUL 人格库准备失败（继续启动）: {error}"),
     }
     Ok(layout)
+}
+
+/// 进程级清扫锁（§8.15）：`state.sqlite.lock` 与数据库同目录，随进程存活；
+/// 同一进程的第二次装配（APK 服务先装配、GUI 再装配）复用已持有的锁。
+/// 缓存同时记住规范化数据目录（R17 P1-08）：同一进程里装配第二个数据目录时
+/// 不能复用「给另一个目录的锁」（那等于两个目录都没锁）。
+static CLEANUP_LOCK: OnceLock<(PathBuf, rclaw_store::ConfigFileLock)> = OnceLock::new();
+
+/// 进程级真实数据根（`prepare_storage` 时登记规范化路径）。桌面面板在 GUI 尚未
+/// 采用共享 runtime（`AppState.layout()` 为空）时，也要按实际 base 判保留对象
+///（R21 P1-06：自定义子根不能被当成普通目录删/改）。
+static RUNTIME_BASE: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn runtime_base_hint() -> Option<PathBuf> {
+    RUNTIME_BASE.get().cloned()
+}
+
+fn hold_cleanup_lock(layout: &Layout) -> Result<()> {
+    let base = std::fs::canonicalize(&layout.base).unwrap_or_else(|_| layout.base.clone());
+    if let Some((held, _)) = CLEANUP_LOCK.get() {
+        if held == &base {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "同一进程尝试装配两个不同的数据目录（已持有 {}，本次 {}）；已阻止本次启动",
+            held.display(),
+            base.display()
+        );
+    }
+    let lock = rclaw_store::ConfigFileLock::acquire_regular(&layout.base.join("state.sqlite"))
+        .with_context(|| {
+            format!(
+                "另一个 RClaw 进程正在使用数据目录 {}（或旧版本尚未退出）。已阻止本次启动；\
+                 请先关闭旧进程后重试（待领票/运行状态保持不变）",
+                layout.base.display()
+            )
+        })?;
+    // set 失败 = 另一线程并发拿到了锁：丢弃自己这份（释放句柄），以已持有的为准；
+    // 但两个线程/装配点必须指向同一个数据目录，否则 fail closed。
+    match CLEANUP_LOCK.set((base.clone(), lock)) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let Some((held, _)) = CLEANUP_LOCK.get() else {
+                return Err(anyhow::anyhow!(
+                    "清扫锁缓存状态异常；已阻止本次启动以保护待领票与运行状态"
+                ));
+            };
+            if held == &base {
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "同一进程尝试装配两个不同的数据目录（已持有 {}，本次 {}）；已阻止本次启动",
+                    held.display(),
+                    base.display()
+                )
+            }
+        }
+    }
+}
+
+/// 迁移结果文件格式版本（格式 2 起必填 `schema_version`/`state`/`base_dir`）。
+const MIGRATION_MARKER_FORMAT: i64 = 2;
+
+/// 已知的历史发布 schema：v2.8.53（最后一个正式发布版）是 v5。旧二进制打开更高
+/// schema 的库会明确拒绝（`supported_schema_version`），迁移本身在 `BEGIN IMMEDIATE`
+/// 内完成且迁移前已用 `VACUUM INTO` 落 `<db>.bak-v<old>` 快照，因此「已知历史
+/// schema + 本进程持有清扫锁」就是从旧安装直接升级的交接证明（R17 P0-02），不需要
+/// 用户设置任何环境变量。
+const KNOWN_RELEASED_SCHEMAS: &[i64] = &[5];
+
+/// 已解析的迁移 marker（仅新格式或可核的旧形态）。
+struct MarkerState {
+    schema_version: i64,
+    state: String,
+}
+
+/// 更新/首次迁移的原子结果（§8.15）。发布条件：清扫锁已由本进程持有、布局初始化
+/// 成功。旧二进制不参与该锁，其退出由平台更新器（Windows 覆盖安装 / APK 包替换）
+/// 保证——本文件不能也不应替安装器伪造该证明。
+fn publish_migration_result(layout: &Layout) -> Result<()> {
+    let marker = layout.base.join("state.migration.json");
+    let state_db = layout.base.join("state.sqlite");
+    let canonical = canonical_base(layout);
+    let db_version = rclaw_store::db::read_schema_version(&state_db)
+        .with_context(|| format!("读取 state.sqlite schema 版本失败: {}", state_db.display()))?;
+    let permit = match std::fs::read(&marker) {
+        Ok(raw) => {
+            let value: serde_json::Value = serde_json::from_slice(&raw).map_err(|error| {
+                anyhow::anyhow!(
+                    "迁移结果文件损坏（{}）：{error}；已阻止启动以保护现有会话与待领票",
+                    marker.display()
+                )
+            })?;
+            match parse_migration_marker(&value, &canonical, &marker)? {
+                Some(existing) => {
+                    if existing.state == "migrated"
+                        && existing.schema_version == rclaw_store::db::SCHEMA_VERSION
+                    {
+                        // 已完成的权威结果：不再改回 prepared（R17 P1-09）。
+                        if db_version != Some(rclaw_store::db::SCHEMA_VERSION) {
+                            anyhow::bail!(
+                                "迁移结果声称 schema v{} 已完成，但 state.sqlite 实际是 {}；\
+                                 已阻止启动（数据目录可能被替换或回滚）",
+                                rclaw_store::db::SCHEMA_VERSION,
+                                db_version.map_or_else(
+                                    || "缺失".to_string(),
+                                    |version| format!("v{version}")
+                                )
+                            );
+                        }
+                        return Ok(());
+                    }
+                    if existing.state == "prepared" {
+                        // 上一次首次迁移中断：清扫锁与事务化迁移都还在，继续即可；
+                        // 但必须核对「这次要迁的库还是当初许可的那一个」：
+                        // - 目标版本必须是当前版本（旧目标的 prepared 不再沿用）；
+                        // - `db_version_before` 必须存在且类型正确：整数要求库版本
+                        //   相等，显式 null 表示当时还没有库，只允许库缺失或可证实
+                        //   的空 v0；缺失/类型错误一律拒绝（R21 P1-09）；
+                        // - APK 代际 / 库身份严格解析后才允许按已提交恢复。
+                        let recorded = match value.get("db_version_before") {
+                            None => {
+                                anyhow::bail!(
+                                    "prepared 迁移结果缺少 db_version_before（{}）；请重新取得迁移见证",
+                                    marker.display()
+                                );
+                            }
+                            Some(serde_json::Value::Null) => None,
+                            Some(value) => Some(value.as_i64().ok_or_else(|| {
+                                anyhow::anyhow!("prepared 迁移结果的 db_version_before 类型不合法")
+                            })?),
+                        };
+                        let db_ok = match recorded {
+                            Some(recorded) => db_version == Some(recorded),
+                            // 显式 null = 当时还没有库：允许仍是缺失，也允许初始化
+                            // 事务中断留下的**可证实空** v0（R20/R21 P1-09）。
+                            None => match db_version {
+                                None => true,
+                                Some(0) => rclaw_store::db::schema_zero_is_empty(&state_db)
+                                    .with_context(|| {
+                                        format!(
+                                            "读取 state.sqlite 空库状态失败: {}",
+                                            state_db.display()
+                                        )
+                                    })?,
+                                Some(version) => version == rclaw_store::db::SCHEMA_VERSION,
+                            },
+                        };
+                        // APK 安装代际严格解析（R20 P1-09）：缺失/null 视为 None，
+                        // 类型错误直接拒绝；与本次见证完整比较（不是「记录过才
+                        // 检查」）。非 Android 两侧都是 None。
+                        let recorded_apk = match value.get("apk_install_generation") {
+                            None | Some(serde_json::Value::Null) => None,
+                            Some(recorded) => Some(recorded.as_i64().ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "prepared 迁移结果的 apk_install_generation 类型不合法"
+                                )
+                            })?),
+                        };
+                        let apk_ok = android_apk_install_generation(layout) == recorded_apk;
+                        // 初始库身份（卷/文件索引或 dev/ino）：同版本但被换掉的
+                        // 库不能沿用旧许可（R19 P1-09）。缺失/null 只与「现在仍
+                        // 没有库」匹配；查询失败按启动失败处理，不能当成缺库。
+                        let recorded_identity = match value.get("db_identity") {
+                            None | Some(serde_json::Value::Null) => None,
+                            Some(recorded) => Some(
+                                recorded
+                                    .as_str()
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!(
+                                            "prepared 迁移结果的 db_identity 类型不合法"
+                                        )
+                                    })?
+                                    .to_string(),
+                            ),
+                        };
+                        let current_identity = db_file_identity(&state_db).with_context(|| {
+                            format!("读取 state.sqlite 库身份失败: {}", state_db.display())
+                        })?;
+                        let identity_ok =
+                            match (recorded_identity.as_deref(), current_identity.as_deref()) {
+                                (Some(recorded), Some(current)) => recorded == current,
+                                (None, None) => true,
+                                _ => false,
+                            };
+                        if existing.schema_version == rclaw_store::db::SCHEMA_VERSION
+                            && db_version == Some(rclaw_store::db::SCHEMA_VERSION)
+                        {
+                            // 「目标版本=当前、库已是当前」既可能是迁移提交后
+                            // finalize 前中断，也可能是库被换成了另一个当前 schema
+                            // 的库。只有**原计划绑定的库身份仍与当前一致**才能证明
+                            // 原计划确实提交过（迁移不换文件，R21 P1-09）；
+                            // 证明不了就只按「当前 schema 普通启动」重新记录独立
+                            // 结果（already-current），不沿用原许可写 migrated。
+                            // 原计划的库身份与 APK 代际都要与当前一致：身份证明
+                            // 同一文件对象，APK 代际证明期间没有重装（R23 P1-09）。
+                            let committed_proof = matches!(
+                                (recorded_identity.as_deref(), current_identity.as_deref()),
+                                (Some(recorded), Some(current)) if recorded == current
+                            ) && apk_ok;
+                            if committed_proof {
+                                finalize_migration_result(layout)?;
+                                return Ok(());
+                            }
+                            require_first_migration_witness(layout, db_version, &canonical)?
+                        } else if existing.schema_version != rclaw_store::db::SCHEMA_VERSION
+                            || !db_ok
+                            || !apk_ok
+                            || !identity_ok
+                        {
+                            require_first_migration_witness(layout, db_version, &canonical)?
+                        } else {
+                            // R21/R22 P0-01：有效 prepared 续迁同样要求**本次**升级
+                            // 交接。手工拉起（没有自更新脚本的 kill 抑制）时，仅有
+                            // 时间点扫描不足以证明清场；缺失/过期一律在开库前拒绝，
+                            // 保持 prepared 原状（人工许可环境变量仍可显式放行）。
+                            // Windows 升级交接只约束「确实需要迁移的旧库」：
+                            // APK 由系统包替换保证旧进程退出，全新安装（库还没建）
+                            // 也不需要停旧门（R23 P1 回归）。
+                            let needs_upgrade_handoff =
+                                cfg!(windows) && (db_version.is_some() || state_db.exists());
+                            if needs_upgrade_handoff {
+                                let handoff = update_handoff_ok(&canonical);
+                                let manual =
+                                    std::env::var("RCLAW_ALLOW_FIRST_MIGRATION").ok().as_deref()
+                                        == Some("1");
+                                if !handoff && !manual {
+                                    anyhow::bail!(
+                                        "prepared 迁移续跑需要本次升级交接（{} 缺失/过期）；请用自更新流程重启，或确认旧进程已全部退出后设置 RCLAW_ALLOW_FIRST_MIGRATION=1 再启动；本次已在开库前停止，待领票与运行状态保持不变",
+                                        migration_handoff_path(&canonical).display()
+                                    );
+                                }
+                            }
+                            // R20 P0-01：prepared 续跑同样不能绕过停旧检查——
+                            // 旧版独立 CLI/服务不参与清扫锁，可能在 prepared 落盘
+                            // 后重启并重新打开旧库。
+                            ensure_no_foreign_worker(db_version)?;
+                            // 沿用原许可来源便于审计。
+                            value
+                                .get("permit")
+                                .and_then(|value| value.as_str())
+                                .unwrap_or("resume")
+                                .to_string()
+                        }
+                    } else {
+                        // 低版本、绑定目录可核的旧结果：必须重新取得一次交接证明。
+                        require_first_migration_witness(layout, db_version, &canonical)?
+                    }
+                }
+                None => {
+                    // 旧格式 marker 不为一次真实迁移背书（R17 P1-09）。
+                    require_first_migration_witness(layout, db_version, &canonical)?
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if state_db.exists() {
+                require_first_migration_witness(layout, db_version, &canonical)?
+            } else {
+                // 空目录 = 全新安装。
+                "fresh".to_string()
+            }
+        }
+        Err(error) => {
+            return Err(anyhow::Error::from(error)
+                .context(format!("读取迁移结果失败: {}", marker.display())))
+        }
+    };
+    // `prepared` = 门禁已通过、等待 DB 打开；`migrated` 由打开成功后发布。
+    let apk_generation = android_apk_install_generation(layout);
+    let db_identity = db_file_identity(&state_db)
+        .with_context(|| format!("读取 state.sqlite 库身份失败: {}", state_db.display()))?;
+    write_migration_marker(
+        &marker,
+        &canonical,
+        "prepared",
+        Some(&permit),
+        db_version,
+        apk_generation,
+        db_identity.as_deref(),
+    )
+    .with_context(|| format!("写入迁移结果失败: {}", marker.display()))
+}
+
+/// 解析 marker：格式 2 严格校验必填字段；旧形态只在可核对时接受，缺字段不默认成
+/// `migrated`（R17 P1-09）。`Ok(None)` = 旧形态且未绑定目录，需要重新取得见证。
+fn parse_migration_marker(
+    value: &serde_json::Value,
+    canonical: &str,
+    marker: &std::path::Path,
+) -> Result<Option<MarkerState>> {
+    let format = value.get("format").and_then(|value| value.as_i64());
+    let version = value.get("schema_version").and_then(|value| value.as_i64());
+    let state = value.get("state").and_then(|value| value.as_str());
+    let bound = value.get("base_dir").and_then(|value| value.as_str());
+    if value.get("format").is_some() && format.is_none() {
+        anyhow::bail!("迁移结果 format 类型不合法；已阻止启动");
+    }
+    match format {
+        Some(format) if format == MIGRATION_MARKER_FORMAT => {
+            let version = version.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "迁移结果缺少 schema_version（{}）；已阻止启动",
+                    marker.display()
+                )
+            })?;
+            let state = state.ok_or_else(|| {
+                anyhow::anyhow!("迁移结果缺少 state（{}）；已阻止启动", marker.display())
+            })?;
+            let bound = bound.ok_or_else(|| {
+                anyhow::anyhow!("迁移结果缺少 base_dir（{}）；已阻止启动", marker.display())
+            })?;
+            if !matches!(state, "prepared" | "migrated") {
+                anyhow::bail!("迁移结果状态未知（{state}）；已阻止启动");
+            }
+            if bound != canonical {
+                anyhow::bail!(
+                    "迁移结果绑定的数据目录是 {bound}，与当前 {canonical} 不一致；已阻止启动"
+                );
+            }
+            if version > rclaw_store::db::SCHEMA_VERSION {
+                anyhow::bail!(
+                    "数据目录已迁移到 schema v{version}，高于本程序支持的 v{}；请升级 RClaw",
+                    rclaw_store::db::SCHEMA_VERSION
+                );
+            }
+            Ok(Some(MarkerState {
+                schema_version: version,
+                state: state.to_string(),
+            }))
+        }
+        Some(format) => anyhow::bail!(
+            "迁移结果格式 v{format} 未知（本程序支持 v{MIGRATION_MARKER_FORMAT}）；已阻止启动"
+        ),
+        None => {
+            // 兼容期只认**可核的旧形态**：字段存在但类型不符一律拒绝；未绑定
+            // 目录的旧 marker 返回 None，让人重新取证（R18 P1-09）。
+            if value.get("schema_version").is_some() && version.is_none() {
+                anyhow::bail!("迁移结果 schema_version 类型不合法；已阻止启动");
+            }
+            if value.get("state").is_some() && state.is_none() {
+                anyhow::bail!("迁移结果 state 类型不合法；已阻止启动");
+            }
+            if value.get("base_dir").is_some() && bound.is_none() {
+                anyhow::bail!("迁移结果 base_dir 类型不合法；已阻止启动");
+            }
+            let Some(version) = version else {
+                return Ok(None);
+            };
+            if version > rclaw_store::db::SCHEMA_VERSION {
+                anyhow::bail!(
+                    "数据目录已迁移到 schema v{version}，高于本程序支持的 v{}；请升级 RClaw",
+                    rclaw_store::db::SCHEMA_VERSION
+                );
+            }
+            let state = match state {
+                Some(state) if matches!(state, "prepared" | "migrated") => state.to_string(),
+                Some(state) => anyhow::bail!("迁移结果状态未知（{state}）；已阻止启动"),
+                None => "migrated".to_string(),
+            };
+            match bound {
+                Some(bound) if bound != canonical => anyhow::bail!(
+                    "迁移结果绑定的数据目录是 {bound}，与当前 {canonical} 不一致；已阻止启动"
+                ),
+                Some(_) => Ok(Some(MarkerState {
+                    schema_version: version,
+                    state,
+                })),
+                None => Ok(None),
+            }
+        }
+    }
+}
+
+/// 写入 marker（格式 2）。失败由调用方当成启动失败处理。
+fn write_migration_marker(
+    marker: &std::path::Path,
+    canonical: &str,
+    state: &str,
+    permit: Option<&str>,
+    db_version: Option<i64>,
+    apk_generation: Option<i64>,
+    db_identity: Option<&str>,
+) -> Result<()> {
+    let body = serde_json::json!({
+        "format": MIGRATION_MARKER_FORMAT,
+        "schema_version": rclaw_store::db::SCHEMA_VERSION,
+        "state": state,
+        "base_dir": canonical,
+        "permit": permit,
+        "db_version_before": db_version,
+        // 这次迁移绑定的 APK 安装代际（Android；其它平台/未取证为 null）。
+        "apk_install_generation": apk_generation,
+        // 迁移计划对应的初始库身份（同版本库被替换时防止沿用许可）。
+        "db_identity": db_identity,
+        "pid": std::process::id(),
+        "ts": chrono::Utc::now().timestamp(),
+    })
+    .to_string();
+    rclaw_store::fs::atomic_write(marker, body.as_bytes())
+        .map_err(anyhow::Error::from)
+        .with_context(|| format!("写入迁移结果失败: {}", marker.display()))
+}
+
+/// 数据目录的规范化路径（marker/见证的绑定值）。
+fn canonical_base(layout: &Layout) -> String {
+    std::fs::canonicalize(&layout.base)
+        .unwrap_or_else(|_| layout.base.clone())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// DB 打开/迁移成功后发布真正的 `migrated` 结果（§8.15，R16 P1-09）：
+/// `prepared` 只表示门禁通过，不能冒充「schema 已迁移完成」。调用方必须把失败
+/// 当成启动失败——带着 prepared 继续跑会让下一次启动看起来像「首迁中断」，
+/// 且重投清扫会在迁移结果未落盘时开始（R17 P1-09）。
+fn finalize_migration_result(layout: &Layout) -> Result<()> {
+    let marker = layout.base.join("state.migration.json");
+    let canonical = canonical_base(layout);
+    let mut permit: Option<String> = None;
+    let mut db_version: Option<i64> = None;
+    let mut apk_generation: Option<i64> = None;
+    let mut db_identity: Option<String> = None;
+    if let Ok(raw) = std::fs::read(&marker) {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            // 已完成且绑定的结果不再重写：每次启动都多一个可失败的写操作没有
+            // 意义，反而把「已完成」变成新的失败点（R18 P1-09）。
+            if value.get("format").and_then(|value| value.as_i64()) == Some(MIGRATION_MARKER_FORMAT)
+                && value.get("state").and_then(|value| value.as_str()) == Some("migrated")
+                && value.get("schema_version").and_then(|value| value.as_i64())
+                    == Some(rclaw_store::db::SCHEMA_VERSION)
+                && value.get("base_dir").and_then(|value| value.as_str())
+                    == Some(canonical.as_str())
+            {
+                // 正常启动：清掉可能残留的升级交接（TTL 内的旧交接不再作证据）。
+                consume_migration_handoff(layout);
+                return Ok(());
+            }
+            permit = value
+                .get("permit")
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+            db_version = value
+                .get("db_version_before")
+                .and_then(|value| value.as_i64());
+            apk_generation = value
+                .get("apk_install_generation")
+                .and_then(|value| value.as_i64());
+            db_identity = value
+                .get("db_identity")
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+        }
+    }
+    write_migration_marker(
+        &marker,
+        &canonical,
+        "migrated",
+        permit.as_deref(),
+        db_version,
+        apk_generation,
+        db_identity.as_deref(),
+    )?;
+    consume_migration_handoff(layout);
+    Ok(())
+}
+
+/// 首次迁移（旧版数据目录、无权威 marker）的交接证明。返回许可来源写进 marker
+/// 便于审计；都没有时 fail closed。
+fn require_first_migration_witness(
+    layout: &Layout,
+    db_version: Option<i64>,
+    canonical: &str,
+) -> Result<String> {
+    // 库已经是本版本的 schema：不需要真实迁移，重跑事务化迁移是幂等的（开发构建
+    // 早期 marker 形态的兼容路径）。
+    if db_version == Some(rclaw_store::db::SCHEMA_VERSION) {
+        return Ok("already-current".to_string());
+    }
+    // v0 = 本程序创建了 SQLite 文件但初始化事务未提交（崩溃/断电）。没有用户
+    // 数据，也没有任何历史版本会写出 v0；**只有可证实的空库**才按全新安装继续
+    //（R21 P1-09：非空 v0 可能是错误初始化或伪造）。
+    if db_version == Some(0) {
+        let empty = rclaw_store::db::schema_zero_is_empty(&layout.base.join("state.sqlite"))
+            .unwrap_or(false);
+        if empty {
+            return Ok("fresh-init".to_string());
+        }
+        anyhow::bail!(
+            "state.sqlite 报告 schema v0 但并非空库（初始化未完成且已有内容）；\
+             已阻止启动。请确认数据目录来源，或设置 RCLAW_ALLOW_FIRST_MIGRATION=1 后重试"
+        );
+    }
+    // Windows：任何针对**已有库**的首迁许可（环境变量 / 见证文件 / 已知历史
+    // schema）都必须先证明同安装族的旧 worker 已退出。裸环境许可只等桌面 PID，
+    // 独立 CLI/服务可能仍持有连接（R18/R19 P0）。
+    ensure_no_foreign_worker(db_version)?;
+    // Android：系统同包替换会先杀掉旧进程（rollback 重装同样如此）。运行时核对
+    // Kotlin 从 PackageManager 写下的安装代际文件（R17 P1-09），而不是仅凭编译
+    // 目标放行。
+    if cfg!(target_os = "android") && android_apk_witness_ok(layout) {
+        return Ok("android-apk".to_string());
+    }
+    if std::env::var("RCLAW_ALLOW_FIRST_MIGRATION").ok().as_deref() == Some("1") {
+        // 人工一次性许可：marker 本身就是消费记录（落盘后门禁不再看环境变量）。
+        return Ok("env".to_string());
+    }
+    if migration_witness_file_ok(canonical) {
+        return Ok("witness-file".to_string());
+    }
+    // 自更新交接（R21 P0-01）：升级流程在拉起自替换脚本前写入，绑定规范数据根与
+    // 本次发布；TTL 内 + 本次停旧扫描通过才接受。旧 CLI/服务在迁移提交前的重启
+    // 抑制由更新脚本的 kill 循环负责。
+    if update_handoff_ok(canonical) {
+        return Ok("update-handoff".to_string());
+    }
+    // 已知历史发布 schema：旧二进制在打开更高 schema 时拒绝继续，迁移在
+    // BEGIN IMMEDIATE 内完成且迁移前已落 `<db>.bak-v<old>` 快照。旧二进制不参与
+    // 新版清扫锁，所以还要**证明同安装族的旧进程都已退出**——旧更新器只等桌面
+    // PID，独立 CLI/服务可能仍持有连接（R18 P0-02）。仅 Windows 桌面有这个交接；
+    // Android 走包替换见证。
+    if cfg!(windows)
+        && matches!(db_version, Some(version) if KNOWN_RELEASED_SCHEMAS.contains(&version))
+    {
+        // 停旧检查已在函数入口对「已有库」统一做过。
+        return Ok("legacy-released".to_string());
+    }
+    anyhow::bail!(
+        "检测到已有的 RClaw 数据目录（{}，schema {}），但没有可核实的迁移见证。请先关闭所有 \
+         RClaw/CLI 进程，由更新器写入 RCLAW_MIGRATION_WITNESS（JSON：{{\"base_dir\":\"…\",\
+         \"target_version\":…}}，两项必填且需与当前目录和目标版本一致），或确认已全部退出后设置 \
+         RCLAW_ALLOW_FIRST_MIGRATION=1 再启动。本次启动已在打开数据库之前停止，\
+         待领票与运行状态保持不变。",
+        layout.base.display(),
+        db_version.map_or_else(|| "未知".to_string(), |version| format!("v{version}"))
+    )
+}
+
+/// 自更新交接文件名（与桌面自更新脚本一致）。
+const MIGRATION_HANDOFF_NAME: &str = "state.migration.handoff.json";
+/// 交接有效期：升级结束后长时间保留的旧交接不再算证据。
+const MIGRATION_HANDOFF_TTL_MS: i64 = 15 * 60 * 1000;
+
+fn migration_handoff_path(canonical: &str) -> std::path::PathBuf {
+    std::path::Path::new(canonical).join(MIGRATION_HANDOFF_NAME)
+}
+
+/// 交接内容：`{format:1, base_dir, target_version, issued_at_ms}`。它是程序性证据
+/// （与 `RCLAW_ALLOW_FIRST_MIGRATION` 同级的人工可写面），只证明「这次启动由一次
+/// 受控升级拉起」；实际停旧仍以开库前进程扫描为准。
+fn update_handoff_ok(canonical: &str) -> bool {
+    let Ok(raw) = std::fs::read(migration_handoff_path(canonical)) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    if value.get("format").and_then(|value| value.as_i64()) != Some(1) {
+        return false;
+    }
+    if value.get("base_dir").and_then(|value| value.as_str()) != Some(canonical) {
+        return false;
+    }
+    if value
+        .get("target_version")
+        .and_then(|value| value.as_str())
+        .is_none_or(|version| version.trim().is_empty())
+    {
+        return false;
+    }
+    let issued = value
+        .get("issued_at_ms")
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0);
+    let now = chrono::Utc::now().timestamp_millis();
+    now >= issued && now - issued <= MIGRATION_HANDOFF_TTL_MS
+}
+
+/// 迁移完成后消费交接（避免旧交接在 TTL 内继续作为证据）。
+fn consume_migration_handoff(layout: &Layout) {
+    let canonical = canonical_base(layout);
+    let _ = std::fs::remove_file(migration_handoff_path(&canonical));
+}
+
+/// Windows 停旧门：对**已有库**的任何首迁/续跑许可统一要求同安装族的旧 worker
+/// 已退出（R18/R19/R20 P0）。非 Windows 无此交接。
+fn ensure_no_foreign_worker(db_version: Option<i64>) -> Result<()> {
+    if cfg!(windows) && db_version.is_some() {
+        // 主动停止同族旧进程并确认退出（R23 P0-01）：仅凭时间点快照无法保证
+        // 迁移提交前旧 worker 不会重启。停不下来就 fail closed。
+        if !stop_foreign_rclaw_processes() {
+            anyhow::bail!(
+                "检测到仍有 RClaw 进程在这台机器上运行（可能是旧版桌面 / 独立 CLI / \
+                 后台服务），且无法确认其已退出。它们不参与新版清扫锁，迁移会在其 \
+                 连接仍存活时开始。请手动结束后重试；本次启动已在打开数据库之前停止，\
+                 待领票与运行状态保持不变。"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Windows：确认没有同一安装族 / 同一目录的 RClaw 进程仍在运行。
+///
+/// 旧版二进制不参与新版清扫锁，`legacy-released` 迁移必须建立在「旧 worker 已
+/// 退出」的证明上（R18 P0-02）。策略是保守的 fail closed：
+/// - 任何名为 `rclaw*` 的可执行文件进程（按进程快照名，跨用户也能看到）都算；
+/// - 其余进程若能取到映像路径，且其目录与当前安装目录相同，也算。
+///   自己按 PID 排除。进程快照都拿不到时返回 false（无法证明退出）。
+#[cfg(windows)]
+fn foreign_rclaw_processes() -> Option<Vec<u32>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    fn rclaw_family(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        stem.starts_with("rclaw") || stem.starts_with("r-claw")
+    }
+
+    let self_pid = std::process::id();
+    let self_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|parent| parent.to_path_buf()));
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    let mut found = Vec::new();
+    while has_entry {
+        let pid = entry.th32ProcessID;
+        if pid != self_pid {
+            let name_len = entry
+                .szExeFile
+                .iter()
+                .position(|unit| *unit == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
+            if rclaw_family(&name) {
+                found.push(pid);
+            } else {
+                let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                if !process.is_null() {
+                    let mut buffer = [0u16; 32_768];
+                    let mut len = buffer.len() as u32;
+                    let queried = unsafe {
+                        QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut len)
+                    } != 0;
+                    let image_dir = queried
+                        .then(|| String::from_utf16_lossy(&buffer[..len as usize]))
+                        .and_then(|path| {
+                            std::path::Path::new(&path)
+                                .parent()
+                                .map(|parent| parent.to_path_buf())
+                        });
+                    unsafe { CloseHandle(process) };
+                    if let (Some(image_dir), Some(self_dir)) = (image_dir, self_dir.as_ref()) {
+                        if &image_dir == self_dir {
+                            found.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+        has_entry = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    unsafe { CloseHandle(snapshot) };
+    Some(found)
+}
+
+#[cfg(windows)]
+fn no_foreign_rclaw_processes() -> bool {
+    foreign_rclaw_processes().is_some_and(|pids| pids.is_empty())
+}
+
+/// 停止同族旧进程（Windows 首迁）：终止自己以外的 rclaw* / 同安装目录进程，
+/// 最多等 3 秒确认全部退出。返回 true = 已确认清场（R23 P0-01：不只是快照）。
+#[cfg(windows)]
+fn stop_foreign_rclaw_processes() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    for _ in 0..30 {
+        let Some(pids) = foreign_rclaw_processes() else {
+            return false;
+        };
+        if pids.is_empty() {
+            return true;
+        }
+        for pid in pids {
+            let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+            if !process.is_null() {
+                unsafe {
+                    TerminateProcess(process, 1);
+                    CloseHandle(process);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    no_foreign_rclaw_processes()
+}
+
+#[cfg(not(windows))]
+fn stop_foreign_rclaw_processes() -> bool {
+    // 非 Windows 没有需要主动停止的旧 worker（APK 由系统包替换保证）。
+    true
+}
+
+/// 库文件身份：Unix dev/ino，Windows 卷序列 + 文件索引。文件不存在 → None。
+/// 首迁许可绑定它，防止「同 schema 但被换掉的库」沿用旧迁移计划（R19 P1-09）。
+#[cfg(unix)]
+fn db_file_identity(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(format!("unix:{}:{}", meta.dev(), meta.ino()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn db_file_identity(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0x80, // FILE_READ_ATTRIBUTES
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        // 缺库与「查询失败」必须区分（R20 P1-09）：只有 NotFound 才是缺库。
+        let error = std::io::Error::last_os_error();
+        return if error.kind() == std::io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    let error = (ok == 0).then(std::io::Error::last_os_error);
+    unsafe { CloseHandle(handle) };
+    if let Some(error) = error {
+        return Err(error);
+    }
+    let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    if index == 0 {
+        // 部分网络/FAT/重定向卷不提供稳定文件索引：0 会让同卷文件都「相等」，
+        // 不能作为身份证据（R22 P1-09 备注）。
+        return Ok(None);
+    }
+    Ok(Some(format!("win:{}:{}", info.dwVolumeSerialNumber, index)))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn db_file_identity(_path: &std::path::Path) -> std::io::Result<Option<String>> {
+    Ok(None)
+}
+
+/// Android APK 安装代际见证：`state.apk_install.json` 由 Kotlin 在每次进程启动、
+/// `nativeStart` 之前从 PackageManager 读出并原子写入（lastUpdateTime /
+/// firstInstallTime / base.apk 路径）。Rust 侧核对字段与 base.apk 确实存在。
+///
+/// Kotlin 只知道默认数据根 `filesDir/agent`；用户自定义 `agent.base_dir` 时文件
+/// 仍在 filesDir 根，所以只认数据根向上第一个 `files` 祖先里的见证。
+fn android_apk_witness_ok(layout: &Layout) -> bool {
+    android_apk_install_generation(layout).is_some()
+}
+
+/// 见证里的安装代际（lastUpdateTime ms）。读取成功后由 marker 一并记录，
+/// 把这次迁移绑定到具体安装代际（R18 P1-09）。
+fn android_apk_install_generation(layout: &Layout) -> Option<i64> {
+    if !cfg!(target_os = "android") {
+        // 其它平台的 marker 不记录 APK 代际；也避免把用户目录里碰巧叫 `files`
+        // 的祖先当成 filesDir。
+        return None;
+    }
+    // 首选宿主边界下发的 PackageManager 事实（Java 启动 JSON → 进程私有环境
+    // 变量），它与本次进程同源，无法被工作区文件伪造（R19 P1-03）。
+    match apk_install_facts_from_env() {
+        ApkInstallFacts::Valid(generation) => return Some(generation),
+        // 宿主下发的事实存在但不合法：不能让可陈旧的落盘见证顶替（R20 P1-03）。
+        ApkInstallFacts::Invalid => return None,
+        ApkInstallFacts::Absent => {}
+    }
+    // 兜底：filesDir 根的落盘见证（Kotlin 原子写）。只认固定私有位置——数据根
+    // 内部或祖先上的同名文件可能是工作区可写内容，不能作为迁移见证。
+    let root = files_dir_ancestor(layout)?;
+    apk_install_generation_at(&root.join("state.apk_install.json"))
+}
+
+/// 宿主下发事实的三种状态：完全缺席（旧宿主）才允许回退落盘见证。
+enum ApkInstallFacts {
+    Absent,
+    Invalid,
+    Valid(i64),
+}
+
+/// filesDir = 从数据根向上、限定深度内、父目录为包名目录的 `files` 祖先。
+///
+/// 自定义 base_dir 可能嵌套同名 `files` 目录：父目录不是包名的同名目录不能
+/// 遮蔽真实 filesDir（R20 P1-03）。
+fn files_dir_ancestor(layout: &Layout) -> Option<std::path::PathBuf> {
+    let package = std::env::var("RCLAW_APK_PACKAGE").ok();
+    layout
+        .base
+        .ancestors()
+        .take(5)
+        .find(|dir| {
+            if dir.file_name().and_then(|name| name.to_str()) != Some("files") {
+                return false;
+            }
+            match package.as_deref() {
+                Some(package) => {
+                    dir.parent()
+                        .and_then(|parent| parent.file_name())
+                        .and_then(|name| name.to_str())
+                        == Some(package)
+                }
+                None => true,
+            }
+        })
+        .map(std::path::Path::to_path_buf)
+}
+
+fn apk_install_facts_from_env() -> ApkInstallFacts {
+    let version = std::env::var("RCLAW_APK_FACTS_VERSION").ok();
+    let last = std::env::var("RCLAW_APK_INSTALL_LAST_UPDATE_MS");
+    let first = std::env::var("RCLAW_APK_INSTALL_FIRST_INSTALL_MS");
+    let source = std::env::var("RCLAW_APK_SOURCE_DIR");
+    let package = std::env::var("RCLAW_APK_PACKAGE");
+    let files_dir = std::env::var("RCLAW_APK_FILES_DIR");
+    match version.as_deref() {
+        // 新宿主必带事实版本：四个字段不完整 = 本次取证失败，不能回退落盘见证
+        //（R22 P2-04）。
+        Some("1") => {}
+        Some(_) => return ApkInstallFacts::Invalid,
+        None => {
+            if last.is_err()
+                && first.is_err()
+                && source.is_err()
+                && package.is_err()
+                && files_dir.is_err()
+            {
+                return ApkInstallFacts::Absent;
+            }
+        }
+    }
+    let (Ok(last), Ok(first), Ok(source), Ok(package), Ok(files_dir)) =
+        (last, first, source, package, files_dir)
+    else {
+        return ApkInstallFacts::Invalid;
+    };
+    let (Ok(last), Ok(first)) = (last.parse::<i64>(), first.parse::<i64>()) else {
+        return ApkInstallFacts::Invalid;
+    };
+    if apk_install_fields_ok(last, first, &source, &package)
+        && apk_files_dir_ok(&package, &files_dir)
+    {
+        ApkInstallFacts::Valid(last)
+    } else {
+        ApkInstallFacts::Invalid
+    }
+}
+
+fn apk_install_fields_ok(last: i64, first: i64, source: &str, package: &str) -> bool {
+    const APK_PACKAGE: &str = "ai.rclaw.app";
+    package == APK_PACKAGE
+        && last > 0
+        && first > 0
+        && last >= first
+        && !source.is_empty()
+        && source.contains(APK_PACKAGE)
+        && std::path::Path::new(source).is_file()
+}
+
+/// filesDir 必须是本包私有目录：`<parent>/<package>/files`。
+fn apk_files_dir_ok(package: &str, files_dir: &str) -> bool {
+    let path = std::path::Path::new(files_dir);
+    path.is_dir()
+        && path.file_name().and_then(|name| name.to_str()) == Some("files")
+        && path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            == Some(package)
+}
+
+fn apk_install_generation_at(path: &std::path::Path) -> Option<i64> {
+    let raw = std::fs::read(path).ok()?;
+    let value = serde_json::from_slice::<serde_json::Value>(&raw).ok()?;
+    // 与当前安装绑定：包名必须是本应用，且 base.apk 路径落在本包的安装目录里。
+    let package = value.get("package").and_then(|value| value.as_str())?;
+    // 见证必须位于 `<parent>/<package>/files`（无 env 时也排除自定义 base_dir 里
+    // 嵌套的同名 `files` 目录，R21 P1-03）。
+    let files_dir = path.parent()?;
+    if files_dir.file_name().and_then(|name| name.to_str()) != Some("files")
+        || files_dir
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            != Some(package)
+    {
+        return None;
+    }
+    let last = value
+        .get("last_update_time_ms")
+        .and_then(|value| value.as_i64())?;
+    let first = value
+        .get("first_install_time_ms")
+        .and_then(|value| value.as_i64())?;
+    let source = value.get("source_dir").and_then(|value| value.as_str())?;
+    apk_install_fields_ok(last, first, source, package).then_some(last)
+}
+
+/// 更新器/人工写的迁移见证文件：JSON 绑目录与目标版本（两者缺一不可）。
+fn migration_witness_file_ok(canonical: &str) -> bool {
+    let Ok(path) = std::env::var("RCLAW_MIGRATION_WITNESS") else {
+        return false;
+    };
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    // 只接受 JSON：目录与**目标版本**都必须绑定且有效，否则无法证明这次交接
+    // 对应的迁移目标（R18 P1-09）；人工应急走
+    // RCLAW_ALLOW_FIRST_MIGRATION。
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return false;
+    };
+    if value.get("base_dir").and_then(|value| value.as_str()) != Some(canonical) {
+        return false;
+    }
+    value.get("target_version").and_then(|value| value.as_i64())
+        == Some(rclaw_store::db::SCHEMA_VERSION)
 }
 
 /// 与通道无关的核心组件集合。
@@ -132,6 +1107,25 @@ pub async fn assemble_core(
 /// `customize` 在内置工具、web_search、MCP 工具注册完毕、多 agent 工具注册之前调用，
 /// 因此宿主追加的工具同样对子 agent 可见。设计给 Android APK 宿主注册进程内 gbrain
 /// 工具用；CLI 与桌面版经 [`assemble_core`] 传空闭包，行为与拆分前逐项一致。
+/// 启动期恢复出的待重投票据：等总线就绪后由宿主取走重放。
+static RECOVERED_PENDING: std::sync::Mutex<Vec<rclaw_store::web_store::RecoveredPendingTurn>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn store_recovered_pending(items: Vec<rclaw_store::web_store::RecoveredPendingTurn>) {
+    if let Ok(mut guard) = RECOVERED_PENDING.lock() {
+        guard.clear();
+        guard.extend(items);
+    }
+}
+
+/// 取走启动期恢复出的待重投票据（只返回一次）。
+pub fn take_recovered_pending() -> Vec<rclaw_store::web_store::RecoveredPendingTurn> {
+    RECOVERED_PENDING
+        .lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default()
+}
+
 pub async fn assemble_core_with(
     cfg: &Config,
     layout: &Layout,
@@ -208,9 +1202,27 @@ pub async fn assemble_core_with(
         }
     };
 
+    // Windows 停旧最后门（R21 P0-01）：扫描/交接通过之后、真正打开库之前，仍可能
+    // 有人启动旧 worker。需要 schema 迁移时在可写开库前**再扫一次**；检出即拒绝
+    //（库仍是旧 schema，没有写入任何迁移）。已完成的库不需要（旧二进制打开更高
+    // schema 会拒绝）。
+    #[cfg(windows)]
+    {
+        let state_db = layout.base.join("state.sqlite");
+        if let Some(version) = rclaw_store::db::read_schema_version(&state_db)? {
+            if version != rclaw_store::db::SCHEMA_VERSION {
+                ensure_no_foreign_worker(Some(version))?;
+            }
+        }
+    }
     // 存储句柄：会话状态库 agent/state.sqlite（打开失败 = 启动失败，不能带着无法落盘的
     // 会话跑）。MEMORY.md / USER.md 的字符上限由配置决定。
     let session = SessionStore::open(layout.clone())?;
+    // DB 打开（含 schema 迁移）成功后才把迁移结果从 prepared 推进到 migrated。
+    // 失败必须中止装配：prepared 继续运行会让下次启动走「首迁中断」分支，而且
+    // 重投清扫要在迁移结果落盘之后才允许开始（R17 P1-09）。
+    finalize_migration_result(layout)
+        .context("迁移结果发布失败，已停止装配（待领票与运行状态保持不变）")?;
     let memory = MemoryStore::new(layout.clone())
         .with_char_limits(cfg.agent.memory_char_limit, cfg.agent.user_char_limit);
 
@@ -526,6 +1538,70 @@ pub async fn assemble_core_with(
     // 斜杠命令注册表：搜索控制与模型/思考切换持久化到调用方指定的 rclaw.toml 路径。
     // 后面收尾没存完的同步设置还要写回同一个文件：留一份路径。
     let sync_config_path = slash_config_path.clone();
+    // 恢复：超过 TTL 的 pending / 无活动 turn 的 claimed 票据一律 rejected，
+    // 仍有效的 pending 交给宿主在总线就绪后按原 send_id 重投（A02）。
+    match session.recover_pending_turns(chrono::Utc::now().timestamp(), 15 * 60) {
+        Ok(pending) => store_recovered_pending(pending),
+        Err(error) => tracing::warn!(%error, "读取待重投发送票据失败"),
+    }
+    // 多模型对比：重启把没有运行任务的未完成尝试/轮次标 interrupted（§26.2）。
+    let multi_store = rclaw_store::web_store::FreeMultiStore::new(session.clone());
+    let _ = multi_store.recover_interrupted(chrono::Utc::now().timestamp());
+    // 外发预览/确认是进程内授权：重启后一律失效，要求重新确认（§15.3/§26.1）。
+    // 清理失败必须中止装配（R18 P1-03）：清不掉就可能复用上一个进程的确认，
+    // 而「重启后必须重新确认」正是这些清理的唯一保证。
+    multi_store
+        .clear_previews()
+        .map_err(|error| anyhow::anyhow!("清理过期外发预览失败（已停止装配）: {error}"))?;
+    multi_store
+        .clear_web_egress_state()
+        .map_err(|error| anyhow::anyhow!("清理外发授权状态失败（已停止装配）: {error}"))?;
+    // `[web_models] enabled=false`：完全不挂载 WebModels（选择器无免费分组，
+    // 已保存的 web 选择加载报「未启用」，绝不静默回落付费）。
+    let web_models = if cfg.web_models.enabled {
+        Some(Arc::new(
+            rclaw_runtime::web_models::WebModels::new(rclaw_llm::web::store::platform_store(
+                &layout.base,
+            ))
+            .with_session_store(session.clone()),
+        ))
+    } else {
+        None
+    };
+    if let Some(web) = web_models.as_ref() {
+        // §21.3：启动时对**未知 TTL** 的凭据做身份校验（明确无效才清除；网络失败保留）。
+        let verify = web.clone();
+        tokio::spawn(async move {
+            for vendor in rclaw_llm::web::WebVendor::ALL {
+                verify.verify_or_clear(vendor).await;
+            }
+        });
+        // §20.2/§21.2：登录成功 / 手动刷新 / 每 24h 拉一次；启动时立即补拉缺失或
+        // 过期目录，之后每 6h 检查一次（失败保留旧目录并标 stale）。
+        // 同时按生命周期重复「未知 TTL 凭据」的身份校验（§21.3）。
+        let refresh = web.clone();
+        tokio::spawn(async move {
+            loop {
+                for vendor in rclaw_llm::web::WebVendor::ALL {
+                    if refresh.login_state(vendor) == rclaw_runtime::web_models::LoginState::Ready
+                        && refresh.catalog_stale(vendor)
+                    {
+                        if let Err(error) = refresh.refresh_catalog(vendor).await {
+                            tracing::debug!(
+                                vendor = vendor.id(),
+                                %error,
+                                "定时刷新模型目录失败（保留旧目录）"
+                            );
+                        }
+                    }
+                }
+                for vendor in rclaw_llm::web::WebVendor::ALL {
+                    refresh.verify_or_clear(vendor).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+            }
+        });
+    }
     let slash = Arc::new({
         let reg = SlashRegistry::new(
             hot.clone(),
@@ -534,6 +1610,7 @@ pub async fn assemble_core_with(
         )
         .with_session_store(session.clone())
         .with_session_budget(effective_threshold, effective_tail)
+        .with_optional_web_models(web_models)
         // 跨 provider 切换用：解析调用方传入的**事务快照文本**（与写回同一份），
         // 不做遗留节物理写回，选中目标条目并用它自己的 key 构造；构造失败时
         // 调用方明确报错且不改运行时。

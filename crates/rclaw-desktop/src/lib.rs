@@ -16,6 +16,10 @@ mod agent;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod android_status;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
+mod c2_entry;
+#[cfg(any(not(target_os = "android"), feature = "apk-host"))]
+mod c2_guard;
+#[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod commands;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod exec_events;
@@ -34,6 +38,8 @@ mod keep_alive;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod media_stream;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
+pub mod multi_chat;
+#[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod permissions;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod state;
@@ -41,6 +47,10 @@ mod state;
 mod sync_host;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod tool_events;
+#[cfg(any(not(target_os = "android"), feature = "apk-host"))]
+pub mod web_commands;
+#[cfg(any(not(target_os = "android"), feature = "apk-host"))]
+pub mod web_login;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod wizard;
 
@@ -112,13 +122,114 @@ pub fn run() {
     home::migrate_legacy_appdata(&home);
     std::fs::create_dir_all(&home).expect("创建用户数据目录失败");
 
-    tauri::Builder::default()
+    // C2 信任不变式：唯一主窗口由宿主创建、入口只能是内嵌资产。配置在
+    // `build`/`run` 之前校验；任何异常同步退出，不进入可服务状态。
+    let context = tauri::generate_context!();
+    if let Err(error) = c2_entry::validate_context(&context) {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
+
+    let app = tauri::Builder::default()
+        // 敏感 IPC 的受信主文档：每次页面加载完成时记录本地页 URL；
+        // 命令侧要求当前 URL 等于这份记录（导航中/被替换成外站即拒绝，B12）。
+        .on_page_load(|webview, payload| {
+            // 只用事件自带 URL：`webview.url()` 在 Android 会经 MainPipe 向同一 looper
+            // 发 GetUrl 并等待回包，在主线程回调里同步调用有超时/崩溃风险（R14-03）。
+            // 只认主窗口的 WebView。
+            // 允许「当前标签」与「正在提交的首航候选标签」（R32 P1）。
+            if !c2_entry::is_main_or_pending_label(webview.label()) {
+                return;
+            }
+            match payload.event() {
+                // 新文档开始加载：立刻撤销上一代受信身份，导航期间的敏感 IPC 一律拒绝。
+                tauri::webview::PageLoadEvent::Started => {
+                    // Android：Started 在送达时同步切换加载身份（epoch）并撤销旧
+                    // 挑战，原生同 URL reload 也一样（R30 P1）。跨加载的旧握手在
+                    // 最终提交复核 epoch 时被拒。
+                    #[cfg(target_os = "android")]
+                    {
+                        // 标签校验、撤销与被撤销记录的清除同锁（R33/R36 P1）。
+                        if c2_entry::host_navigation_started_for_label(webview.label()) {
+                            c2_entry::notify_entry_state_changed();
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        web_commands::clear_trusted_document();
+                        c2_entry::notify_entry_state_changed();
+                    }
+                }
+                tauri::webview::PageLoadEvent::Finished => {
+                    #[cfg(target_os = "android")]
+                    {
+                        // Finished 送达即登记进度（异步核验前，避免被补载误判）。
+                        c2_entry::host_page_finished_seen(webview.label());
+                        let webview = webview.clone();
+                        let url = payload.url().to_string();
+                        let epoch = c2_entry::host_doc_epoch();
+                        tauri::async_runtime::spawn(async move {
+                            if c2_entry::android_page_event_is_current(&webview, epoch).await {
+                                web_commands::mark_trusted_document(
+                                    &webview,
+                                    Some(&url),
+                                    Some(epoch),
+                                    false,
+                                );
+                                // 文档凭证就绪本身也是可用性变化（脚本握手可能更早完成）。
+                                c2_entry::notify_entry_state_changed();
+                            }
+                        });
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        web_commands::mark_trusted_document(
+                            webview,
+                            Some(payload.url().as_str()),
+                            None,
+                            false,
+                        );
+                        // 文档凭证就绪本身也是可用性变化（脚本握手可能更早完成）。
+                        c2_entry::notify_entry_state_changed();
+                    }
+                }
+            }
+        })
         .manage(AppState::new(home.clone()))
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
             commands::chat_llm_state,
             commands::chat_set_model,
             commands::chat_set_thinking,
+            multi_chat::multi_chat_create,
+            multi_chat::multi_chat_list,
+            multi_chat::multi_chat_get,
+            multi_chat::multi_chat_delete,
+            multi_chat::multi_chat_add_participant,
+            multi_chat::multi_chat_update_participant,
+            multi_chat::multi_chat_remove_participant,
+            multi_chat::multi_chat_preview,
+            multi_chat::multi_chat_send,
+            multi_chat::multi_chat_retry,
+            multi_chat::multi_chat_cancel,
+            multi_chat::multi_chat_summarize,
+            multi_chat::multi_chat_summary_models,
+            web_commands::web_login_start,
+            web_commands::web_login_poll,
+            web_commands::web_login_cancel,
+            web_commands::c2_entry_ready,
+            web_commands::web_vendors,
+            web_commands::web_refresh_catalog,
+            web_commands::web_clear_credential,
+            web_commands::chat_set_web_search,
+            web_commands::web_egress_status,
+            web_commands::web_egress_preview,
+            web_commands::web_confirm_egress,
+            web_commands::web_captcha_start,
+            web_commands::web_captcha_poll,
+            web_commands::web_captcha_cancel,
+            web_commands::web_captcha_pending,
+            web_commands::web_login_needed,
             commands::update_check,
             commands::update_download_install,
             commands::open_url,
@@ -157,6 +268,9 @@ pub fn run() {
             keep_alive::keep_alive_open_oem_settings,
             commands::wizard_save,
             commands::send_message,
+            commands::classify_message,
+            commands::send_ticket_issue,
+            commands::attachment_probe,
             commands::cancel,
             commands::chat_list,
             commands::chat_history,
@@ -234,7 +348,11 @@ pub fn run() {
             commands::group_delete,
             commands::group_history,
             commands::group_send,
+            commands::group_summarize,
+            commands::group_update_web_member,
             commands::group_cancel,
+            commands::group_egress_preview,
+            commands::group_confirm_web_egress,
             commands::capture_start,
             commands::consume_capture_result,
             commands::record_start,
@@ -289,6 +407,20 @@ pub fn run() {
             commands::sync::sync_scan_qr_cancel,
         ])
         .setup(move |app| {
+            // C2：唯一主窗口由宿主创建（配置里没有预建窗），才能安装导航白名单。
+            c2_entry::create_main_window(app)?;
+            // §19.2：凭据录入要求 CSP 强制禁止子帧；无法证明时相关命令返回 unsupported。
+            c2_entry::init_entry_gate(app.config());
+            // C2（§8.16）：runtime 在重投领取前与首次 provider 动作前复核宿主仍就绪，
+            // 且必须是投递时准入的**同一代**。
+            rclaw_runtime::set_replay_entry_check(std::sync::Arc::new(|generation| {
+                match (generation, c2_entry::entry_admission()) {
+                    (Some(expected), c2_entry::HostAdmission::Ready(current)) => {
+                        expected == current
+                    }
+                    _ => false,
+                }
+            }));
             // 托盘仅桌面（手机无托盘）。
             #[cfg(not(target_os = "android"))]
             {
@@ -322,8 +454,21 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("RClaw 桌面版运行失败");
+        .build(context)
+        .expect("RClaw 桌面版启动失败");
+    app.run(|_app_handle, event| {
+        // §8.21：Android 末窗关闭（Activity finish()）不得结束进程——共享 runtime 与
+        // 前台服务继续存活，同进程重开由新 Activity 代次重新握手（旧代已由
+        // onDestroy 携带 token 撤销）。Windows 保持默认退出语义。
+        #[cfg(target_os = "android")]
+        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            api.prevent_exit();
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = event;
+        }
+    });
 }
 
 /// 托盘：显示窗口 / 退出。
@@ -350,7 +495,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 fn handle_tray_event(app: &tauri::AppHandle, id: &str) {
     match id {
         "show" => {
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = app.get_webview_window(&c2_entry::main_label()) {
                 let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();

@@ -2619,6 +2619,7 @@ fn compaction_guarded_covers_cancel_watermark_and_session_identity() {
             Some(ids[1]),
             ids[3],
             Some(watermark),
+            None,
             &|| true,
         )
         .unwrap();
@@ -2638,6 +2639,7 @@ fn compaction_guarded_covers_cancel_watermark_and_session_identity() {
             Some(ids[1]),
             ids[3],
             Some(stale),
+            None,
             &|| false,
         )
         .unwrap();
@@ -2657,6 +2659,7 @@ fn compaction_guarded_covers_cancel_watermark_and_session_identity() {
             Some(ids[1]),
             ids[3],
             Some(replaced),
+            None,
             &|| false,
         )
         .unwrap();
@@ -2671,6 +2674,7 @@ fn compaction_guarded_covers_cancel_watermark_and_session_identity() {
             Some(ids[1]),
             ids[3],
             Some(watermark),
+            None,
             &|| false,
         )
         .unwrap();
@@ -2740,6 +2744,7 @@ fn compaction_guarded_rechecks_cancel_after_anchor_validation() {
             Some(ids[1]),
             ids[3],
             Some(watermark),
+            None,
             &|| {
                 let n = calls.get();
                 calls.set(n + 1);

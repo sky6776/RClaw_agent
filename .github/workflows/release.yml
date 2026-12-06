@@ -89,7 +89,9 @@ jobs:
           npm run build
 
       - name: Build desktop binary
-        run: cargo build --release -p rclaw-desktop
+        # C2（设计 v20 §5.1）：Windows release 统一加 tauri/custom-protocol；否则
+        # tauri::is_dev()=true，免费网页入口在发布包里永远关闭（构建期门会失败）。
+        run: cargo build --release -p rclaw-desktop --features tauri/custom-protocol
 
       - name: Package portable exe
         shell: pwsh

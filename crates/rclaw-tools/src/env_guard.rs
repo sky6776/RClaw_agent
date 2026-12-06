@@ -31,6 +31,31 @@ pub fn spawn_read_guard() -> RwLockReadGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 同 [`spawn_read_guard`]，但等待受预算约束（R34-07）：写侧持有锁时按剩余
+/// 时间 try 轮询，超时返回 `None`——调用方按未确认处理，绝不无界阻塞在
+/// 环境写侧之后。锁损坏按可恢复处理（与其它入口一致）。
+pub fn spawn_read_guard_bounded(
+    budget: std::time::Duration,
+) -> Option<RwLockReadGuard<'static, ()>> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        match ENV_RW.try_read() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                // 睡眠按剩余时长截断（R35-07）。
+                std::thread::sleep(std::time::Duration::from_millis(5).min(remaining));
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                return Some(poisoned.into_inner());
+            }
+        }
+    }
+}
+
 /// 登记不传给子进程的环境变量名（整体替换；传空表即清空）。
 pub fn set_child_env_denylist(names: Vec<String>) {
     // 中毒（持锁线程 panic）也恢复：登记失败会让密钥漏给子进程，不能静默。

@@ -42,6 +42,22 @@ fn workflow_command_expansion_identifies_itself_as_the_command() {
     assert!(expand_persisted_workflow_message("用工作流审计").is_none());
 }
 
+/// 展开会把 `content` 换成展开文（原文只留在 `display_content`）：Web 拒绝与重投的
+/// 二次判定必须仍能识别这是 `/workflow`（R2 P1-06）。
+#[test]
+fn workflow_command_is_detected_after_model_content_expansion() {
+    let msg = BusMessage::new("desktop", "chat", "/workflow 审计这些文件")
+        .expand_model_content("EXPANDED-BODY".to_string());
+    assert_eq!(msg.display_content(), "/workflow 审计这些文件");
+    assert!(
+        matches!(
+            workflow_command_expansion(&msg),
+            WorkflowExpansion::Expanded(_)
+        ),
+        "展开后仍应识别为 /workflow"
+    );
+}
+
 fn tool_outcome(name: &str, input: Value) -> ChatOutcome {
     ChatOutcome {
         text: String::new(),
@@ -4650,6 +4666,8 @@ impl ReplacementDuringChatProvider {
             .insert(
                 key,
                 ActiveTurn {
+                    handoff_id: None,
+                    commit: Arc::new(Mutex::new(())),
                     cancel: CancellationToken::new(),
                     event_tx: replacement_tx.clone(),
                     touches_history: true,
@@ -4994,6 +5012,8 @@ async fn is_session_busy_counts_only_live_turns_of_that_session() {
             cron_job_id: Some("job-1".to_string()),
         },
         ActiveTurn {
+            handoff_id: None,
+            commit: Arc::new(Mutex::new(())),
             cancel: CancellationToken::new(),
             event_tx: live_tx,
             touches_history: false,
@@ -5021,6 +5041,8 @@ async fn is_session_busy_counts_only_live_turns_of_that_session() {
             cron_job_id: None,
         },
         ActiveTurn {
+            handoff_id: None,
+            commit: Arc::new(Mutex::new(())),
             cancel: CancellationToken::new(),
             event_tx: tx,
             touches_history: true,
@@ -5070,6 +5092,8 @@ async fn finishing_old_turn_does_not_remove_replacement_active_turn() {
     mgr.active.lock().expect("active map 锁未被毒化").insert(
         key.clone(),
         ActiveTurn {
+            handoff_id: None,
+            commit: Arc::new(Mutex::new(())),
             cancel: cancel.clone(),
             event_tx: old_tx.clone(),
             touches_history: true,
@@ -5165,6 +5189,8 @@ async fn cancel_treats_closed_active_entry_as_no_task() {
     mgr.active.lock().expect("active map 锁未被毒化").insert(
         key,
         ActiveTurn {
+            handoff_id: None,
+            commit: Arc::new(Mutex::new(())),
             cancel: CancellationToken::new(),
             event_tx,
             touches_history: true,
@@ -5949,6 +5975,12 @@ async fn auxiliary_inferences_also_receive_dynamic_status_tail() {
         })
         .collect::<Vec<_>>();
 
+    // C2 摘要准入（§4.3）：外部摘要只允许来源可证纯本地的会话（has_web_origin=0）。
+    // 先落一条普通消息建立会话行，post-turn review 与 summarize 才能走到 provider；
+    // 无会话行 = 来源未知，会按静态摘要处理（不调 provider）。
+    mgr.session
+        .append(CHANNEL_CLI, "console", &Message::plain(Role::User, "seed"))
+        .unwrap();
     mgr.run_post_turn_review(&msg, &history, true, false).await;
     let sink = crate::turn::history::CompressionSink {
         memory: MemoryStore::new(Layout::new("summarize-test-agent")),
@@ -5957,14 +5989,26 @@ async fn auxiliary_inferences_also_receive_dynamic_status_tail() {
             reply: "summary".to_string(),
         }),
     };
+    let plan = assemble_compressed_history(&history, &mgr.history.tail_policy(2));
+    // 来源快照必须与材料同源：新契约要求调用方给出会话行主键与来源版本，
+    // 否则按来源未知走本地摘要（不调 provider）。
+    let (seed_row, _origin, seed_version) = mgr
+        .session
+        .session_web_origin_snapshot(CHANNEL_CLI, "console")
+        .unwrap()
+        .unwrap();
     let summary = mgr
         .history
         .summarize(
             &history,
+            plan,
             &msg,
             &CancellationToken::new(),
-            mgr.history.tail_policy(2),
-            SummaryExtras::default(),
+            SummaryExtras {
+                source_version: Some(seed_version),
+                source_row: Some(seed_row),
+                ..SummaryExtras::default()
+            },
             &sink,
         )
         .await;
@@ -9232,6 +9276,8 @@ async fn compact_prunes_persists_boundary_and_records_refill_floor() {
     mgr.active.lock().unwrap().insert(
         zombie_key.clone(),
         ActiveTurn {
+            handoff_id: None,
+            commit: Arc::new(Mutex::new(())),
             cancel: CancellationToken::new(),
             event_tx: live_tx,
             touches_history: true,
@@ -9258,6 +9304,8 @@ async fn compact_prunes_persists_boundary_and_records_refill_floor() {
     mgr.active.lock().unwrap().insert(
         cron_key.clone(),
         ActiveTurn {
+            handoff_id: None,
+            commit: Arc::new(Mutex::new(())),
             cancel: CancellationToken::new(),
             event_tx: cron_tx,
             touches_history: false,

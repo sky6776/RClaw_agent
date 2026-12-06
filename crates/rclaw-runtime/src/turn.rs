@@ -32,7 +32,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{Read as IoRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use futures::future::join_all;
 use serde::Deserialize;
@@ -63,6 +65,7 @@ use crate::options::AgentOptions;
 use crate::slash::SlashRegistry;
 
 mod commands;
+pub use commands::{classify_command, is_control_command, CommandClass};
 mod media;
 mod run;
 /// 工具调用的结构化观察事件（宿主会话面板「工具调用可展开观察」）。
@@ -115,6 +118,7 @@ mod gate;
 mod history;
 /// 多端同步与 turn 的接缝：合入登记、`/sync`、带范围的 `/clear`。
 mod sync;
+mod web_turn;
 use gate::QuiescenceGate;
 use history::HistoryLoader;
 pub use sync::{MergeGuard, SyncControl};
@@ -873,6 +877,12 @@ struct ActiveTurn {
     /// 在跑」与「终局已交付、外壳尚未清理」——后者若仍按忙碌算，紧随终局之后的命令
     /// 回复会被标成 intermediate，桌面端忙碌态翻不回来、排队消息全部卡住。
     final_delivered: bool,
+    /// 该 turn 由哪一次 bot 交接派发（普通用户 turn / cron 为 None）。
+    /// 交接级取消只匹配这一身份，迟到控制帧不会打中下一次派发。
+    handoff_id: Option<u64>,
+    /// 提交互斥：取消与最终写入共用同一把执行锁（取消先取锁再置令牌，
+    /// 提交持锁复核取消态后写库），已接受的取消不可能被迟到提交覆盖（§19.1）。
+    commit: Arc<Mutex<()>>,
     /// 登记的时刻。多端同步把运行了一阵的 turn 写进「运行提示」
     /// （见 [`TurnManager::long_running_sessions`]）。
     started: std::time::Instant,
@@ -883,13 +893,15 @@ struct ActiveTurn {
 /// [`TurnManager::spawn_turn`] / [`TurnManager::offer`] 的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Spawned {
-    /// 消息有了去处：启动了新 turn，或交给了同 key 的活动 turn（含队列满被丢弃的情况）。
+    /// 消息有了去处：启动了新 turn，或交给了同 key 的活动 turn。
     Yes,
     /// 静默门被生命周期操作持有，现在无法启动：稍后重投（见 [`TurnManager::park`]）。
     GateHeld,
     /// 多端同步正在往这个会话合入消息，会改历史的 turn 现在不能开始：稍后重投
     /// （见 [`TurnManager::park`]）。
     Merging,
+    /// 队列已满，消息被丢弃（票据已按 pending-only 收口；调用方不得当成功回执）。
+    Dropped,
 }
 
 /// `/compact` 登记进 active map 时使用的 `cron_job_id`（见 [`TurnManager::compact_active_key`]）。
@@ -957,7 +969,14 @@ fn workflow_command_expansion(msg: &BusMessage) -> WorkflowExpansion {
     if msg.source() != MessageSource::User {
         return WorkflowExpansion::NotWorkflow;
     }
-    let trimmed = msg.content.trim();
+    // `/workflow` 展开会把 `content` 换成展开文（原文只在 `display_content`）；
+    // 判定必须读原文，否则展开后的二次判定（Web 拒绝、重投）永远看不到命令头。
+    workflow_expansion_of_text(msg.display_content())
+}
+
+/// 纯文本版 `/workflow` 判定（控制命令分类与 UI 分流共用同一份命令头规则）。
+fn workflow_expansion_of_text(content: &str) -> WorkflowExpansion {
+    let trimmed = content.trim();
     // 文档 §4.2：`/workflow` 大小写不敏感（`/Workflow` 也算）。
     const COMMAND: &str = "/workflow";
     let Some(rest) = trimmed
@@ -1000,6 +1019,22 @@ pub(crate) fn expand_persisted_workflow_message(text: &str) -> Option<String> {
     }
 }
 
+/// `/goal <合法目标>` 的确定性展开（R3 P1-05）：UI 点击预检/确认与运行时派发共用
+/// 同一份模型输入。
+///
+/// 只对「写入成功后即开始一轮」的 Set 返回展开文；Show/Clear/超长返回 `None`
+///（它们只回执，不进入 turn，也不会被签票）。
+pub fn goal_expansion_of_text(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if classify_command(trimmed) != CommandClass::StartsTurn {
+        return None;
+    }
+    match parse_goal_command(trimmed) {
+        GoalCommand::Set(objective) => Some(TurnManager::goal_command_expansion(objective)),
+        _ => None,
+    }
+}
+
 /// `/goal` 子命令解析结果。
 enum GoalCommand<'a> {
     /// 无参：查看当前目标。
@@ -1010,12 +1045,54 @@ enum GoalCommand<'a> {
     Set(&'a str),
 }
 
+/// `/export all` 的范围判定（R8 P2-05）：与命令头解析同一规则（`/` 后可有空白、
+/// 命令名大小写不敏感）。权限、记录见证与导出范围必须共用这一处。
+pub(super) fn export_all_requested(content: &str) -> bool {
+    let after_slash = content
+        .trim()
+        .strip_prefix('/')
+        .map(str::trim_start)
+        .unwrap_or_else(|| content.trim());
+    let mut parts = after_slash.splitn(2, char::is_whitespace);
+    let name = parts.next().unwrap_or("");
+    if !name.eq_ignore_ascii_case("export") {
+        return false;
+    }
+    parts
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .next()
+        .is_some_and(|arg| arg.eq_ignore_ascii_case("all"))
+}
+
+/// `/goal <目标>` 的持久目标文本（非 Set 返回 None）。
+///
+/// 启动重投用它核对「同票执行结果」与旧票正文一致（R8 P1-02）：只有已经同事务
+/// 提交过结果的 Set 才允许恢复，且恢复仍然走原有 claim CAS。
+pub fn goal_set_objective(content: &str) -> Option<String> {
+    match parse_goal_command(content) {
+        GoalCommand::Set(objective) => Some(objective.trim().to_string()),
+        _ => None,
+    }
+}
+
 /// `/goal` 命令分发结果：是否需要把这条消息继续交给 turn 路由。
 enum GoalCommandOutcome {
     /// 查询 / 清除 / 超长 / 写库失败：只回执，不进入 LLM。
     Reply(String),
     /// 目标已成功写入 kv：回执要求调用方先投递，再让消息继续进入 turn。
     Set { receipt: String, objective: String },
+}
+
+/// Web 首发 `/goal Set` 的完整提交见证（R8 P1-01）：写目标事务必须与票面冻结的
+/// 账号/凭据发布身份/完整选择一致，且持久用户行正文就是这次解析的命令。
+pub(crate) struct WebGoalWitness {
+    pub send_id: String,
+    pub fingerprint: String,
+    pub publish_id: String,
+    pub selection_json: String,
+    pub command: String,
 }
 
 /// 解析 `/goal ...`。命令头规则与 `RuntimeCommand::parse` 一致：`/` 后可有空白、
@@ -1164,12 +1241,24 @@ pub struct TurnManager {
 
     /// 多端同步的合入登记与等它结束的消息（见 [`sync::MergeState`]）。没有同步引擎时恒为空。
     merges: Mutex<sync::MergeState>,
+    /// 丢弃回执的最近发送时刻（R7 P2-02）：同一会话在窗口内只发一条，避免持续拥塞
+    /// 时为每条被拒消息各起一个等待任务。
+    drop_notices: Mutex<HashMap<(String, String), Instant>>,
+    /// 仍在等待 outbound 容量的丢弃回执任务数（R8 P2-02）：固定上限，满时丢弃并告警。
+    drop_notice_inflight: Arc<AtomicUsize>,
     /// 多端同步的控制入口（每实例最多安装一次；None = 宿主没有接入多端同步）。
     sync: OnceLock<Arc<dyn SyncControl>>,
 }
 
 /// 会话账本只回溯最近的成功副作用，防长会话无界增长。
 const EFFECT_LEDGER_CAP: usize = 16;
+/// 同一会话的丢弃回执最小间隔（R7 P2-02）：持续拥塞时合并同类回执，避免为每条
+/// 被拒消息各起一个等待任务。
+const DROP_NOTICE_MIN_INTERVAL: Duration = Duration::from_secs(5);
+/// 丢弃回执去重表上限：超过则先清过期项，仍超就整体清空（宁可多发一条也不泄漏内存）。
+const DROP_NOTICE_MAP_CAP: usize = 256;
+/// 同时在途的丢弃回执任务上限（R8 P2-02）：outbound 持续受阻时不无限堆积任务。
+const DROP_NOTICE_INFLIGHT_CAP: usize = 32;
 
 impl TurnManager {
     #[allow(clippy::too_many_arguments)]
@@ -1216,6 +1305,24 @@ impl TurnManager {
             gate.clone(),
             bots.clone(),
         ));
+        // 附件读取授权（R19-01）：以持久记录为准。查找限定在会话自己的行里，
+        // 发送被拒/取消不留许可，重启/淘汰后历史仍可读，删除会话即撤销。
+        {
+            let store = session.clone();
+            rclaw_tools::files::set_attachment_lookup_hook(Arc::new(
+                move |channel: &str, chat_id: &str, send_id: &str, index: usize| {
+                    store
+                        .find_attachment_ref(channel, chat_id, send_id, index)
+                        .ok()
+                        .flatten()
+                        .map(|found| rclaw_tools::files::PersistedAttachment {
+                            file_name: found.file_name,
+                            sha256: found.sha256,
+                            size: found.size,
+                        })
+                },
+            ));
+        }
         TurnManager {
             active,
             observer: OnceLock::new(),
@@ -1237,6 +1344,8 @@ impl TurnManager {
             gate,
             effect_ledger: Mutex::new(HashMap::new()),
             merges: Mutex::new(sync::MergeState::default()),
+            drop_notices: Mutex::new(HashMap::new()),
+            drop_notice_inflight: Arc::new(AtomicUsize::new(0)),
             sync: OnceLock::new(),
         }
     }
@@ -1515,6 +1624,8 @@ impl TurnManager {
         for (key, turn) in active.iter_mut() {
             if key.channel == channel && key.chat_id == chat_id {
                 matched += 1;
+                // 与提交互斥：持执行锁置取消，提交要么先写完、要么看到取消。
+                let _gate = turn.commit.lock().ok();
                 if !turn.cancel.is_cancelled() {
                     all_already_cancelled = false;
                     turn.cancel.cancel();
@@ -1526,6 +1637,38 @@ impl TurnManager {
             }
         }
         (matched, matched > 0 && all_already_cancelled)
+    }
+
+    /// 交接级取消：只取消指定 handoff 的 turn（迟到帧不得打中同会话下一轮）。
+    fn active_cancel_handoff(&self, channel: &str, chat_id: &str, handoff_id: u64) -> bool {
+        let mut active = self.active.lock().expect("active map 锁未被毒化");
+        active.retain(|key, turn| {
+            key.channel != channel || key.chat_id != chat_id || !turn.event_tx.is_closed()
+        });
+        let mut matched = false;
+        for (key, turn) in active.iter_mut() {
+            if key.channel == channel
+                && key.chat_id == chat_id
+                && turn.handoff_id == Some(handoff_id)
+            {
+                matched = true;
+                let _gate = turn.commit.lock().ok();
+                turn.cancel.cancel();
+                turn.final_delivered = true;
+            }
+        }
+        matched
+    }
+
+    /// 本会话当前活动 turn 的提交互斥（取消与最终写入共用）。
+    pub(crate) fn commit_gate_for(&self, channel: &str, chat_id: &str) -> Option<Arc<Mutex<()>>> {
+        let active = self.active.lock().ok()?;
+        active
+            .iter()
+            .find(|(key, turn)| {
+                key.channel == channel && key.chat_id == chat_id && !turn.event_tx.is_closed()
+            })
+            .map(|(_, turn)| turn.commit.clone())
     }
 
     /// 同步：仅当 map 中的条目仍是同一条事件通道时移除它。
@@ -1611,6 +1754,7 @@ impl TurnManager {
         }
         match self.offer(&key, &msg) {
             Spawned::Yes => {}
+            Spawned::Dropped => {}
             // 合入是毫秒级的，拿着静默门的操作（多端同步装技能、分叉、技能整理）多半也
             // 很短：不当场回「请稍后重试」、也不把定时任务的消息丢掉，交给重投任务稍后
             // 再试，不占路由循环。等过上限还启动不了才回复忙（见 `park`）。
@@ -1643,7 +1787,11 @@ impl TurnManager {
                             key.channel,
                             key.chat_id
                         );
-                        return Spawned::Yes;
+                        // C2：被丢弃的 Web 发送必须在这里收口票据，否则永远停在 pending
+                        //（设计 §4.1：交接处的丢弃由丢弃方承担收尾），并给用户失败回执。
+                        self.reject_pending_web_ticket(msg);
+                        self.notify_dropped(msg);
+                        return Spawned::Dropped;
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         // 窄窗口：turn 任务已退出但还没来得及从 active 移除。
@@ -1666,9 +1814,72 @@ impl TurnManager {
         }
     }
 
+    /// 队列满丢弃时的失败回执（不阻塞路由；R4 P2-05，R5/R6 P2-02）。
+    ///
+    /// - 中间态：用户还在等原 turn 的结果，这条提示不能像终局消息那样结算忙碌态；
+    /// - 可靠交付：`must_deliver` 让分发器在 route 队列满时走滞留车道（不按进度
+    ///   增量 dead-letter），超时兜底也用最终回复的宽限；
+    /// - outbound 满时独立任务等待容量（路由不阻塞）；真正失败只剩「接收端已关闭」。
+    fn notify_dropped(&self, msg: &BusMessage) {
+        if msg.source() != MessageSource::User {
+            return;
+        }
+        // R7 P2-02：同一会话合并同类回执（有界去重表），持续拥塞不放大任务数。
+        {
+            let now = Instant::now();
+            let mut notices = self
+                .drop_notices
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if notices
+                .get(&(msg.channel.clone(), msg.chat_id.clone()))
+                .is_some_and(|last| now.duration_since(*last) < DROP_NOTICE_MIN_INTERVAL)
+            {
+                return;
+            }
+            notices.insert((msg.channel.clone(), msg.chat_id.clone()), now);
+            if notices.len() > DROP_NOTICE_MAP_CAP {
+                notices.retain(|_, at| now.duration_since(*at) < DROP_NOTICE_MIN_INTERVAL);
+                if notices.len() > DROP_NOTICE_MAP_CAP {
+                    notices.clear();
+                }
+            }
+        }
+        let outbound = self.outbound_tx.clone();
+        let channel = msg.channel.clone();
+        let chat_id = msg.chat_id.clone();
+        // R8 P2-02：在途任务固定上限——持续受阻时不再无限堆积等待任务。
+        let inflight = self.drop_notice_inflight.clone();
+        if inflight.fetch_add(1, Ordering::Relaxed) >= DROP_NOTICE_INFLIGHT_CAP {
+            inflight.fetch_sub(1, Ordering::Relaxed);
+            tracing::warn!(
+                "丢弃回执在途任务已达上限，本次回执放弃 ({}:{})",
+                channel,
+                chat_id
+            );
+            return;
+        }
+        tokio::spawn(async move {
+            let notice = BusMessage::new(
+                channel.clone(),
+                chat_id.clone(),
+                "⏳ 消息太多，已丢弃本次发送，请稍后重试",
+            )
+            .with_intermediate()
+            .with_must_deliver();
+            if outbound.send(notice).await.is_err() {
+                tracing::warn!("丢弃回执未投递：outbound 已关闭 ({}:{})", channel, chat_id);
+            }
+            inflight.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+
     /// 消息等过了上限还是启动不了 turn——静默门一直被生命周期操作持有，或者多端同步的
     /// 合入一直没结束：回送短暂提示（非用户来源的丢弃）。
     async fn reject_busy(&self, msg: BusMessage) {
+        // C2：消息在重投超时后被丢弃：带 Web 票据的发送在这里收口（pending-only），
+        // 不把票留给 TTL/重启（设计 §4.1 交接处收尾）。
+        self.reject_pending_web_ticket(&msg);
         if msg.source() == MessageSource::User {
             let _ = self
                 .outbound_tx
@@ -1765,7 +1976,23 @@ impl TurnManager {
     /// 普通消息仍按自己的键开新 turn：落库前再查一次本会话有无【其它】活动 turn，有则放弃
     /// （历史未改动）。残余窗口（复查与 append 之间）由 store 的锚点校验兜底：即便 boundary
     /// 落在 turn 之后，也只是该 turn 的内存视图比库里长，不会损坏历史。
+    /// 单测/内部直连入口：等同「无入口门禁 + 非重投」。生产 `/compact` 走
+    /// [`Self::handle_compact_admitted`]，携带提交时的 CompactAdmission 事实。
+    #[allow(dead_code)]
     async fn handle_compact(&self, channel: &str, chat_id: &str) -> String {
+        // 默认按「无入口门禁、非重投」处理（CLI 直连 / 单测）。桌面受守卫 IPC 的
+        // `/compact` 走 `handle_compact_admitted`，携带提交时的 CompactAdmission 事实。
+        self.handle_compact_admitted(channel, chat_id, false, false)
+            .await
+    }
+
+    async fn handle_compact_admitted(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        entry_ok: bool,
+        from_replay: bool,
+    ) -> String {
         if !self.gate.try_begin_turn() {
             return "⏳ 系统正在执行清理 / 维护操作，/compact 已中止，请稍后重试。".to_string();
         }
@@ -1798,6 +2025,8 @@ impl TurnManager {
                     event_tx: event_tx.clone(),
                     touches_history: true,
                     final_delivered: false,
+                    handoff_id: None,
+                    commit: Arc::new(Mutex::new(())),
                     started: std::time::Instant::now(),
                 },
             );
@@ -1846,15 +2075,6 @@ impl TurnManager {
             token_budget: self.opts.compression_tail_token_budget,
             min_floor: tail_floor,
         };
-        // 门槛直接用真实装配结果判断，而不是 `history_too_short_to_compress` 的粗算：
-        // 已有旧摘要时实际受保护头部为 0（旧摘要必须进被摘要区），按 protect_first 粗算
-        // 会把本可压缩的短会话挡掉；反过来，切不出被摘要区时也不该花一次摘要 LLM 调用。
-        // 注意这里只判断「有没有可摘要区」：条数不减（相等）仍可能省 token，交给落库前的
-        // 视图口径收益门判断（见下方 Completed 分支）。
-        let plan = assemble_compressed_history(&full, &policy);
-        if plan.to_summarize.is_empty() {
-            return format!("会话只有 {} 条消息，没有可压缩的窗口。", full.len());
-        }
         // 与 load 期同一套便宜预剪枝（剥离旧媒体、摘要化 / 去重旧 tool result、裁剪大
         // tool_use input）再送摘要：否则手动压缩的摘要素材里塞满原始工具输出与图片，
         // 摘要 prompt 的 transcript 预算被它们吃光，近期对话反而进不了摘要。
@@ -1875,7 +2095,19 @@ impl TurnManager {
                 "/compact 预剪枝：压缩 {pruned_count} 个旧 tool/media 输出 / 大 tool_use input ({channel}:{chat_id})"
             );
         }
-        let msg = BusMessage::new(channel.to_string(), chat_id.to_string(), String::new());
+        // 门槛直接用真实装配结果判断，而不是 `history_too_short_to_compress` 的粗算：
+        // 已有旧摘要时实际受保护头部为 0（旧摘要必须进被摘要区），按 protect_first 粗算
+        // 会把本可压缩的短会话挡掉；反过来，切不出被摘要区时也不该花一次摘要 LLM 调用。
+        // 注意这里只判断「有没有可摘要区」：条数不减（相等）仍可能省 token，交给落库前的
+        // 视图口径收益门判断（见下方 Completed 分支）。计划在预剪枝后的材料上装配
+        // （§4.3 PreparedCompaction）：summarize 只消费，不再二次装配。
+        let plan = assemble_compressed_history(&full, &policy);
+        if plan.to_summarize.is_empty() {
+            return format!("会话只有 {} 条消息，没有可压缩的窗口。", full.len());
+        }
+        let msg = BusMessage::new(channel.to_string(), chat_id.to_string(), String::new())
+            .with_entry_ok(entry_ok)
+            .with_replayed(from_replay);
         let sink = crate::turn::history::CompressionSink {
             memory: turn_memory,
             provider,
@@ -1890,13 +2122,16 @@ impl TurnManager {
             .history
             .summarize(
                 &full,
+                plan,
                 &msg,
                 &cancel,
-                policy,
                 // 手动压缩允许「条数不减」的计划：条数可能与原历史相等而 token 明显更少
                 // （中间只有一条大消息时尤其明显），由下面的收益门决定是否落库。
+                // 来源版本与材料同一读快照（plan_watermark），落库事务复读比较。
                 SummaryExtras {
                     allow_count_equal_plan: true,
+                    source_version: Some(plan_watermark.source_version),
+                    source_row: Some(plan_watermark.row_id),
                     ..SummaryExtras::default()
                 },
                 &sink,
@@ -2015,6 +2250,7 @@ impl TurnManager {
                 let before_bytes = history_serialized_bytes(&full);
                 let after_bytes = history_serialized_bytes(&completed.compressed);
                 let used_fallback = completed.used_fallback;
+                let used_local_policy = completed.used_local_policy;
                 let summary = completed.summary.clone();
                 // 手动压缩没有内存视图：落库失败什么都没生效，不作废 / 不挂起 usage 锚点。
                 // 取消检查放进 store 的写事务（提交边界）：事务里发现取消则一行都不写。
@@ -2025,18 +2261,18 @@ impl TurnManager {
                     Some(plan_watermark),
                     &cancel_check,
                 ) {
-                    (_, Some(reason)) if reason == history::COMPACTION_CANCELLED => {
+                    (_, Some(reason), _) if reason == history::COMPACTION_CANCELLED => {
                         "压缩已取消。".to_string()
                     }
-                    (_, Some(reason)) if reason == history::COMPACTION_SUPERSEDED => {
+                    (_, Some(reason), _) if reason == history::COMPACTION_SUPERSEDED => {
                         "压缩期间该会话有新消息写入（收益估算已过期），本次压缩已放弃（历史未改动）；\
                          请重试。"
                             .to_string()
                     }
-                    (_, Some(reason)) if reason == history::COMPACTION_SESSION_MISSING => {
+                    (_, Some(reason), _) if reason == history::COMPACTION_SESSION_MISSING => {
                         "该会话已被删除（或已重建），本次压缩未落库。".to_string()
                     }
-                    (compressed, None) => {
+                    (compressed, None, _) => {
                         // 与自动压缩同源：fallback 记冷却、低效记防抖计数。只在落库成功后记——
                         // 写失败时什么都没生效（手动压缩不像 load / 轮内那样还会用内存视图），
                         // 却给会话记上一次低效 / 冷却，会把随后的自动压缩无故压住。
@@ -2074,12 +2310,14 @@ impl TurnManager {
                             compressed.len(),
                             if used_fallback {
                                 "（LLM 摘要不可用，使用确定性 fallback）"
+                            } else if used_local_policy {
+                                "（按来源策略本地摘要，未调用外部模型）"
                             } else {
                                 ""
                             }
                         )
                     }
-                    (_, Some(e)) => format!("压缩结果写入失败（原会话保留）：{e}"),
+                    (_, Some(e), _) => format!("压缩结果写入失败（原会话保留）：{e}"),
                 }
             }
             SummaryLoad::Cancelled => "压缩已取消。".to_string(),
@@ -2311,9 +2549,36 @@ impl TurnManager {
     ///
     /// 返回 [`GoalCommandOutcome::Set`] 时目标已落库，调用方必须把同一条消息展开为
     /// 模型指令继续交给 turn 路由（`/goal <文本>` 设定后立即开工，不需要用户补发）。
+    #[cfg(test)]
     async fn handle_goal(&self, channel: &str, chat_id: &str, content: &str) -> GoalCommandOutcome {
+        self.handle_goal_checked(
+            channel,
+            chat_id,
+            content,
+            commands::RecordWitness::Any,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::handle_goal`] 的提交见证版（R6 P1-03）：记录比较与目标 KV 的写/删
+    /// 在同一事务；Web 首发 Set 还在同一事务里复核 pending 票、用户行所属会话与
+    /// 有效期（票即写入条件，目标值形状保持与完成审计一致）。
+    async fn handle_goal_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        content: &str,
+        witness: commands::RecordWitness,
+        web_goal: Option<&WebGoalWitness>,
+    ) -> GoalCommandOutcome {
         let journal = self.session.journal();
         let key = Self::goal_key(channel, chat_id);
+        let record_witness = |witness: commands::RecordWitness| match witness {
+            commands::RecordWitness::Any => (None, false),
+            commands::RecordWitness::Exact(id) => (Some(id), false),
+            commands::RecordWitness::Absent => (None, true),
+        };
         match parse_goal_command(content) {
             GoalCommand::Show => GoalCommandOutcome::Reply(match journal.kv_get(&key) {
                 Ok(Some(value)) => {
@@ -2329,7 +2594,20 @@ impl TurnManager {
             }),
             GoalCommand::Clear => {
                 // 未设定时也按成功回执（幂等，不制造错误噪音）。
-                let _ = journal.kv_delete(&key);
+                let (expected, absent) = record_witness(witness);
+                let removed = if matches!(witness, commands::RecordWitness::Any) {
+                    let _ = journal.kv_delete(&key);
+                    true
+                } else {
+                    journal
+                        .kv_delete_if_session(&key, channel, chat_id, expected, absent)
+                        .unwrap_or(false)
+                };
+                if !removed {
+                    return GoalCommandOutcome::Reply(
+                        "会话记录已变化，命令未执行".to_string(),
+                    );
+                }
                 GoalCommandOutcome::Reply("✅ 会话目标已清除。".to_string())
             }
             GoalCommand::Set(objective) => {
@@ -2340,21 +2618,80 @@ impl TurnManager {
                             .to_string(),
                     );
                 }
+                // 目标值的形状必须与完成审计的 `kv_delete_if` 期望逐字节一致
+                // （`{objective, created_at}`），不能额外塞票号——否则 Web 设定的
+                // 目标永远不会被审计自动清除。同票绑定由写入事务本身证明。
                 let payload = serde_json::json!({
                     "objective": objective,
                     "created_at": chrono::Utc::now().timestamp_millis(),
                 });
-                match journal.kv_set(&key, &payload) {
-                    Ok(()) => GoalCommandOutcome::Set {
-                        receipt: format!(
-                            "🎯 会话目标已设定：{objective}\n\n此后本会话每次回复都会收到该目标提醒，\
-                             在目标达成前请持续朝它工作并按证据核对；每次成功收尾系统会用一次小审计\
-                             核对证据，确认达成后自动清除目标（也可随时 /goal clear 手动收尾）。"
-                        ),
-                        objective: objective.to_string(),
-                    },
-                    Err(error) => {
-                        GoalCommandOutcome::Reply(format!("⚠️ 目标写入失败: {error}"))
+                let (expected, absent) = record_witness(witness);
+                let outcome = if let Some(goal) = web_goal {
+                    // Web 首发：同票事务（pending + 用户行会话 + 有效期 + 账号/凭据/
+                    // 选择见证 + 持久命令正文 + 写入 + 执行结果）。重复交付返回
+                    // AlreadyApplied，不刷新目标。
+                    self.session
+                        .set_goal_for_pending_ticket(
+                            &key,
+                            &payload,
+                            &goal.send_id,
+                            channel,
+                            chat_id,
+                            chrono::Utc::now().timestamp(),
+                            15 * 60,
+                            &goal.fingerprint,
+                            &goal.publish_id,
+                            &goal.selection_json,
+                            &goal.command,
+                        )
+                        .unwrap_or(rclaw_store::web_store::GoalTicketWrite::Rejected)
+                } else if matches!(witness, commands::RecordWitness::Any) {
+                    if journal.kv_set(&key, &payload).is_ok() {
+                        rclaw_store::web_store::GoalTicketWrite::Applied
+                    } else {
+                        rclaw_store::web_store::GoalTicketWrite::Rejected
+                    }
+                } else if journal
+                    .kv_set_if_session(&key, &payload, channel, chat_id, expected, absent)
+                    .unwrap_or(false)
+                {
+                    rclaw_store::web_store::GoalTicketWrite::Applied
+                } else {
+                    rclaw_store::web_store::GoalTicketWrite::Rejected
+                };
+                match outcome {
+                    rclaw_store::web_store::GoalTicketWrite::Applied => {
+                        // Web 首发：本次消息按目标展开；Web 轮不注入后续目标提醒、也
+                        // 不跑自动完成审计（回执只描述实际支持的轮次，R8 P2-04）。
+                        let receipt = if web_goal.is_some() {
+                            format!(
+                                "🎯 会话目标已设定：{objective}\n\n本次消息已按该目标展开。\
+                                 免费网页模型轮次不注入后续目标提醒，也不跑自动完成审计；\
+                                 目标达成后请用 /goal clear 收尾（切到付费模型后的轮次会继续收到目标提醒）。"
+                            )
+                        } else {
+                            format!(
+                                "🎯 会话目标已设定：{objective}\n\n此后本会话每次回复都会收到该目标提醒，\
+                                 在目标达成前请持续朝它工作并按证据核对；每次成功收尾系统会用一次小审计\
+                                 核对证据，确认达成后自动清除目标（也可随时 /goal clear 手动收尾）。"
+                            )
+                        };
+                        GoalCommandOutcome::Set {
+                            receipt,
+                            objective: objective.to_string(),
+                        }
+                    }
+                    rclaw_store::web_store::GoalTicketWrite::AlreadyApplied => {
+                        GoalCommandOutcome::Set {
+                            receipt: "🎯 该发送已处理过目标设定（重复投递未改写目标）。"
+                                .to_string(),
+                            objective: objective.to_string(),
+                        }
+                    }
+                    rclaw_store::web_store::GoalTicketWrite::Rejected => {
+                        GoalCommandOutcome::Reply(
+                            "发送凭证或会话记录已变化，目标未写入；请重新发送".to_string(),
+                        )
                     }
                 }
             }
@@ -2532,7 +2869,21 @@ impl TurnManager {
     /// 与 `/rewind` 的分界：rewind 只回滚【文件】（会话历史不动、原地继续）；fork =
     /// 复制【会话历史前缀】到新 chat_id + 自动回滚锚点之后的文件写入（开分支重来）。
     /// 两者同持静默门，见 [`Self::fork_chat`]。
+    #[cfg(test)]
     async fn handle_fork(&self, channel: &str, chat_id: &str, content: &str) -> String {
+        self.handle_fork_checked(channel, chat_id, content, commands::RecordWitness::Any)
+            .await
+    }
+
+    /// [`Self::handle_fork`] 的提交见证版（R6 P1-02）：无参锚点列表在**同一个读
+    /// 快照**里复核会话记录，等待期间被删除/重建不会读到替代记录。
+    async fn handle_fork_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        content: &str,
+        witness: commands::RecordWitness,
+    ) -> String {
         // 命令头消费与 [`RuntimeCommand::parse`] / [`Self::handle_goal`] 同规则
         // （`/` 后可有空白、命令名大小写不敏感）：`/ fork 123` 按「丢第一个 token」
         // 的旧写法会把 `fork` 当成锚点参数，命令永远失败。
@@ -2554,15 +2905,51 @@ impl TurnManager {
         let chat_id = chat_id.to_string();
         match parts.next() {
             None => {
-                let anchors = tokio::task::spawn_blocking(move || {
-                    session.recent_user_anchors(&channel, &chat_id, 15)
+                // R6 P1-02：有提交见证时，记录比较与锚点读取在同一个读快照里完成。
+                let (anchors, changed) = tokio::task::spawn_blocking(move || match witness {
+                    commands::RecordWitness::Any => (
+                        session
+                            .recent_user_anchors(&channel, &chat_id, 15)
+                            .unwrap_or_else(|error| {
+                                tracing::warn!("fork 锚点列表读取失败: {error}");
+                                Vec::new()
+                            }),
+                        false,
+                    ),
+                    commands::RecordWitness::Exact(expected) => {
+                        match session.recent_user_anchors_checked(
+                            &channel,
+                            &chat_id,
+                            15,
+                            Some(expected),
+                            false,
+                        ) {
+                            Ok(Some(anchors)) => (anchors, false),
+                            Ok(None) => (Vec::new(), true),
+                            Err(error) => {
+                                tracing::warn!("fork 锚点列表读取失败: {error}");
+                                (Vec::new(), false)
+                            }
+                        }
+                    }
+                    commands::RecordWitness::Absent => {
+                        match session
+                            .recent_user_anchors_checked(&channel, &chat_id, 15, None, true)
+                        {
+                            Ok(Some(anchors)) => (anchors, false),
+                            Ok(None) => (Vec::new(), true),
+                            Err(error) => {
+                                tracing::warn!("fork 锚点列表读取失败: {error}");
+                                (Vec::new(), false)
+                            }
+                        }
+                    }
                 })
                 .await
-                .unwrap_or_else(|error| {
-                    tracing::warn!("fork 锚点列表读取失败: {error}");
-                    Ok(Vec::new())
-                })
-                .unwrap_or_default();
+                .unwrap_or((Vec::new(), false));
+                if changed {
+                    return "会话记录已变化，命令未执行".to_string();
+                }
                 if anchors.is_empty() {
                     return "当前会话没有可分叉的真实用户消息。".to_string();
                 }
@@ -2638,11 +3025,17 @@ impl TurnManager {
     /// `meta.compaction` 锚点），而不是 provider 可见的压缩视图；文件写到
     /// `agent/exports/<channel>_<chat_id>_<时间戳>.jsonl`。
     /// 只读操作，不受活动 turn 影响。
-    async fn handle_export(&self, channel: &str, chat_id: &str, content: &str) -> String {
-        let all = content
-            .split_whitespace()
-            .nth(1)
-            .is_some_and(|arg| arg.eq_ignore_ascii_case("all"));
+    ///
+    /// R6 P1-02：有提交见证时，当前会话导出在**同一个读快照**里复核记录；
+    /// `/export all` 是全局操作，保持原语义（不加会话见证）。
+    async fn handle_export_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        content: &str,
+        witness: commands::RecordWitness,
+    ) -> String {
+        let all = export_all_requested(content);
         let session = self.session.clone();
         let layout = self.layout.clone();
         let channel = channel.to_string();
@@ -2665,9 +3058,30 @@ impl TurnManager {
                 let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
                 let mut lines = Vec::with_capacity(targets.len());
                 for (channel, chat_id) in &targets {
-                    let jsonl = session
-                        .export_transcript_jsonl(channel, chat_id)
-                        .map_err(|e| format!("读取会话 {channel}:{chat_id} 失败：{e}"))?;
+                    let jsonl = if all {
+                        session
+                            .export_transcript_jsonl(channel, chat_id)
+                            .map_err(|e| format!("读取会话 {channel}:{chat_id} 失败：{e}"))?
+                    } else {
+                        match witness {
+                            commands::RecordWitness::Any => session
+                                .export_transcript_jsonl(channel, chat_id)
+                                .map_err(|e| format!("读取会话 {channel}:{chat_id} 失败：{e}"))?,
+                            commands::RecordWitness::Exact(expected) => session
+                                .export_transcript_jsonl_checked(
+                                    channel,
+                                    chat_id,
+                                    Some(expected),
+                                    false,
+                                )
+                                .map_err(|e| format!("读取会话 {channel}:{chat_id} 失败：{e}"))?
+                                .ok_or_else(|| "会话记录已变化，命令未执行".to_string())?,
+                            commands::RecordWitness::Absent => session
+                                .export_transcript_jsonl_checked(channel, chat_id, None, true)
+                                .map_err(|e| format!("读取会话 {channel}:{chat_id} 失败：{e}"))?
+                                .ok_or_else(|| "会话记录已变化，命令未执行".to_string())?,
+                        }
+                    };
                     let count = jsonl.lines().count();
                     let path = layout.export_path(channel, chat_id, &stamp);
                     rclaw_store::fs::ensure_parent_dir(&path).map_err(|e| e.to_string())?;
@@ -2762,7 +3176,14 @@ impl TurnManager {
     }
 
     fn handle_skills_command(&self, content: &str) -> String {
-        let mut parts = content.split_whitespace();
+        // R10 P2-01：与 `RuntimeCommand::parse`/`requires_privilege` 同一命令头口径
+        //（`/` 后可有空白）：先去 `/` 与空白，再跳过命令名取 action。
+        let after_slash = content
+            .trim()
+            .strip_prefix('/')
+            .map(str::trim_start)
+            .unwrap_or_else(|| content.trim());
+        let mut parts = after_slash.split_whitespace();
         let _command = parts.next();
         let action = parts.next().unwrap_or("list").to_ascii_lowercase();
         let name = parts.next();
@@ -3328,6 +3749,20 @@ impl TurnManager {
         if !self.gate.try_begin_turn() {
             return Spawned::GateHeld;
         }
+        let msg_handoff_id = msg.handoff_id();
+        // 排队期间已被取消的交接：不启动，直接以 Cancelled 回执收口。
+        if let (Some(router), Some(handoff_id)) = (self.bot_router.as_ref(), msg.handoff_id()) {
+            if router.take_cancelled_handoff(&msg.channel, &msg.chat_id, handoff_id) {
+                router.notify(
+                    &msg.channel,
+                    &msg.chat_id,
+                    Some(handoff_id),
+                    crate::bots::HandoffOutcome::Cancelled,
+                );
+                self.gate.end_turn();
+                return Spawned::Yes;
+            }
+        }
         let key = TurnKey::from_msg(&msg);
 
         loop {
@@ -3348,8 +3783,11 @@ impl TurnManager {
                             key.channel,
                             key.chat_id
                         );
+                        // C2：丢弃即收口（会话绑定的 pending-only），并给用户失败回执。
+                        self.reject_pending_web_ticket(&msg);
+                        self.notify_dropped(&msg);
                         self.gate.end_turn();
-                        return Spawned::Yes;
+                        return Spawned::Dropped;
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         if self.active_remove_if_same_event_tx(&key, &tx) {
@@ -3399,6 +3837,8 @@ impl TurnManager {
                     event_tx,
                     touches_history,
                     final_delivered: false,
+                    handoff_id: msg_handoff_id,
+                    commit: Arc::new(Mutex::new(())),
                     started: std::time::Instant::now(),
                 },
             );
@@ -3484,6 +3924,12 @@ impl TurnManager {
             panic_report_target.channel.clone(),
             panic_report_target.chat_id.clone(),
         ));
+        // 附件读取授权的会话作用域（R19-01）：Read 工具的 attachment 分支只在
+        // 发送它的会话轮次内可用；读不到作用域一律拒绝（fail-closed）。
+        let attach_scope = (
+            panic_report_target.channel.clone(),
+            panic_report_target.chat_id.clone(),
+        );
         // 内层也要事件通道发送端：终局投递标记按它校验 active 条目身份（防误标换代
         // 后的新 turn）；外壳自身在清理时还要用，克隆一份随闭包 move。
         let event_tx_for_inner = event_tx.clone();
@@ -3493,9 +3939,13 @@ impl TurnManager {
                 rclaw_tools::turn_state::scope_top_level(
                     persona_memory,
                     Some(cancel_for_scope),
-                    rclaw_tools::access::scope_access(
-                        access,
-                        mgr.run_turn_inner(msg, cancel, event_rx, event_tx_for_inner, persona),
+                    rclaw_tools::files::scope_attachment_chat(
+                        attach_scope.0,
+                        attach_scope.1,
+                        rclaw_tools::access::scope_access(
+                            access,
+                            mgr.run_turn_inner(msg, cancel, event_rx, event_tx_for_inner, persona),
+                        ),
                     ),
                 ),
             );
@@ -3578,6 +4028,7 @@ impl TurnManager {
     /// `schemas` 由调用方按当前快照收集（静态面 + 动态激活面）——每个迭代重建一次，
     /// 供 anchored 估算在锚点缺失（压缩后已失效 / 从未记录）时回退纯启发式使用。
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn in_turn_ctx<'a>(
         &'a self,
         key: &'a TurnKey,
@@ -3588,6 +4039,10 @@ impl TurnManager {
         sink: &'a crate::turn::history::CompressionSink,
         view: &'a ViewProvenance,
         prefix_unavailable: &'a std::sync::atomic::AtomicBool,
+        loaded_watermark: Option<rclaw_store::session::SessionWatermark>,
+        loaded_boundary_id: Option<i64>,
+        view_last_id: i64,
+        own_writes: &'a in_turn::OwnWriteWitness,
     ) -> in_turn::InTurnContext<'a> {
         in_turn::InTurnContext {
             history: &self.history,
@@ -3600,6 +4055,24 @@ impl TurnManager {
             sink,
             view,
             prefix_unavailable,
+            loaded_watermark,
+            loaded_boundary_id,
+            view_last_id,
+            own_writes,
+        }
+    }
+
+    /// C2：消息带 Web 发送票据但本轮不会进入 Web 轮（被拒 / 只回执）时按票据收口。
+    ///
+    /// 设计 v20 §4.1/§4.2：拒绝判定必须在**首次持久副作用之前**，票据不能留在
+    /// pending 里等 TTL 或重启重投。
+    fn reject_pending_web_ticket(&self, msg: &BusMessage) {
+        if let Some(send_id) = msg.web_send_id() {
+            // 消息还没进入 Web 轮领取，票只可能是 pending；按 channel/chat 绑定收口，
+            // 不触碰别的会话或已被他人领取的票（R2 P1-04）。
+            let _ =
+                self.session
+                    .reject_pending_turn_if_pending_in(send_id, &msg.channel, &msg.chat_id);
         }
     }
 
@@ -3624,6 +4097,84 @@ impl TurnManager {
             persona.as_ref().map(|p| p.name.as_str()).unwrap_or("")
         );
 
+        // 免费网页模型：普通用户会话专用，在 system / history / tools 组装之前分流。
+        // 后台轮（cron/heartbeat/workflow）与 bot/群成员内部会话忽略会话 Web 选择。
+        if persona.is_none() && !is_cron && msg.source() == rclaw_core::MessageSource::User {
+            if let Some(slash) = self.slash.clone() {
+                // 路由只读一次：拒绝判定与分流必须基于同一份快照，
+                // 两次读取之间切回付费仍可能把 Web 正文送进付费分支（§16.1/§18.1）。
+                let route = slash.session_route(&msg.channel, &msg.chat_id);
+                // 带 Web 发送票据的消息绝不能因为「当前选择已切回付费」而落到付费分支：
+                // 票据存在但路由不是 Web → 拒绝并收口票据。
+                if msg.web_send_id().is_some()
+                    && !matches!(&route, Ok(crate::slash::SessionRoute::Web { .. }))
+                {
+                    // 会话绑定的 pending-only 收口：还没领取，不得凭 id 改 claimed
+                    // 票（R3 P1-04）。
+                    self.reject_pending_web_ticket(&msg);
+                    self.reply_web_error(
+                        &msg,
+                        "发送时的免费模型选择已变化，消息未发送；请确认当前模型后重新发送",
+                    )
+                    .await;
+                    return drain_leftovers(&mut event_rx);
+                }
+                // §4.2：Paid/Default 提交的消息不能在切到 Web 后被免费厂商接收。
+                // Desktop 普通发送由提交闸门冻结标签（web:/paid:）；标签缺失同样
+                // 视为「提交身份不可证明」——否则 Default 无标签的消息可借切换升级
+                // 到 Web，绕过提交时的入口守卫。
+                let frozen_non_web = match msg.route_tag() {
+                    Some(tag) => !tag.starts_with("web:"),
+                    None => msg.channel == "desktop",
+                };
+                if frozen_non_web && matches!(&route, Ok(crate::slash::SessionRoute::Web { .. })) {
+                    // 这张票若属于本次交接（带 web_send_id），按会话绑定做 pending-only
+                    // 收尾，不能只回执把票留在 pending 里反复重投（R15 P0-01）。
+                    self.reject_pending_web_ticket(&msg);
+                    self.reply_web_error(
+                        &msg,
+                        "该消息提交时是付费模型，当前已切换到免费模型；消息未发送，请重新发送",
+                    )
+                    .await;
+                    return drain_leftovers(&mut event_rx);
+                }
+                match route {
+                    Ok(crate::slash::SessionRoute::Web {
+                        model,
+                        effort,
+                        search,
+                    }) => {
+                        // §14.3：工作流命令必须在展开/认领前拒绝（Web 轮不跑工作流）。
+                        if matches!(
+                            workflow_command_expansion(&msg),
+                            WorkflowExpansion::Expanded(_)
+                        ) {
+                            // 带票消息不会进入 Web 轮：按票据 CAS 收口后再回执。
+                            self.reject_pending_web_ticket(&msg);
+                            self.reply_web_error(
+                                &msg,
+                                "工作流命令不能在免费网页模型上运行，请切换到付费模型或去掉 /workflow",
+                            )
+                            .await;
+                            return drain_leftovers(&mut event_rx);
+                        }
+                        return self
+                            .clone()
+                            .run_web_turn(msg, model, effort, search, cancel, event_rx)
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        // Web 选择非法：明确拒绝，绝不静默回落付费 provider。
+                        // 带票消息同样按票据 CAS 收口（不留给 TTL/重启）。
+                        self.reject_pending_web_ticket(&msg);
+                        self.reply_web_error(&msg, &error).await;
+                        return drain_leftovers(&mut event_rx);
+                    }
+                }
+            }
+        }
+
         // Bot Mode：bot turn 就地替换基础提示 / 记忆注入 / provider（会话、技能目录、
         // 文件沙箱共享主布局）。turn_memory 同时供 memory 工具的 task-local 路由使用
         // 已在 run_turn 外壳完成，这里只影响注入侧。
@@ -3644,6 +4195,43 @@ impl TurnManager {
         let turn_provider = base_provider
             .snapshot()
             .unwrap_or_else(|| base_provider.clone());
+        // 本 turn 实际使用的冻结 provider 决定提交身份：同名同模型换端点必须区分。
+        let turn_route_tag: Option<String> = turn_provider
+            .config_snapshot()
+            .map(|config| crate::slash::SlashRegistry::paid_route_tag(&config));
+        // 付费票据必须与冻结快照一致；端点/模型在提交后变化则拒绝原消息。
+        if let Some(tag) = msg.route_tag() {
+            if tag.starts_with("paid:") && Some(tag) != turn_route_tag.as_deref() {
+                self.reply_web_error(&msg, "提交时的付费模型端点已变化，消息未发送；请重新发送")
+                    .await;
+                return drain_leftovers(&mut event_rx);
+            }
+        }
+        // 提交时的会话身份（选择版本 + 记录主键）必须仍是当前状态：正常入口与
+        // 延期重入都走这里，失配一律不发送（R7）。
+        if let Some(expected) = msg.submit_revision() {
+            let now = self
+                .slash
+                .as_ref()
+                .map(|slash| slash.session_revision_of(&msg.channel, &msg.chat_id));
+            if now != Some(expected) {
+                self.reply_web_error(&msg, "提交时的会话模型状态已变化，消息未发送；请重新发送")
+                    .await;
+                return drain_leftovers(&mut event_rx);
+            }
+        }
+        if let Some(expected) = msg.submit_record() {
+            let actual = self
+                .session
+                .session_row_id(&msg.channel, &msg.chat_id)
+                .ok()
+                .flatten();
+            if actual != Some(expected) {
+                self.reply_web_error(&msg, "提交时的会话记录已变化，消息未发送；请重新发送")
+                    .await;
+                return drain_leftovers(&mut event_rx);
+            }
+        }
 
         // 静态 schema 只读；共享循环状态（含动态 Manifest 工具集）由 TurnState 拥有。
         // 工具面口径见 `request_tool_schemas`（桌面版禁能开关从下一 turn 生效）。
@@ -3692,6 +4280,14 @@ impl TurnManager {
         // 裁剪后缀视图上「被裁掉的前缀取不回来」的 turn 级记忆：置位后本轮不再尝试轮内压缩
         // （见 in_turn::InTurnContext::prefix_unavailable）。
         let prefix_unavailable = std::sync::atomic::AtomicBool::new(false);
+        // 装载结果携带的同一读快照水位（R18 P1-04）：轮内压缩据它核对材料
+        // 之后有没有本进程外的写入。
+        let mut loaded_watermark: Option<rclaw_store::session::SessionWatermark> = None;
+        // 装载期本次压缩刚落的 boundary（R20 P1-05）：boundary 行不在消息视图里，
+        // 轮内压缩的视图见证必须把它算上。
+        let mut loaded_boundary_id: Option<i64> = None;
+        // 本轮经事务确认的写入见证（R19 P1-05）：预期水位只按它推进。
+        let own_writes = in_turn::OwnWriteWitness::new();
         let mut messages: Vec<Message> = if is_cron {
             Vec::new()
         } else {
@@ -3709,6 +4305,8 @@ impl TurnManager {
             {
                 Ok(HistoryLoad::Messages(loaded)) => {
                     view_provenance = loaded.provenance;
+                    loaded_watermark = loaded.watermark;
+                    loaded_boundary_id = loaded.boundary_id;
                     loaded.messages
                 }
                 Ok(HistoryLoad::Cancelled) => {
@@ -3760,8 +4358,14 @@ impl TurnManager {
         //    历史会变成「只有回答没有问题」。
         // 持久化原文（历史 / UI 显示用户真正输入的 `/workflow ...`）；本轮请求用
         // model_content（展开后的 prompt）。后续轮次加载历史时由 HistoryLoader 再次展开。
-        let persisted_msg = Message::plain(Role::User, msg.display_content().to_string());
+        let mut persisted_msg = Message::plain(Role::User, msg.display_content().to_string());
+        persisted_msg
+            .content
+            .extend(msg.attachment_refs().iter().cloned());
         let mut user_msg = Message::plain(Role::User, msg.model_content().to_string());
+        user_msg
+            .content
+            .extend(msg.attachment_refs().iter().cloned());
         // 工作流通知先认领（CAS）再落库：outbox 对 60s 未确认的 scheduled 会重发，同一条通知
         // 可能两次进到这里；认领失败的是重发副本，整条丢弃，模型不会收到两遍「run 已完成」。
         if let Some(notification_id) = msg.workflow_notification_id() {
@@ -3772,13 +4376,147 @@ impl TurnManager {
                 }
             }
         }
+        let mut committed_record: Option<i64> = None;
+        // 票面修订号（闸门内已证与当前一致）：活动见证用它，而不是事后另读（R19-02）。
+        let mut verified_revision: Option<u64> = None;
         if !is_cron {
-            match self
-                .session
-                .append(&msg.channel, &msg.chat_id, &persisted_msg)
+            // R19-02：票面带选择版本时，revision 复核、首条 user 行写入与活动见证
+            // 必须在同一把会话变更闸门内完成。否则历史加载期间的同路由切档或
+            // 「切走再切回」会把旧路由与新 revision 拼成插队见证。
+            // 闸门内只有同步 DB 调用（无 await），且闸门作用域限制在下面这个块里
+            // （std 锁不能跨 await 持有）。
+            let user_meta = (msg.source() == MessageSource::User
+                && msg.workflow_notification_id().is_none())
+            .then(rclaw_store::web_store::MessageMeta::user_chat);
+            // 带提交身份的发送：把「会话记录未变」的检查与用户行写入放进同一事务，
+            // 检查与 append 之间不再有窗口（R7）。没有身份的轮（cron/通知）保持原样。
+            let submitted_record = msg.submit_record();
+            let require_absent = msg.submit_record_absent();
+            let mut append_outcome: Option<(Result<i64, rclaw_store::StoreError>, Option<i64>)> =
+                None;
+            let mut gate_failure: Option<(bool, String)> = None;
             {
+                let submission_gate = match (msg.submit_revision(), self.slash.as_ref()) {
+                    (Some(_), Some(slash)) => match slash.session_mutation_guard() {
+                        Ok(guard) => Some(guard),
+                        Err(error) => {
+                            gate_failure = Some((
+                                false,
+                                format!("会话状态暂时不可用，消息未发送；请稍后重试（{error}）"),
+                            ));
+                            None
+                        }
+                    },
+                    _ => None,
+                };
+                if gate_failure.is_none() {
+                    if let Some(expected) = msg.submit_revision() {
+                        let now = self
+                            .slash
+                            .as_ref()
+                            .map(|slash| slash.session_revision_of(&msg.channel, &msg.chat_id));
+                        if now != Some(expected) {
+                            gate_failure = Some((
+                                true,
+                                "提交时的会话模型状态已变化，消息未发送；请重新发送".to_string(),
+                            ));
+                        } else {
+                            verified_revision = Some(expected);
+                        }
+                    }
+                }
+                if gate_failure.is_none() {
+                    // 有身份（显式记录、或「首条必须无记录」）时，检查与写入同事务（R7）。
+                    // 事务返回本次实际写入的 (会话行主键, 消息行主键)（R18-08）：活动见证
+                    // 用返回的会话行，不再事后另读（另读可能看到并发重建后的新行）。
+                    let committed: Option<Result<(i64, i64), rclaw_store::StoreError>> =
+                        if submitted_record.is_some() || require_absent {
+                            Some(
+                                self.session
+                                    .append_if_session_record(
+                                        &msg.channel,
+                                        &msg.chat_id,
+                                        &persisted_msg,
+                                        user_meta.as_ref(),
+                                        submitted_record,
+                                        require_absent,
+                                    )
+                                    .and_then(|appended| {
+                                        appended.ok_or_else(|| {
+                                            rclaw_store::StoreError::Other(
+                                                "提交时的会话记录已变化，消息未保存".to_string(),
+                                            )
+                                        })
+                                    }),
+                            )
+                        } else {
+                            None
+                        };
+                    append_outcome = Some(match committed {
+                        Some(result) => match result {
+                            Ok((sid, id)) => (Ok(id), Some(sid)),
+                            Err(error) => (Err(error), None),
+                        },
+                        None => {
+                            let appended = match user_meta.as_ref() {
+                                Some(meta) => self.session.append_with_meta(
+                                    &msg.channel,
+                                    &msg.chat_id,
+                                    &persisted_msg,
+                                    meta,
+                                ),
+                                None => {
+                                    self.session
+                                        .append(&msg.channel, &msg.chat_id, &persisted_msg)
+                                }
+                            };
+                            // 非 conditional 路径仍按当前行取记录（与旧行为一致）。
+                            let record = self
+                                .session
+                                .session_row_id(&msg.channel, &msg.chat_id)
+                                .ok()
+                                .flatten();
+                            (appended, record)
+                        }
+                    });
+                }
+                // 闸门在此块结束时释放（后续错误回执/通知有 await）。
+                drop(submission_gate);
+            }
+            if let Some((web_reply, body)) = gate_failure {
+                if web_reply {
+                    self.reply_web_error(&msg, &body).await;
+                } else {
+                    self.observe_terminal(&msg, &body);
+                    let _ = self
+                        .outbound_tx
+                        .send(BusMessage::new(
+                            msg.channel.clone(),
+                            msg.chat_id.clone(),
+                            body.clone(),
+                        ))
+                        .await;
+                    if let Some(router) = &self.bot_router {
+                        router.notify(
+                            &msg.channel,
+                            &msg.chat_id,
+                            msg.handoff_id(),
+                            crate::bots::HandoffOutcome::Failed(body),
+                        );
+                    }
+                }
+                return drain_leftovers(&mut event_rx);
+            }
+            let Some((appended, inner_committed_record)) = append_outcome else {
+                tracing::error!("首条用户行写入结果缺失（内部错误），本轮不发送");
+                return drain_leftovers(&mut event_rx);
+            };
+            committed_record = inner_committed_record;
+
+            match appended {
                 Ok(id) => {
                     user_msg.id = id;
+                    own_writes.record(id);
                 }
                 Err(e) => {
                     tracing::error!("user 消息持久化失败，中止本轮以避免历史残缺: {e}");
@@ -3813,6 +4551,24 @@ impl TurnManager {
             }
         }
         messages.push(user_msg);
+        // 插队复核的冻结身份：本轮活动 provider 标签 + 会话选择版本 + 会话记录。
+        // 必须在首条用户行**写入之后**建立（R16 R7 P0）；记录用**首条写入事务
+        // 返回的主键**（R18-08）——另读可能看到并发重建后的新行。非 conditional
+        // 路径（无提交身份）仍按当前行取。
+        let interject_witness = self.slash.as_ref().map(|slash| InterjectWitness {
+            slash,
+            channel: &msg.channel,
+            chat_id: &msg.chat_id,
+            // 票面轮用闸门内已证的修订号；无票面轮按当前值（插队复核仍会在闸门内再读）。
+            revision: verified_revision
+                .unwrap_or_else(|| slash.session_revision_of(&msg.channel, &msg.chat_id)),
+            record: committed_record.or_else(|| {
+                self.session
+                    .session_row_id(&msg.channel, &msg.chat_id)
+                    .ok()
+                    .flatten()
+            }),
+        });
 
         // 跨设备续聊说明（docs/multi-device-sync.md §7.8）：会话里有产生于其他设备的消息时，
         // 每次推理的尾部消息里带一段说明，不落库。每个 turn 查一次就够——turn 运行期间
@@ -3909,6 +4665,8 @@ impl TurnManager {
                         &mut messages,
                         &mut event_rx,
                         &mut deferred_messages,
+                        turn_route_tag.as_deref(),
+                        interject_witness.as_ref(),
                     )
                     .await;
                     if !interjections.is_empty() {
@@ -3941,6 +4699,12 @@ impl TurnManager {
                         .chain(state.dynamic.active_schemas().iter())
                         .cloned()
                         .collect();
+                    let view_last_id = messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.id > 0)
+                        .map(|m| m.id)
+                        .unwrap_or(0);
                     let ctx = self.in_turn_ctx(
                         &turn_key,
                         &msg,
@@ -3950,6 +4714,10 @@ impl TurnManager {
                         &in_turn_sink,
                         &view_provenance,
                         &prefix_unavailable,
+                        loaded_watermark,
+                        loaded_boundary_id,
+                        view_last_id,
+                        &own_writes,
                     );
                     in_turn::maybe_auto_compress(&ctx, &mut messages, &mut turn_start).await;
                 }
@@ -4166,6 +4934,12 @@ impl TurnManager {
                                     .chain(state.dynamic.active_schemas().iter())
                                     .cloned()
                                     .collect();
+                                let view_last_id = messages
+                                    .iter()
+                                    .rev()
+                                    .find(|m| m.id > 0)
+                                    .map(|m| m.id)
+                                    .unwrap_or(0);
                                 let ctx = self.in_turn_ctx(
                                     &turn_key,
                                     &msg,
@@ -4175,6 +4949,10 @@ impl TurnManager {
                                     &in_turn_sink,
                                     &view_provenance,
                                     &prefix_unavailable,
+                                    loaded_watermark,
+                                    loaded_boundary_id,
+                                    view_last_id,
+                                    &own_writes,
                                 );
                                 // 压缩（内部摘要请求可能挂到单次超时）同受硬截止约束：
                                 // 否则「临近预算末尾报上下文超限 → 摘要挂起」仍能拖过预算。
@@ -4284,6 +5062,8 @@ impl TurnManager {
                             &mut messages,
                             &mut event_rx,
                             &mut deferred_messages,
+                            turn_route_tag.as_deref(),
+                            interject_witness.as_ref(),
                         )
                         .await;
                         if !interjections.is_empty() {
@@ -4463,6 +5243,8 @@ impl TurnManager {
                         &mut messages,
                         &mut event_rx,
                         &mut deferred_messages,
+                        turn_route_tag.as_deref(),
+                        interject_witness.as_ref(),
                     )
                     .await;
                     if !interjections.is_empty() {
@@ -4529,6 +5311,8 @@ impl TurnManager {
                             Ok((assistant_id, result_id)) => {
                                 assistant_msg.id = assistant_id;
                                 tool_result.id = result_id;
+                                own_writes.record(assistant_id);
+                                own_writes.record(result_id);
                             }
                             Err(e) => {
                                 tracing::error!("循环熔断工具链持久化失败 ({e})，放弃本轮");
@@ -4612,6 +5396,8 @@ impl TurnManager {
                         Ok((assistant_id, result_id)) => {
                             assistant_msg.id = assistant_id;
                             tool_exec.tool_result.id = result_id;
+                            own_writes.record(assistant_id);
+                            own_writes.record(result_id);
                         }
                         Err(e) => {
                             tracing::error!("工具链原子持久化失败 ({e})，放弃本轮");
@@ -4718,6 +5504,7 @@ impl TurnManager {
                             &call_metas,
                         ) {
                             Ok((assistant_id, _)) => {
+                                own_writes.record(assistant_id);
                                 checkpoints.clear();
                                 // 面板直播：中断批次闭合落库后补一次结束事件（全为 aborted
                                 // 占位），直播条目由此盖上行 id——取消确认先于清理出站、
@@ -4748,7 +5535,11 @@ impl TurnManager {
             if !is_cron {
                 // 写一条简短 assistant 确认，保证会话历史可回放、合法（user 之后有 assistant）。
                 let confirm = Message::plain(Role::Assistant, "（已停止当前任务）");
-                if let Err(e) = self.session.append(&msg.channel, &msg.chat_id, &confirm) {
+                let confirm_appended = self.session.append(&msg.channel, &msg.chat_id, &confirm);
+                if let Ok(id) = &confirm_appended {
+                    own_writes.record(*id);
+                }
+                if let Err(e) = confirm_appended {
                     tracing::warn!("取消确认持久化失败: {e}");
                 }
             }
@@ -4794,8 +5585,20 @@ impl TurnManager {
                 } else {
                     Message::plain(Role::Assistant, &text)
                 };
-                match self.session.append(&msg.channel, &msg.chat_id, &final_msg) {
-                    Ok(id) => final_msg.id = id,
+                let assistant_meta = (msg.source() == MessageSource::User)
+                    .then(rclaw_store::web_store::MessageMeta::assistant_chat);
+                let appended = match assistant_meta.as_ref() {
+                    Some(meta) => {
+                        self.session
+                            .append_with_meta(&msg.channel, &msg.chat_id, &final_msg, meta)
+                    }
+                    None => self.session.append(&msg.channel, &msg.chat_id, &final_msg),
+                };
+                match appended {
+                    Ok(id) => {
+                        final_msg.id = id;
+                        own_writes.record(id);
+                    }
                     Err(e) => tracing::warn!("最终回复持久化失败: {e}"),
                 }
                 messages.push(final_msg);

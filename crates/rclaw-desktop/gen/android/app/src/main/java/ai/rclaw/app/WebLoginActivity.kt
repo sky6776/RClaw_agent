@@ -1,0 +1,1194 @@
+package ai.rclaw.app
+
+import android.annotation.SuppressLint
+import android.app.AlertDialog
+import android.content.Intent
+import android.net.Uri
+import android.net.http.SslError
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.view.ViewGroup
+import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONObject
+import java.io.File
+import java.io.RandomAccessFile
+import java.net.URI
+import java.net.URISyntaxException
+
+/**
+ * 免费网页模型的全自动登录窗口（设计稿 §23.3 / §24.2）。
+ *
+ * 独立进程 `:weblogin` + 独立 WebView 数据目录（`setDataDirectorySuffix`），
+ * 与 agent WebView 的 CookieManager 完全隔离；只把**本次会话**的提取结果通过
+ * 显式广播回传主进程，然后清空并结束进程。
+ *
+ * - 只有精确 HTTPS origin（厂商登录域）上的页面允许提取；中间跳转页一律跳过；
+ * - 只回传成功且字段完整的凭据；取消/超时/失败只回传状态；
+ * - 结束后由独立 Handler 删除本会话目录并结束进程（不依赖会被清理的轮询 Handler）。
+ */
+class WebLoginActivity : ComponentActivity() {
+    companion object {
+        private const val LOG_TAG = "web_login"
+        private const val LOGIN_CANCELLED = "登录已取消"
+        private const val LOGIN_TIMEOUT_MS = 600_000L
+        private const val ZAI_CHINA_ORIGIN = "https://zchat.z.ai"
+        private const val MINIMAX_CHINA_ORIGIN = "https://agent.minimax.cn"
+        private const val MINIMAX_GLOBAL_ORIGIN = "https://agent.minimax.io"
+        // 旧 WebView 兼容垫片是登录功能的一部分，release 同样启用。诊断日志可单独关闭。
+        private const val WEB_LOGIN_DIAGNOSTICS = true
+        private const val DEBUG_LINE_BYTES = 2 * 1024
+        private const val DEBUG_FILE_BYTES = 256 * 1024
+        private const val LEGACY_WEBVIEW_SHIM = """
+            (function (origin) {
+                'use strict';
+                if (window !== window.top || window.location.origin !== origin) return;
+
+                function defineIfMissing(target, name, value) {
+                    if (typeof target[name] === 'undefined') {
+                        Object.defineProperty(target, name, {value: value, writable: true, configurable: true});
+                    }
+                }
+
+                if (typeof AbortSignal !== 'undefined' && typeof AbortController === 'function') {
+                    defineIfMissing(AbortSignal, 'timeout', function (milliseconds) {
+                        var delay = Math.trunc(+milliseconds);
+                        if (!isFinite(delay) || delay < 0 || delay > Number.MAX_SAFE_INTEGER) {
+                            throw new TypeError('Invalid AbortSignal timeout');
+                        }
+                        var controller = new AbortController();
+                        function schedule(remaining) {
+                            var interval = Math.min(remaining, 2147483647);
+                            setTimeout(function () {
+                                if (remaining > interval) schedule(remaining - interval);
+                                else controller.abort(new DOMException('The operation timed out', 'TimeoutError'));
+                            }, interval);
+                        }
+                        schedule(delay);
+                        return controller.signal;
+                    });
+                }
+
+                // 仅支持 JSON 数据，循环引用、transfer 和特殊对象无法按原生语义复制。
+                defineIfMissing(window, 'structuredClone', function (value, options) {
+                    if (options && options.transfer != null && Array.from(options.transfer).length) {
+                        throw new DOMException('Transfer is not supported', 'DataCloneError');
+                    }
+                    if (value === undefined) return undefined;
+                    return JSON.parse(JSON.stringify(value));
+                });
+
+                defineIfMissing(String.prototype, 'replaceAll', function (search, replacement) {
+                    if (this == null) throw new TypeError('Invalid replaceAll receiver');
+                    if (search != null) {
+                        var match = search[Symbol.match];
+                        var isRegExp = match === undefined
+                            ? Object.prototype.toString.call(search) === '[object RegExp]'
+                            : Boolean(match);
+                        if (isRegExp) {
+                            var flags = search.flags;
+                            if (flags == null || String(flags).indexOf('g') < 0) {
+                                throw new TypeError('replaceAll requires a global RegExp');
+                            }
+                        }
+                        var replace = search[Symbol.replace];
+                        if (replace != null) return Reflect.apply(replace, search, [this, replacement]);
+                    }
+                    if (typeof this === 'symbol' || typeof search === 'symbol') {
+                        throw new TypeError('Cannot convert a Symbol to a string');
+                    }
+                    var literal = String(search).replace(/[.*+?^{}()$|[\]\\]/g, '\\$&');
+                    return String(this).replace(new RegExp(literal, 'g'), replacement);
+                });
+
+                defineIfMissing(Array.prototype, 'at', function (index) {
+                    if (this == null) throw new TypeError('Invalid Array.at receiver');
+                    var length = Math.min(Math.max(Math.trunc(+this.length) || 0, 0), Number.MAX_SAFE_INTEGER);
+                    var offset = Math.trunc(+index) || 0;
+                    if (offset < 0) offset += length;
+                    return offset >= 0 && offset < length ? this[offset] : undefined;
+                });
+
+                defineIfMissing(Object, 'hasOwn', function (object, key) {
+                    return Object.prototype.hasOwnProperty.call(object, key);
+                });
+            })
+        """
+        /** 串行化：同一时刻只允许一个登录会话（新进程/同一进程复用都适用）。 */
+        private val inSession = java.util.concurrent.atomic.AtomicBoolean(false)
+        /** WebView 数据目录后缀在一个进程里只能设置一次：设置过就拒绝新会话。 */
+        private val dataDirClaimed = java.util.concurrent.atomic.AtomicBoolean(false)
+        const val EXTRA_SESSION = "session"
+        const val EXTRA_VENDOR = "vendor"
+        const val EXTRA_URL = "url"
+        const val EXTRA_COMPLETE = "complete_js"
+        const val EXTRA_EXTRACT = "extract_js"
+        /** 允许回传的 cookie 名（逗号分隔，来自 Rust 侧 LoginSpec）。 */
+        const val EXTRA_COOKIES = "cookies"
+        /** 逐端点 cookie URL（逗号分隔，A07）：只读这些端点会携带的 cookie。 */
+        const val EXTRA_COOKIE_URLS = "cookie_urls"
+        /** Cookie 型厂商：capture 该端点会携带的全部 cookie（不按名单过滤）。 */
+        const val EXTRA_COOKIES_ALL = "cookies_all"
+        const val EXTRA_MODE = "mode"
+        const val EXTRA_PAGE = "page"
+        const val ACTION_RESULT = "ai.rclaw.app.WEB_LOGIN_RESULT"
+        const val ACTION_CANCEL = "ai.rclaw.app.WEB_LOGIN_CANCEL"
+    }
+
+    private var webView: WebView? = null
+    private var siteDialog: AlertDialog? = null
+    private lateinit var session: String
+    private lateinit var vendor: String
+    private lateinit var completeJs: String
+    private lateinit var extractJs: String
+    private val handler = Handler(Looper.getMainLooper())
+    /** 退出专用 Handler：不受 onDestroy 的 removeCallbacks 影响。 */
+    private val exitHandler = Handler(Looper.getMainLooper())
+    private var finished = false
+    private var captchaPolls = 0
+    /** login | captcha（Z.ai 运行时人机验证，§21.1）。 */
+    private var mode = "login"
+    /** 本 Activity 是否取得了进程级占位（未取得者不得释放别人的占位）。 */
+    private var claimed = false
+    /** 初始登录 host，用来限定当前会话所属的厂商域。 */
+    private var originHost = ""
+    /** 允许回传的 cookie 名白名单：额外 cookie 不越过登录隔离边界（A07）。 */
+    private var allowedCookies: Set<String> = emptySet()
+    /** 逐端点 cookie URL：cookie 按「端点会携带」读取，不取整个 profile。 */
+    private var cookieUrls: List<String> = emptyList()
+    private var cookiesAll = false
+    /** 主 frame 文档代次：每次 onPageStarted 递增；提取与取 cookie 必须同代次。 */
+    private var pageGeneration = 0
+    // 轮询看门狗状态（2026-12-05 真机回归缺陷）：poll 的续排全部依赖
+    // evaluateJavascript 回调被投递——回调一旦丢失（renderer 忙/页面切换竞争）
+    // 轮询链永久死亡，complete_js 再真也不会再 verify（真机表现为登录完成后
+    // 窗口永不自动关闭，直到用户按返回）。
+    private var lastPollTickMs = SystemClock.elapsedRealtime()
+    // 轮询轮次令牌：poll() 每次进入自增；回调（JS 采样/verify 回执）只处理
+    // 与当前轮次相等的结果，陈旧结果静默丢弃、不再续排——看门狗复活新轮后，
+    // 旧轮的迟到回调不得再进 verifyExecutor 或与新轮竞争续排（2026-12-05
+    // 对拍修正：光有看门狗不使旧轮失效，同代同源的迟到回调会与新回调双进校验）。
+    private var pollEpoch = 0L
+    // 单一调度权（r11-P1）：true = 队列里已有一个待触发的 poll()。所有续排
+    // 必须经 scheduleNextPoll() 去重，看门狗见 true 就不接管——否则看门狗会
+    // 与已续排的下一轮同时开轮，两轮各自入队校验、互相作废有效回执。
+    private var pendingPoll = false
+    // 当前在飞校验的轮次（-1 = 无）。回执只有等于自己启动轮次才可清除——
+    // 陈旧回执清共享布尔曾让看门狗在真校验在飞时误判空闲（r11-P1 演算）。
+    private var verifyInFlightEpoch = -1L
+    private var lastOffOriginHost = ""
+    private var cancelReceiver: android.content.BroadcastReceiver? = null
+    /** 校验工作线程（单线程串行）：verifyWebLogin 的网络等待不占用 UI 线程（R15-01）。 */
+    private val verifyExecutor: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "rclaw-weblogin-verify").apply { isDaemon = true }
+        }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        session = intent.getStringExtra(EXTRA_SESSION) ?: ""
+        vendor = intent.getStringExtra(EXTRA_VENDOR) ?: ""
+        mode = intent.getStringExtra(EXTRA_MODE) ?: "login"
+        val url = intent.getStringExtra(EXTRA_URL) ?: ""
+        val page = intent.getStringExtra(EXTRA_PAGE) ?: ""
+        completeJs = intent.getStringExtra(EXTRA_COMPLETE) ?: "false"
+        extractJs = intent.getStringExtra(EXTRA_EXTRACT) ?: "({})"
+        allowedCookies = (intent.getStringExtra(EXTRA_COOKIES) ?: "")
+            .split(",")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        cookieUrls = (intent.getStringExtra(EXTRA_COOKIE_URLS) ?: "")
+            .split(",")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        cookiesAll = (intent.getStringExtra(EXTRA_COOKIES_ALL) ?: "") == "1"
+        // 领取必须发生在占进程级状态之前（R24-01）：宿主把「已领取（pid）」当作
+        // 唯一不能放槽的状态，未领取的会话按取消处理。领取/取消都在与 Rust 侧
+        // 相同的跨进程锁目录内串行。
+        if (session.isEmpty()) {
+            finished = true
+            finishAndRemoveTask()
+            return
+        }
+        if (!claimHandshake()) {
+            // 登记缺失/已被取消：只结束自身，不广播、不杀进程（可能是别人的进程）。
+            finished = true
+            finishAndRemoveTask()
+            return
+        }
+        if (!inSession.compareAndSet(false, true)) {
+            // 本进程已有活动会话：放弃本次领取，只结束自己，绝不打断正在使用的登录。
+            abortClaim()
+            finished = true
+            finishAndRemoveTask()
+            return
+        }
+        claimed = true
+        Log.w(LOG_TAG, "handshake_claimed session=$session")
+        writeDebugEvent("handshake_claimed", "mode=$mode")
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                debugWarning("back_cancel_requested")
+                finishWith(error = LOGIN_CANCELLED)
+            }
+        })
+        if ((mode == "login" && url.isEmpty()) ||
+            (mode == "captcha" && page.isEmpty())
+        ) {
+            // 已取得进程占位（R25-01）：保留 PID，走进程退出的失败路径；改回
+            // aborted 会让宿主在旧 Activity 还活着时提前放槽。
+            finishWith(error = "登录参数缺失")
+            return
+        }
+        // 必须在任何 WebView / CookieManager 初始化之前设置独立数据目录。
+        if (Build.VERSION.SDK_INT < 29) {
+            finishWith(error = "unsupported: 系统版本过低，无法隔离登录数据目录")
+            return
+        }
+        if (!dataDirClaimed.compareAndSet(false, true)) {
+            // 同一进程已设置过数据目录（上一个会话刚结束、进程还没退出）：
+            // 再设置会抛异常，直接按 unsupported 回传，由宿主稍后重试新进程。
+            finishWith(error = "unsupported: 登录进程正在退出，请稍后重试")
+            return
+        }
+        val suffix = "weblogin-$session"
+        try {
+            WebView.setDataDirectorySuffix(suffix)
+            Log.w(LOG_TAG, "suffix_set suffix=$suffix")
+        } catch (error: Throwable) {
+            Log.e(LOG_TAG, "suffix_failed type=${error.javaClass.simpleName}")
+            finishWith(error = "unsupported: 无法建立独立数据目录")
+            return
+        }
+        originHost = if (mode == "captcha") {
+            "chat.z.ai"
+        } else {
+            Uri.parse(url).host ?: ""
+        }
+        if (originHost.isEmpty()) {
+            finishWith(error = "登录参数缺失")
+            return
+        }
+        // 进程身份尽早登记（R20-04）：即使随后崩溃/被系统回收（没有结束帧），宿主
+        // 也能按 pid 观测真实退出并清理本会话目录；结束帧只是收尾信号。
+        try {
+            val started = JSONObject()
+            started.put("session", session)
+            started.put("state", "started")
+            started.put("pid", android.os.Process.myPid())
+            sendWebLoginResult(started.toString())
+        } catch (_: Throwable) {
+        }
+        // 取消接收器先于 WebView 创建（R24-01）：注册完成后再核验 abort，
+        // 此后取消一定能被接收器接住，不会出现「取消后仍创建 WebView」的窗口。
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: android.content.Context?, intent: Intent?) {
+                if (intent?.getStringExtra(EXTRA_SESSION) == session) {
+                    finishWith(error = LOGIN_CANCELLED)
+                }
+            }
+        }
+        cancelReceiver = receiver
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(
+                receiver,
+                android.content.IntentFilter(ACTION_CANCEL),
+                android.content.Context.RECEIVER_NOT_EXPORTED,
+            )
+        } else {
+            registerReceiver(receiver, android.content.IntentFilter(ACTION_CANCEL))
+        }
+        // 注册后复查 abort（R23-02）：命中即收尾（此时尚未创建 WebView）。
+        try {
+            val abortMarker = java.io.File(filesDir, "weblogin-$session.abort")
+            if (abortMarker.exists()) {
+                finishWith(error = LOGIN_CANCELLED)
+                return
+            }
+        } catch (_: Throwable) {
+        }
+        val view = try {
+            // 旧版 WebView 只计算带后缀的缓存路径，Crashpad 创建子目录前需要父目录。
+            val directoryName = "webview_$suffix"
+            val dataReady = getDir(directoryName, MODE_PRIVATE).isDirectory
+            val sessionCache = java.io.File(cacheDir, directoryName)
+            val cacheReady = sessionCache.mkdirs() || sessionCache.isDirectory
+            if (!dataReady || !cacheReady) {
+                Log.e(LOG_TAG, "directory_setup_failed dataReady=$dataReady cacheReady=$cacheReady")
+                finishWith(error = "无法创建独立登录目录，请检查存储空间后重试")
+                return
+            }
+            // 仅调试构建开启远程调试；发布版登录页不暴露调试接口。
+            val debuggable =
+                (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+            if (debuggable) {
+                WebView.setWebContentsDebuggingEnabled(true)
+            }
+            Log.w(LOG_TAG, "webview_ctor_begin")
+            WebView(this).also { Log.w(LOG_TAG, "webview_ctor_done") }
+        } catch (error: RuntimeException) {
+            Log.e(LOG_TAG, "init_failed type=${error.javaClass.simpleName}")
+            finishWith(error = "无法初始化登录窗口，请检查系统 WebView 后重试")
+            return
+        }
+
+        webView = view
+        setContentView(view)
+        Log.w(LOG_TAG, "content_set")
+        view.settings.javaScriptEnabled = true
+        view.settings.domStorageEnabled = true
+        view.settings.databaseEnabled = true
+        if (mode == "login" && (vendor == "mimo-web" || vendor == "glm-web")) {
+            view.settings.userAgentString =
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
+        val zaiLogin = mode == "login" && vendor == "zai-web"
+        val regionalOrigin = when {
+            zaiLogin -> ZAI_CHINA_ORIGIN
+            mode == "login" && vendor == "minimax-web" -> MINIMAX_CHINA_ORIGIN
+            else -> null
+        }
+        val shimOrigin = "https://${originHost.lowercase(java.util.Locale.ROOT)}"
+        val shimScript = if (mode == "login" || mode == "captcha") {
+            legacyShimScript(shimOrigin)
+        } else {
+            null
+        }
+        val fallbackShim = if (
+            shimScript != null && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        ) {
+            WebViewCompat.addDocumentStartJavaScript(view, shimScript, setOf(shimOrigin))
+            if (regionalOrigin != null && shimOrigin != regionalOrigin) {
+                WebViewCompat.addDocumentStartJavaScript(
+                    view, legacyShimScript(regionalOrigin), setOf(regionalOrigin),
+                )
+            }
+            null
+        } else {
+            shimScript
+        }
+        if (WEB_LOGIN_DIAGNOSTICS && shimScript != null) {
+            val method = when {
+                fallbackShim == null -> "document_start"
+                mode == "captcha" -> "inline"
+                else -> "page_started"
+            }
+            debugWarning("shim_path", "mode=$mode method=$method")
+        }
+        // 登录页控制台可能包含账号数据，诊断只使用宿主事件。
+        if (WEB_LOGIN_DIAGNOSTICS && shimScript != null) {
+            view.webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(message: ConsoleMessage): Boolean = true
+
+                // 保持未设置 WebChromeClient 时默认不弹 JavaScript 对话框的行为。
+                override fun onJsAlert(view: WebView, url: String, message: String, result: JsResult): Boolean {
+                    result.confirm()
+                    return true
+                }
+
+                override fun onJsBeforeUnload(view: WebView, url: String, message: String, result: JsResult): Boolean {
+                    result.confirm()
+                    return true
+                }
+
+                override fun onJsConfirm(view: WebView, url: String, message: String, result: JsResult): Boolean {
+                    result.cancel()
+                    return true
+                }
+
+                override fun onJsPrompt(
+                    view: WebView,
+                    url: String,
+                    message: String,
+                    defaultValue: String?,
+                    result: JsPromptResult,
+                ): Boolean {
+                    result.cancel()
+                    return true
+                }
+            }
+        }
+        view.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(
+                view: WebView?,
+                url: String?,
+                favicon: android.graphics.Bitmap?,
+            ) {
+                super.onPageStarted(view, url, favicon)
+                // 新文档开始加载：旧代次的提取结果全部作废（A07）。
+                pageGeneration += 1
+                if (mode == "login" && fallbackShim != null && !finished) {
+                    view?.let { injectFallbackShim(it, url) }
+                }
+                debugWarning("page_started", "generation=$pageGeneration")
+            }
+
+            override fun onPageCommitVisible(view: WebView, url: String) {
+                if (finished) return
+                debugWarning("page_committed", "generation=$pageGeneration")
+                // 旧 provider 的 page-start 回调可能还在上一份文档，提交后幂等补试。
+                if (mode == "login" && fallbackShim != null) {
+                    injectFallbackShim(view, url)
+                }
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                writeDebugEvent("page_finished", "generation=$pageGeneration")
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: WebResourceError,
+            ) {
+                if (finished || !request.isForMainFrame) return
+                debugWarning("main_frame_error", "code=${error.errorCode}")
+                finishWith(error = "登录页加载失败（WebView ${error.errorCode}），请检查网络后重试")
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView,
+                request: WebResourceRequest,
+                response: WebResourceResponse,
+            ) {
+                if (!finished && request.isForMainFrame) {
+                    debugWarning("main_frame_http_error", "status=${response.statusCode}")
+                }
+            }
+
+            override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+                debugWarning("ssl_error", "code=${error.primaryError}")
+                handler.cancel()
+            }
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                val fields = "didCrash=${detail.didCrash()}"
+                Log.e(LOG_TAG, "renderer_gone $fields")
+                writeDebugEvent("renderer_gone", fields)
+                finishWith(error = "登录页渲染进程已退出，请重试或更新系统 WebView")
+                return true
+            }
+
+            override fun shouldOverrideUrlLoading(
+                target: WebView?,
+                request: android.webkit.WebResourceRequest?,
+            ): Boolean {
+                val requestUrl = request?.url ?: return false
+                // 只允许 HTTPS；其余交给系统浏览器。
+                return if (requestUrl.scheme == "https") false else {
+                    if (request.isForMainFrame) debugWarning("external_navigation")
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(requestUrl.toString())))
+                    true
+                }
+            }
+        }
+        val provider = WebView.getCurrentWebViewPackage()
+        debugWarning("load_requested", "mode=$mode provider=${provider?.packageName}/${provider?.versionName}")
+        if (mode == "captcha") {
+            // 验证页由宿主内联 HTML 提供（阿里云 Captcha SDK + SceneId）。
+            val captchaPage = if (fallbackShim != null) {
+                page.replaceFirst("</head>", "<script>$fallbackShim</script></head>", ignoreCase = true)
+            } else {
+                page
+            }
+            view.loadDataWithBaseURL("https://chat.z.ai/", captchaPage, "text/html", "utf-8", null)
+            handler.postDelayed(::pollCaptcha, 1200)
+        } else {
+            if (zaiLogin) {
+                siteDialog = AlertDialog.Builder(this)
+                    .setTitle("选择 Z.ai 登录站点")
+                    .setItems(arrayOf("中国站", "国际站")) { _, selection ->
+                        if (!finished) {
+                            view.loadUrl(if (selection == 0) "$ZAI_CHINA_ORIGIN/auth" else url)
+                        }
+                    }
+                    .setOnCancelListener { finishWith(error = LOGIN_CANCELLED) }
+                    .setOnDismissListener { siteDialog = null }
+                    .show()
+            } else {
+                view.loadUrl(url)
+            }
+            handler.postDelayed({
+                val error = if (siteDialog?.isShowing == true) {
+                    "选择 Z.ai 登录站点超时，请重试"
+                } else {
+                    "登录超时。如页面一直空白，请更新系统 WebView 后重试"
+                }
+                finishWith(error = error)
+            }, LOGIN_TIMEOUT_MS)
+            scheduleNextPoll(initialDelayMs = 1500)
+            schedulePollWatchdog()
+        }
+    }
+
+    /** 唯一续排入口：队列里已有待触发轮就不重复排（r11-P1 单一调度权）。 */
+    private fun scheduleNextPoll(initialDelayMs: Long = 1000) {
+        if (pendingPoll || finished) return
+        pendingPoll = true
+        handler.postDelayed({
+            pendingPoll = false
+            poll()
+        }, initialDelayMs)
+    }
+
+    /**
+     * 轮询看门狗（2026-12-05 真机回归缺陷）：poll 的续排全部写在
+     * evaluateJavascript 回调里——回调一旦丢失（renderer 忙/页面切换竞争），
+     * 轮询链永久死亡，complete_js 再真也不会再 verify，登录完成也不会关窗。
+     * 每 3 秒检查一次：「无待排轮、无校验在飞、链超过 5 秒无 tick」才复活
+     * poll（r11-P1：已续排的下一轮不算死链，接管会与之双开轮）。
+     * finishWith 的 removeCallbacksAndMessages 会一并停掉本循环。
+     */
+    private fun schedulePollWatchdog() {
+        handler.postDelayed({
+            if (finished) return@postDelayed
+            val idleMs = SystemClock.elapsedRealtime() - lastPollTickMs
+            if (!pendingPoll && verifyInFlightEpoch == -1L && idleMs > 5000) {
+                debugWarning("poll_watchdog_revive", "idle_ms=$idleMs")
+                poll()
+            }
+            schedulePollWatchdog()
+        }, 3000)
+    }
+
+    /**
+     * 持有跨进程握手锁执行（R24-01）：锁目录与 Rust 侧 `weblogin-<session>.lock`
+     * 同一路径；create_dir 是原子 CAS。持有时间只有一次文件读写。
+     */
+    private fun withHandshakeLock(block: () -> Boolean): Boolean {
+        // 稳定 lock 文件上的内核锁（R25-02）：与 Rust 侧 fcntl 同一机制，进程
+        // 崩溃时由内核释放——不再按时钟抢占、也不按路径删除别人的锁。
+        // 全局锁文件（R26-01）：会话状态按 session 分文件，但跨进程临界区共用
+        // 一个稳定 inode——等待者与新持有者不会锁住不同的 inode。
+        val lockFile = java.io.File(filesDir, "weblogin-handshake.lock")
+        val raf = try {
+            java.io.RandomAccessFile(lockFile, "rw")
+        } catch (_: Throwable) {
+            return false
+        }
+        try {
+            val channel = raf.channel
+            val deadline = System.currentTimeMillis() + 2000
+            var lock: java.nio.channels.FileLock? = null
+            while (lock == null) {
+                lock = try {
+                    channel.tryLock()
+                } catch (_: java.nio.channels.OverlappingFileLockException) {
+                    null
+                } catch (_: Throwable) {
+                    null
+                }
+                if (lock == null) {
+                    if (System.currentTimeMillis() >= deadline) return false
+                    try {
+                        Thread.sleep(20)
+                    } catch (_: InterruptedException) {
+                        return false
+                    }
+                }
+            }
+            try {
+                return block()
+            } finally {
+                try {
+                    lock?.release()
+                } catch (_: Throwable) {
+                }
+            }
+        } finally {
+            try {
+                raf.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** 同目录临时文件写完再原子替换（R25-02）：进程中途退出不会留下半截状态。 */
+    private fun writeStateAtomic(file: java.io.File, text: String): Boolean {
+        return try {
+            val tmp = java.io.File(file.parentFile, file.name + ".tmp")
+            tmp.writeText(text)
+            tmp.renameTo(file)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * 领取本次会话（R24-01）：只有宿主已 `prepared` 的会话才能领取；领取写
+     * `pid=<本进程>`，此后宿主只以真实进程退出为放槽条件。abort 标记存在 = 已被取消。
+     */
+    private fun claimHandshake(): Boolean {
+        return try {
+            withHandshakeLock {
+                if (java.io.File(filesDir, "weblogin-$session.abort").exists()) {
+                    return@withHandshakeLock false
+                }
+                val handshake = java.io.File(filesDir, "weblogin-$session.handshake")
+                if (!handshake.exists()) {
+                    return@withHandshakeLock false
+                }
+                // 单帧判定（R31-02/R32-02）：与宿主同一格式——只剥尾部换行，
+                // 前导空白/混合/半截内容一律拒绝。
+                if (handshake.readText().trimEnd('\n', '\r') != "prepared") {
+                    return@withHandshakeLock false
+                }
+                writeStateAtomic(
+                    handshake,
+                    "pid=" + android.os.Process.myPid() + "\n",
+                )
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** 领取后、WebView 建立前放弃：同一锁内改回 aborted，宿主可立即放槽。 */
+    private fun abortClaim() {
+        try {
+            withHandshakeLock {
+                val handshake = java.io.File(filesDir, "weblogin-$session.handshake")
+                if (handshake.exists()) {
+                    // 单帧判定（R31-02/R32-02）：只剥尾部换行；前导空白不认。
+                    val frame = handshake.readText().trimEnd('\n', '\r')
+                    if (frame.startsWith("pid=")) {
+                        val digits = frame.substring(4)
+                        val pid = digits.toIntOrNull()
+                        if (digits.isNotEmpty() && digits.all { it in '0'..'9' } &&
+                            pid != null && pid > 0 && pid == android.os.Process.myPid()
+                        ) {
+                            writeStateAtomic(handshake, "aborted\n")
+                        }
+                    }
+                }
+                true
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun legacyShimScript(origin: String): String =
+        "$LEGACY_WEBVIEW_SHIM(${JSONObject.quote(origin)});"
+
+    private fun injectFallbackShim(view: WebView, url: String?) {
+        val origin = allowedNavigationOrigin(url) ?: return
+        view.evaluateJavascript(legacyShimScript(origin), null)
+    }
+
+    private fun allowedNavigationOrigin(url: String?): String? {
+        val navigation = try {
+            URI(url ?: return null)
+        } catch (_: URISyntaxException) {
+            return null
+        }
+        if (!navigation.scheme.equals("https", ignoreCase = true)) return null
+        if (navigation.rawUserInfo != null) return null
+        if (navigation.port != -1 && navigation.port != 443) return null
+        val host = navigation.host?.lowercase(java.util.Locale.ROOT) ?: return null
+        val initialHost = originHost.lowercase(java.util.Locale.ROOT)
+        if (mode == "login" && vendor == "zai-web") {
+            return if (host == "chat.z.ai" || host == "zchat.z.ai") "https://$host" else null
+        }
+        if (mode == "login" && vendor == "minimax-web") {
+            return when ("https://$host") {
+                MINIMAX_GLOBAL_ORIGIN -> MINIMAX_GLOBAL_ORIGIN
+                MINIMAX_CHINA_ORIGIN -> MINIMAX_CHINA_ORIGIN
+                else -> null
+            }
+        }
+        if (host == initialHost) return "https://$host"
+        if (mode != "login") return null
+        // 登录协议中的固定厂商域，避免用最后两段标签猜测可注册域。
+        val domain = when (vendor) {
+            "glm-web" -> "chatglm.cn"
+            "deepseek-web" -> "deepseek.com"
+            "kimi-web" -> "kimi.com"
+            "yuanbao-web" -> "tencent.com"
+            "mimo-web" -> "xiaomimimo.com"
+            else -> return null
+        }
+        if (initialHost != domain && !initialHost.endsWith(".$domain")) return null
+        return if (host == domain || host.endsWith(".$domain")) "https://$host" else null
+    }
+
+    private fun poll() {
+        if (finished) return
+        // 单一调度权（r11-P1）：进入本函数即消费「待排」状态并推进轮次——
+        // 任何时刻最多一个待排/在采样轮，看门狗只在既无待排也无校验在飞时接管。
+        pendingPoll = false
+        pollEpoch += 1
+        lastPollTickMs = SystemClock.elapsedRealtime()
+        val view = webView
+        if (view == null) {
+            finishWith(error = "登录窗口未就绪")
+            return
+        }
+        val origin = allowedNavigationOrigin(view.url)
+        if (origin == null) {
+            // 落点诊断（2026-12-05）：非厂商 origin 时此前静默跳过，事后无法
+            // 区分「用户停在哪一页」。只在 host 变化时记一条，不刷屏。
+            val host = try {
+                Uri.parse(view.url ?: "").host?.lowercase() ?: "null"
+            } catch (_: Throwable) {
+                "unparsed"
+            }
+            if (host != lastOffOriginHost) {
+                lastOffOriginHost = host
+                debugWarning("poll_offorigin", "host=$host")
+            }
+            scheduleNextPoll()
+            return
+        }
+        // 回到允许域即复位（r11-P2）：外域 A → 允许域 → 外域 A 的第二次落点
+        // 也要能记上，不能因 host 未变被去重吞掉。
+        lastOffOriginHost = ""
+        val script = """
+            (function (origin) {
+                if (window !== window.top || window.location.origin !== origin) return null;
+                return JSON.stringify({complete: ($completeJs), data: ($extractJs)});
+            })(${JSONObject.quote(origin)})
+        """.trimIndent()
+        // 代次与精确 origin 都须匹配，异步提取期间转到同厂商的另一页也作废；
+        // 轮次令牌不符 = 看门狗已开新轮，本回调整轮作废（不续排）。
+        val generation = pageGeneration
+        val epoch = pollEpoch
+        view.evaluateJavascript(script) { raw ->
+            if (finished) return@evaluateJavascript
+            if (epoch != pollEpoch || generation != pageGeneration ||
+                allowedNavigationOrigin(view.url) != origin
+            ) {
+                return@evaluateJavascript
+            }
+            val parsed = try {
+                // evaluateJavascript 返回 JSON 编码的字符串：先解出内层 JSON。
+                val inner = JSONObject("{\"v\":$raw}").optString("v", "")
+                JSONObject(inner)
+            } catch (error: Throwable) {
+                debugWarning("poll_eval_unparseable", "type=${error.javaClass.simpleName}")
+                scheduleNextPoll()
+                return@evaluateJavascript
+            }
+            // HttpOnly 登录态（MiMo 的 xiaomichatbot_serviceToken，2026-12-05
+            // 官网实测真名；旧名 serviceToken 不存在 → 完成判定永假 → 窗口永远
+            // 不完成）：document.cookie 看不到，用 CookieManager（HttpOnly 可见、
+            // 与下方逐端点采样同源同路径）在回调里直接判一次完成 cookie 表——
+            // 探针必须落在 API 端点路径上（根路径看不到对应 cookie，P1-07），
+            // 且在回调里取值避免用到等待期间过期的旧快照。
+            var cookieComplete = false
+            if (vendor == "mimo-web") {
+                val jar = CookieManager.getInstance()
+                cookieComplete = cookieUrls.any { endpoint ->
+                    (jar.getCookie(endpoint) ?: "").split(";").any {
+                        val kv = it.trim().split("=", limit = 2)
+                        kv.size == 2 && kv[0].trim() == "xiaomichatbot_serviceToken" && kv[1].length > 10
+                    }
+                }
+            }
+            if (!parsed.optBoolean("complete", false) && !cookieComplete) {
+                scheduleNextPoll()
+                return@evaluateJavascript
+            }
+            // 逐端点读取（A07）：只取各端点实际会携带的 cookie；同名不同值
+            // 视为来源歧义，整轮作废（下次轮询重来）。
+            var cookies = "{}"
+            run {
+                val merged = linkedMapOf<String, String>()
+                val byUrl = linkedMapOf<String, org.json.JSONObject>()
+                val ambiguousByUrl = org.json.JSONObject()
+                // A07/R18-03/R20-06/R21-05/R22-10：只按逐端点表读并保留端点归属；
+                // 同一 URL 内同名异值按 URL 记录（含空值与非空值重复），交隔离进程
+                // 按用途拒绝；不同用途允许同名异值；空端点写入空表（与漏采区分）。
+                for (endpoint in cookieUrls) {
+                    if (vendor == "zai-web" && !endpoint.startsWith("$origin/")) continue
+                    val per = linkedMapOf<String, String>()
+                    val raw = linkedMapOf<String, String>()
+                    val urlAmbiguous = linkedSetOf<String>()
+                    val header = CookieManager.getInstance().getCookie(endpoint) ?: ""
+                    for (pair in header.split(";")) {
+                        val kv = pair.split("=", limit = 2)
+                        if (kv.size != 2) continue
+                        val name = kv[0].trim()
+                        val value = kv[1].trim()
+                        if (name.isEmpty()) continue
+                        if (!cookiesAll && name !in allowedCookies) continue
+                        val existing = raw[name]
+                        if (existing != null && existing != value) {
+                            urlAmbiguous.add(name)
+                            continue
+                        }
+                        raw.putIfAbsent(name, value)
+                        if (value.isEmpty()) continue
+                        per.putIfAbsent(name, value)
+                    }
+                    if (urlAmbiguous.isNotEmpty()) {
+                        ambiguousByUrl.put(endpoint, org.json.JSONArray(urlAmbiguous.toList()))
+                    }
+                    byUrl[endpoint] = org.json.JSONObject(per)
+                    for ((name, value) in per) {
+                        merged.putIfAbsent(name, value)
+                    }
+                }
+                val out = org.json.JSONObject()
+                out.put("all", org.json.JSONObject(merged))
+                val byUrlJson = org.json.JSONObject()
+                for ((endpoint, per) in byUrl) byUrlJson.put(endpoint, per)
+                out.put("byUrl", byUrlJson)
+                out.put("ambiguousByUrl", ambiguousByUrl)
+                cookies = out.toString()
+            }
+            // R15-01：verifyWebLogin 内部 block_on 真实网络（单次超时 20s），
+            // 绝不能在 UI 线程跑。UI 线程只捕获不可变材料；校验在工作线程，
+            // 结果回 UI 线程复核代次/origin/finished 后才终态——迟到/过期的
+            // 校验结果不会产生任何回执。
+            val scriptJson = (parsed.optJSONObject("data") ?: JSONObject()).toString()
+            val cookiesArg = cookies.toString()
+            debugWarning("login_verify_started", "generation=$generation origin=$origin")
+            verifyInFlightEpoch = epoch
+            verifyExecutor.execute {
+                val verified = try {
+                    NativeBridge.verifyWebLogin(vendor, origin, scriptJson, cookiesArg)
+                } catch (error: Throwable) {
+                    "error:" + (error.message ?: "verifyWebLogin 调用失败")
+                }
+                handler.post {
+                    // 回执只清除自己启动的那次在飞（r11-P1）：陈旧回执清共享
+                    // 布尔曾让看门狗在真校验在飞时误判空闲、再开新轮作废有效回执。
+                    if (epoch == verifyInFlightEpoch) verifyInFlightEpoch = -1L
+                    if (finished) return@post
+                    // 迟到回执（R15-02/A09）：无论成功/失败，轮次、代次或 origin
+                    // 已变就作废——失败帧也不得关掉当前页；陈旧回执不续排，
+                    // 由当前轮的回调或看门狗接管调度。
+                    if (epoch != pollEpoch || generation != pageGeneration ||
+                        allowedNavigationOrigin(view.url) != origin
+                    ) {
+                        return@post
+                    }
+                    when {
+                        verified == "not_ready" -> {
+                            debugWarning("login_verify_not_ready", "generation=$generation origin=$origin")
+                            scheduleNextPoll()
+                        }
+                        verified.startsWith("error:") -> {
+                            finishWith(error = verified.removePrefix("error:"))
+                        }
+                        else -> {
+                            // 版本化结果：只接受 protocol=1 的 ready 载荷，并取出
+                            // 最小凭据本体（含到期元数据）跨进程回传；结构不符按
+                            // 失败处理，不猜字段（R15-02）。
+                            val credential = try {
+                                val payload = JSONObject(verified)
+                                if (payload.optString("state") != "ready" ||
+                                    payload.optInt("protocol", 0) != 1
+                                ) {
+                                    finishWith(error = "登录材料校验结果不兼容，请更新客户端后重试")
+                                    return@post
+                                }
+                                payload.getJSONObject("credential")
+                            } catch (error: Throwable) {
+                                finishWith(error = "登录材料校验结果损坏")
+                                return@post
+                            }
+                            val result = JSONObject()
+                            result.put("session", session)
+                            result.put("vendor", vendor)
+                            result.put("state", "ready")
+                            result.put("credential", credential)
+                            finishWith(payload = result.toString())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 验证码模式：读取页面回填的 `window.__rclawCaptcha`。 */
+    private fun pollCaptcha() {
+        if (finished) return
+        captchaPolls += 1
+        if (captchaPolls > 300) {
+            finishWith(error = "验证超时")
+            return
+        }
+        webView?.evaluateJavascript("(window.__rclawCaptcha || '')") { raw ->
+            if (finished) return@evaluateJavascript
+            val token = try {
+                JSONObject("{\"v\":$raw}").optString("v", "")
+            } catch (_: Throwable) {
+                ""
+            }
+            if (token.isEmpty()) {
+                handler.postDelayed(::pollCaptcha, 1000)
+                return@evaluateJavascript
+            }
+            val result = JSONObject()
+            result.put("session", session)
+            result.put("vendor", vendor)
+            result.put("state", "ready")
+            result.put("captcha", token)
+            finishWith(payload = result.toString())
+        } ?: finishWith(error = "验证窗口未就绪")
+    }
+
+    private fun parseCookieHeader(header: String?, allow: Set<String>): JSONObject {
+        val out = JSONObject()
+        if (header.isNullOrEmpty()) return out
+        for (part in header.split(';')) {
+            val index = part.indexOf('=')
+            if (index <= 0) continue
+            val name = part.substring(0, index).trim()
+            val value = part.substring(index + 1).trim()
+            // 只回传 LoginSpec 声明的名字：额外 cookie 不越过登录隔离边界（A07）。
+            if (name.isNotEmpty() && value.isNotEmpty() && allow.contains(name)) {
+                out.put(name, value)
+            }
+        }
+        return out
+    }
+
+    /** 清理本次会话的数据目录（只删 weblogin-<session>）。 */
+    /** 清理本会话数据目录；返回「候选目录全部确认不存在」。有界重试（A08）。 */
+    private fun cleanupSessionDataDir(): Boolean {
+        return try {
+            val base = filesDir.parentFile ?: return false
+            val candidates = listOf(
+                java.io.File(base, "app_webview_weblogin-$session"),
+                java.io.File(java.io.File(base, "app_webview"), "weblogin-$session"),
+                java.io.File(cacheDir, "webview_weblogin-$session"),
+            )
+            var clean = false
+            for (attempt in 0 until 3) {
+                for (dir in candidates) {
+                    if (dir.exists()) dir.deleteRecursively()
+                }
+                clean = candidates.all { !it.exists() }
+                if (clean) break
+                if (attempt < 2) Thread.sleep(120)
+            }
+            clean
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun debugWarning(event: String, fields: String = "") {
+        Log.w(LOG_TAG, if (fields.isEmpty()) event else "$event $fields")
+        writeDebugEvent(event, fields)
+    }
+
+    private fun writeDebugEvent(event: String, fields: String = "") {
+        // 只在本进程领取到宿主会话后建目录。同步写入，避免退出时丢掉队列中的诊断。
+        if (!WEB_LOGIN_DIAGNOSTICS || !claimed) return
+        try {
+            val dir = File(filesDir, "agent")
+            if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) return
+            val prefix = "${System.currentTimeMillis()}|$event|session=$session pid=${android.os.Process.myPid()}"
+            val detail = fields.take(DEBUG_LINE_BYTES).replace('\r', ' ').replace('\n', ' ')
+            val encoded = (if (detail.isEmpty()) prefix else "$prefix $detail").toByteArray(Charsets.UTF_8)
+            var end = minOf(encoded.size, DEBUG_LINE_BYTES - 1)
+            while (end < encoded.size && (encoded[end].toInt() and 0xc0) == 0x80) {
+                end -= 1
+            }
+            val newline = '\n'.code.toByte()
+            val line = encoded.copyOf(end + 1)
+            line[end] = newline
+
+            RandomAccessFile(File(dir, "weblogin-debug.log"), "rw").use { log ->
+                val size = log.length()
+                if (size + line.size > DEBUG_FILE_BYTES) {
+                    // 保留末尾约一半，跳过首段可能被截断的 UTF-8 日志行。
+                    val tail = ByteArray(DEBUG_FILE_BYTES / 2)
+                    log.seek(size - tail.size)
+                    log.readFully(tail)
+                    val firstNewline = tail.indexOf(newline)
+                    log.seek(0)
+                    if (firstNewline >= 0) {
+                        val start = firstNewline + 1
+                        log.write(tail, start, tail.size - start)
+                    }
+                    log.setLength(log.filePointer)
+                } else {
+                    log.seek(size)
+                }
+                log.write(line)
+            }
+        } catch (_: Exception) {
+            // 文件诊断失败时仍按原流程加载页面和交接终态。
+        }
+    }
+
+    private fun sendWebLoginResult(payload: String) {
+        try {
+            sendBroadcast(
+                Intent(this, WebLoginReceiver::class.java)
+                    .setAction(ACTION_RESULT)
+                    .putExtra("result", payload),
+            )
+        } catch (error: RuntimeException) {
+            debugWarning("result_broadcast_failed", "type=${error.javaClass.simpleName}")
+        }
+    }
+
+    private fun finishWith(payload: String? = null, error: String? = null) {
+        if (finished) return
+        finished = true
+        siteDialog?.dismiss()
+        siteDialog = null
+        val result = JSONObject()
+        result.put("session", session)
+        result.put("vendor", vendor)
+        val broadcast: String = if (payload != null) {
+            payload
+        } else {
+            result.put("state", if (error?.startsWith("unsupported") == true) "unsupported" else "error")
+            result.put("error", error ?: "登录失败")
+            result.toString()
+        }
+        val cancelled = payload == null && error == LOGIN_CANCELLED
+        if (cancelled) {
+            // 纯状态取消帧可以先交给宿主，放槽仍由宿主验证实际退出及清理。
+            debugWarning("cancel_delivery")
+            sendWebLoginResult(broadcast)
+        }
+        val view = webView
+        webView = null
+        if (view != null) {
+            try {
+                (view.parent as? ViewGroup)?.removeView(view)
+                view.destroy()
+            } catch (_: Throwable) {
+            }
+            // 取消时直接清理整个独立 profile，避免同步 flush 阻塞退出。
+            if (!cancelled) {
+                try {
+                    CookieManager.getInstance().removeAllCookies(null)
+                    CookieManager.getInstance().flush()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        handler.removeCallbacksAndMessages(null)
+        verifyExecutor.shutdownNow()
+        finishAndRemoveTask()
+        // 清理后再次投递终态并启动有界交接。宿主独立校验进程退出和目录清理。
+        exitHandler.postDelayed({
+            val cleaned = cleanupSessionDataDir()
+            debugWarning("terminal_delivery", "state=${result.optString("state", "ready")} cleaned=$cleaned")
+            sendWebLoginResult(broadcast)
+            scheduleHandoffRound(broadcast, cleaned, 1)
+        }, 300)
+    }
+
+    /**
+     * 交接循环（R28-03）：每轮尝试把终态**加密落盘**并检查宿主确认（ack）。
+     * - 宿主已确认接收（ack 文件，R28-03）或密文已成功落盘 → 发 exited 帧
+     *   并结束进程；
+     * - 预算耗尽（20 轮 × 250ms ≈ 5s）→ 同样收尾：宿主将按「无结果」给出
+     *   明确的可重试失败，不再静默丢失；
+     * - 未确认期间每轮重发一次终态广播（接收器按 active/claimed 去重，安全）。
+     */
+    /**
+     * 交接循环（R28-03/R30-08）：预算判断（round >= 20）在**必达路径**上，
+     * 单次加密/落盘/广播的异常只损失该轮尝试，绝不会跳过预算或退出收尾；
+     * 从第 1 轮起计数，第 20 轮直接进入退出收尾，不再投递下一轮。
+     */
+    private fun scheduleHandoffRound(payload: String, cleaned: Boolean, round: Int) {
+        exitHandler.postDelayed({
+            // 先查宿主确认（R29-04）：ack 已在就结束交接（无需再加密落盘）。
+            val acked = try {
+                java.io.File(filesDir, "weblogin-$session.ack").exists()
+            } catch (_: Throwable) {
+                false
+            }
+            if (acked || round >= 20) {
+                debugWarning("handoff_exit", "acked=$acked cleaned=$cleaned")
+                finishHandoff(cleaned)
+                return@postDelayed
+            }
+            // 尝试本轮：终态先**加密**再原子落盘（R27-02，§21.3 禁止凭据
+            // 明文落盘）；加密失败宁可不落文件（广播仍是第一通道）。
+            var persisted = false
+            try {
+                val cipherText = SecureStore.encrypt(payload)
+                if (cipherText.isNotEmpty()) {
+                    val resultFile = java.io.File(filesDir, "weblogin-$session.result")
+                    persisted = writeStateAtomic(resultFile, cipherText)
+                }
+            } catch (_: Throwable) {
+            }
+            if (persisted) {
+                // 文件兜底已就位：宿主可随时领取，正常结束。
+                debugWarning("handoff_exit", "persisted=true cleaned=$cleaned")
+                finishHandoff(cleaned)
+                return@postDelayed
+            }
+            // 尚未确认：再广播一次终态并继续等待（有界）。
+            sendWebLoginResult(payload)
+            scheduleHandoffRound(payload, cleaned, round + 1)
+        }, 250)
+    }
+
+    /** 退出收尾（R19-05/R30-08/R31-11）：exited 帧 + 杀进程；cleaned 只表示
+     *  本进程的目录清理尝试结果，宿主以「进程真实退出 + 宿主自己清理」为准。
+     *  killProcess 抛错或未生效时用 exitProcess 作备用退出路径。 */
+    private fun finishHandoff(cleaned: Boolean) {
+        try {
+            val exited = JSONObject()
+            exited.put("session", session)
+            exited.put("state", "exited")
+            exited.put("pid", android.os.Process.myPid())
+            exited.put("cleaned", cleaned)
+            sendWebLoginResult(exited.toString())
+        } catch (_: Throwable) {
+        }
+        try {
+            android.os.Process.killProcess(android.os.Process.myPid())
+        } catch (_: Throwable) {
+        }
+        kotlin.system.exitProcess(0)
+    }
+
+    override fun onDestroy() {
+        writeDebugEvent("activity_destroyed", "finished=$finished")
+        if (claimed) {
+            inSession.set(false)
+        }
+        try {
+            cancelReceiver?.let { unregisterReceiver(it) }
+        } catch (_: Throwable) {
+        }
+        cancelReceiver = null
+        handler.removeCallbacksAndMessages(null)
+        // 用户返回/系统销毁：复用 finishWith 的同一条终止路径（WebView 销毁、
+        // Cookie 清理、结果帧、目录清理、exited 帧、杀进程全在一条链上），
+        // 不再各写一份（R18-04：两份实现曾漏发 exited 帧）。
+        if (!finished) {
+            Log.w(LOG_TAG, "activity_destroyed")
+            finishWith(error = LOGIN_CANCELLED)
+        }
+        verifyExecutor.shutdownNow()
+        super.onDestroy()
+    }
+}

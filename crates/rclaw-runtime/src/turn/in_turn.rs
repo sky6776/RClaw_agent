@@ -91,6 +91,65 @@ pub(super) struct InTurnContext<'a> {
     /// 不再每迭代重读一遍完整活动视图。turn 级状态，由调用方按 turn 持有（原子量只为让
     /// 持有它的 turn future 保持 `Send`，没有跨线程竞争）。
     pub(super) prefix_unavailable: &'a AtomicBool,
+    /// 与内存视图**同一读快照**的会话水位（装载结果携带）。轮内压缩必须核对
+    /// 「当前水位里新增的行都在内存视图里」，否则不能给旧材料背书（R18 P1-04）。
+    pub(super) loaded_watermark: Option<rclaw_store::session::SessionWatermark>,
+    /// 内存视图里最后一条已持久化消息的行 id（0 = 没有）。与当前水位的
+    /// `max_message_id` 相等，才说明装载之后没有本进程外的行写入；boundary 行
+    /// 不在视图里（摘要已折叠），用 `loaded_boundary_id` / own boundary 补上。
+    pub(super) view_last_id: i64,
+    /// 装载期本次加载刚落库的 boundary 行 id（无 = None）：视图见证要算上它。
+    pub(super) loaded_boundary_id: Option<i64>,
+    /// 本轮**经事务确认**的持久化写入（消息行 + boundary）：预期水位只能由
+    /// 装载快照加这些写入推进，任何解释不了的差异都放弃本次摘要（R19 P1-05）。
+    pub(super) own_writes: &'a OwnWriteWitness,
+}
+
+/// 本轮自身持久化写入的见证：每落库一行记一次 id。
+#[derive(Default)]
+pub(super) struct OwnWriteWitness {
+    appends: std::sync::atomic::AtomicU64,
+    max_id: std::sync::atomic::AtomicI64,
+    /// 最近一次本轮 boundary 行 id（不在消息视图里，单独记）。
+    boundary: std::sync::atomic::AtomicI64,
+}
+
+impl OwnWriteWitness {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// 记录一条本轮经事务确认写入的消息行（id<=0 = 未落库，忽略）。
+    pub(super) fn record(&self, id: i64) {
+        if id <= 0 {
+            return;
+        }
+        self.appends
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.max_id
+            .fetch_max(id, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 本轮写入的 boundary（压缩摘要行）。
+    pub(super) fn record_boundary(&self, id: i64) {
+        if id > 0 {
+            self.boundary
+                .fetch_max(id, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.record(id);
+    }
+
+    pub(super) fn boundary_id(&self) -> i64 {
+        self.boundary.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn appends(&self) -> u64 {
+        self.appends.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn max_id(&self) -> i64 {
+        self.max_id.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// microcompact：请求视图的本地剪枝（ZCode `microcompact.ts` 的移植）。
@@ -378,17 +437,67 @@ async fn compress_head_region(
     } else {
         ctx.view.trimmed_summary.as_deref()
     };
+    let plan = assemble_compressed_history(&head, &policy);
+    // 来源行/版本与消息水位在摘要调用之前读取，但**必须与装载材料对齐**：
+    // 当前水位的最大行 id 要等于内存视图最后一条持久化消息——不等说明装载之后
+    // 有本进程外的行写入，旧材料不能按新水位背书（R18 P1-04）。装载快照还要
+    // 证明会话行没有换代。通过后才用作摘要 extras 与落库 CAS 的同一见证。
+    let Some(loaded_watermark) = ctx.loaded_watermark else {
+        return false;
+    };
+    // 裁剪视图：前缀材料与水位来自同一次读（R21 P1-05）；完整视图没有前缀，
+    // 在摘要调用前读一次水位作为落库 CAS 底本。
+    let Some(source_watermark) = (if ctx.view.complete {
+        ctx.history.active_watermark(ctx.key)
+    } else {
+        trimmed_prefix.watermark
+    }) else {
+        return false;
+    };
+    // 预期水位 = 装载快照 + 本轮经事务确认的写入；与当前水位逐项相等才算材料
+    // 与库一致（R19 P1-05）。`view_last_id` 保证这些行确实在内存视图里。
+    let expected_max = loaded_watermark.max_message_id.max(ctx.own_writes.max_id());
+    let expected_count = loaded_watermark.message_count + ctx.own_writes.appends() as i64;
+    // 视图见证：视图最后一条持久化行，加上不在视图里的 boundary 行（装载期 / 本轮）。
+    // 直接用 `view_last_id` 比较会把「刚压缩过」误判成本进程外写入（R20 P1-05）。
+    let view_witness = ctx
+        .view_last_id
+        .max(ctx.loaded_boundary_id.unwrap_or(0))
+        .max(ctx.own_writes.boundary_id());
+    if source_watermark.row_id != loaded_watermark.row_id
+        || source_watermark.max_message_id != expected_max
+        || source_watermark.max_message_id != view_witness
+        || source_watermark.message_count != expected_count
+        // 来源版本也要与装载快照一致（R20 P1-05）：只改来源标记的写入不推进
+        // 消息水位，但仍可能发生在采样之前，旧材料不能按新版本背书。
+        || source_watermark.source_version != loaded_watermark.source_version
+    {
+        tracing::debug!(
+            "轮内压缩跳过：装载后出现本进程外的会话写入（material last id {}, watermark max {}, counts {} -> {}）",
+            ctx.view_last_id,
+            source_watermark.max_message_id,
+            loaded_watermark.message_count,
+            source_watermark.message_count
+        );
+        tracing::debug!(
+            "轮内压缩见证：expected max {expected_max} / count {expected_count}，own appends {}",
+            ctx.own_writes.appends()
+        );
+        return false;
+    }
     let completed = match ctx
         .history
         .summarize(
             &head,
+            plan,
             ctx.msg,
             ctx.cancel,
-            policy,
             SummaryExtras {
                 fallback_previous_summary,
                 trimmed_prefix: &trimmed_prefix.messages,
                 trimmed_prefix_opening: trimmed_prefix.opening_len,
+                source_row: Some(source_watermark.row_id),
+                source_version: Some(source_watermark.source_version),
                 ..SummaryExtras::default()
             },
             ctx.sink,
@@ -418,20 +527,38 @@ async fn compress_head_region(
         return false;
     }
 
+    let used_fallback = completed.used_fallback;
     let after_bytes = history_serialized_bytes(&completed.compressed);
+    let summary_len = completed.summary.len();
+
+    // 落库 compaction boundary（本轮已持久化的尾区消息自然落在 kept 段）；
+    // 失败只压内存，库中保留原历史（下次 load 再压）。来源/水位 CAS 失败（摘要
+    // 期间有新行/来源写入）则**丢弃本次摘要**，不把不成立的压缩视图留在内存
+    //（R15 P1-05 / R17 P1-04）。
+    let (compressed_head, persist_error, boundary_id) =
+        ctx.history
+            .persist_compaction_checked(ctx.key, completed, true, Some(source_watermark));
+    if persist_error.is_none() {
+        // 本次 boundary 也是本轮经事务确认的写入：预期水位要计它一次。id 用落库
+        // 事务实际插入的值，不能从压缩视图末尾反推（R20 P1-05）。
+        if let Some(boundary_id) = boundary_id {
+            ctx.own_writes.record_boundary(boundary_id);
+        }
+    }
+    if matches!(
+        persist_error.as_deref(),
+        Some(crate::turn::history::COMPACTION_SUPERSEDED)
+            | Some(crate::turn::history::COMPACTION_SESSION_MISSING)
+    ) {
+        return false;
+    }
     ctx.history.record_compression_outcome(
         ctx.key,
         before_bytes,
         after_bytes,
         watermark,
-        completed.used_fallback,
+        used_fallback,
     );
-    let summary_len = completed.summary.len();
-
-    // 落库 compaction boundary（本轮已持久化的尾区消息自然落在 kept 段）；
-    // 失败只压内存，库中保留原历史（下次 load 再压）。
-    let (compressed_head, _persist_error) =
-        ctx.history.persist_compaction(ctx.key, completed, true);
 
     // 重建内存历史：compressed_head ++ 本轮尾区（含不落盘的临时上下文，整段原样保留）。
     let tail = messages.split_off(head_len);
@@ -478,10 +605,16 @@ async fn compress_head_region(
 /// 视图首条本就是会话开头时没有前缀（空的 `Loaded`）。
 fn load_trimmed_prefix(ctx: &InTurnContext<'_>, head: &[Message]) -> TrimmedPrefixLoad {
     let Some(first_id) = head.iter().map(|m| m.id).find(|id| *id > 0) else {
-        return TrimmedPrefixLoad::Loaded(TrimmedPrefix::default());
+        // 视图里没有持久化首条：没有前缀素材，但水位仍按一次读取给出见证。
+        return TrimmedPrefixLoad::Loaded(TrimmedPrefix {
+            messages: Vec::new(),
+            opening_len: 0,
+            watermark: ctx.history.active_watermark(ctx.key),
+        });
     };
-    let full = match ctx.history.load_active_view(ctx.msg) {
-        Ok(full) => full,
+    // 前缀材料与水位必须同一次读（R21 P1-05）。
+    let (full, watermark) = match ctx.history.load_active_view_with_watermark(ctx.msg) {
+        Ok(view) => view,
         Err(e) => {
             tracing::warn!(
                 "轮内压缩读取完整活动视图失败，本次压缩放弃（被裁掉的前缀必须进摘要）({}:{}): {e}",
@@ -501,7 +634,11 @@ fn load_trimmed_prefix(ctx: &InTurnContext<'_>, head: &[Message]) -> TrimmedPref
         return TrimmedPrefixLoad::Superseded;
     };
     if split == 0 {
-        return TrimmedPrefixLoad::Loaded(TrimmedPrefix::default());
+        return TrimmedPrefixLoad::Loaded(TrimmedPrefix {
+            messages: Vec::new(),
+            opening_len: 0,
+            watermark,
+        });
     }
     // 上一 boundary 的受保护头部 = 活动视图里摘要载体之前的那几条（store 按 `head_until`
     // 拼在最前面）。它们落在前缀里的部分从未被摘要过，本次 boundary（`protect_first = 0`）
@@ -524,6 +661,7 @@ fn load_trimmed_prefix(ctx: &InTurnContext<'_>, head: &[Message]) -> TrimmedPref
     TrimmedPrefixLoad::Loaded(TrimmedPrefix {
         messages,
         opening_len,
+        watermark,
     })
 }
 
@@ -535,6 +673,8 @@ struct TrimmedPrefix {
     /// `messages` 开头按受保护头部对待的条数：上一 boundary 的受保护头部；没有上一 boundary
     /// 时是会话开头 `protect_first` 条。
     opening_len: usize,
+    /// 与 `messages` 同一次读快照的会话水位（R21 P1-05）。
+    watermark: Option<rclaw_store::session::SessionWatermark>,
 }
 
 enum TrimmedPrefixLoad {
@@ -777,6 +917,15 @@ mod tests {
         let key = TurnKey::from_msg(&msg);
         let cancel = CancellationToken::new();
         let prefix_unavailable = AtomicBool::new(false);
+        let view_last_id = messages
+            .iter()
+            .rev()
+            .find(|message| message.id > 0)
+            .map(|message| message.id)
+            .unwrap_or(0);
+        let own_writes = OwnWriteWitness::new();
+        // 本轮 user 消息已由调用方落库：按新契约登记为本轮写入见证。
+        own_writes.record(view_last_id);
         let ctx = InTurnContext {
             history: &turn_loader,
             opts: &turn_opts,
@@ -788,6 +937,10 @@ mod tests {
             sink: &sink,
             view: &loaded.provenance,
             prefix_unavailable: &prefix_unavailable,
+            loaded_watermark: loaded.watermark,
+            view_last_id,
+            loaded_boundary_id: loaded.boundary_id,
+            own_writes: &own_writes,
         };
         assert!(
             maybe_auto_compress(&ctx, &mut messages, &mut turn_start).await,
@@ -915,6 +1068,15 @@ mod tests {
         let key = TurnKey::from_msg(&msg);
         let cancel = CancellationToken::new();
         let prefix_unavailable = AtomicBool::new(false);
+        let view_last_id = messages
+            .iter()
+            .rev()
+            .find(|message| message.id > 0)
+            .map(|message| message.id)
+            .unwrap_or(0);
+        let own_writes = OwnWriteWitness::new();
+        // 本轮 user 消息已由调用方落库：按新契约登记为本轮写入见证。
+        own_writes.record(view_last_id);
         let ctx = InTurnContext {
             history: &turn_loader,
             opts: &turn_opts,
@@ -926,6 +1088,10 @@ mod tests {
             sink: &sink,
             view: &loaded.provenance,
             prefix_unavailable: &prefix_unavailable,
+            loaded_watermark: loaded.watermark,
+            view_last_id,
+            loaded_boundary_id: loaded.boundary_id,
+            own_writes: &own_writes,
         };
         assert!(
             maybe_auto_compress(&ctx, &mut messages, &mut turn_start).await,
@@ -1006,6 +1172,13 @@ mod tests {
         let key = TurnKey::from_msg(&msg);
         let cancel = CancellationToken::new();
         let prefix_unavailable = AtomicBool::new(false);
+        let view_last_id = messages
+            .iter()
+            .rev()
+            .find(|message| message.id > 0)
+            .map(|message| message.id)
+            .unwrap_or(0);
+        let own_writes = OwnWriteWitness::new();
         let ctx = InTurnContext {
             history: &turn_loader,
             opts: &turn_opts,
@@ -1017,6 +1190,10 @@ mod tests {
             sink: &sink1,
             view: &loaded.provenance,
             prefix_unavailable: &prefix_unavailable,
+            loaded_watermark: loaded.watermark,
+            view_last_id,
+            loaded_boundary_id: loaded.boundary_id,
+            own_writes: &own_writes,
         };
         let before = messages.clone();
         assert!(!maybe_auto_compress(&ctx, &mut messages, &mut turn_start).await);
@@ -1039,6 +1216,7 @@ mod tests {
         let loader2 = loader(&session2, &layout2, &turn_opts);
         let (sink2, requests2) = sink(&layout2, "新摘要正文");
         let sticky = AtomicBool::new(true);
+        let own_writes = OwnWriteWitness::new();
         let ctx2 = InTurnContext {
             history: &loader2,
             opts: &turn_opts,
@@ -1050,6 +1228,10 @@ mod tests {
             sink: &sink2,
             view: &loaded.provenance,
             prefix_unavailable: &sticky,
+            loaded_watermark: None,
+            view_last_id: 0,
+            loaded_boundary_id: None,
+            own_writes: &own_writes,
         };
         assert!(!maybe_auto_compress(&ctx2, &mut messages, &mut turn_start).await);
         assert!(!reactive_compress(&ctx2, &mut messages, &mut turn_start).await);
@@ -1115,6 +1297,15 @@ mod tests {
         let key = TurnKey::from_msg(&msg);
         let cancel = CancellationToken::new();
         let prefix_unavailable = AtomicBool::new(false);
+        let view_last_id = messages
+            .iter()
+            .rev()
+            .find(|message| message.id > 0)
+            .map(|message| message.id)
+            .unwrap_or(0);
+        let own_writes = OwnWriteWitness::new();
+        // 本轮 user 消息已由调用方落库：按新契约登记为本轮写入见证。
+        own_writes.record(view_last_id);
         let ctx = InTurnContext {
             history: &turn_loader,
             opts: &opts,
@@ -1126,6 +1317,10 @@ mod tests {
             sink: &sink,
             view: &loaded.provenance,
             prefix_unavailable: &prefix_unavailable,
+            loaded_watermark: loaded.watermark,
+            view_last_id,
+            loaded_boundary_id: loaded.boundary_id,
+            own_writes: &own_writes,
         };
         assert!(
             reactive_compress(&ctx, &mut messages, &mut turn_start).await,

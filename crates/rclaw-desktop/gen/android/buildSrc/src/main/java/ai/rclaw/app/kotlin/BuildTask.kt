@@ -55,10 +55,17 @@ abstract class BuildTask : DefaultTask() {
         val rootDirRel = rootDirRel ?: throw GradleException("rootDirRel cannot be null")
         val target = target ?: throw GradleException("target cannot be null")
         val release = release ?: throw GradleException("release cannot be null")
-        val args = listOf("tauri", "android", "android-studio-script");
+        // Tauri CLI 装在 ui/node_modules（`node tauri` 依赖一个不存在的顶层模块）。
+        val working = File(projectDir, rootDirRel)
+        val cliEntry = File(working, "ui/node_modules/@tauri-apps/cli/main.js")
+        val args = if (cliEntry.exists()) {
+            listOf(cliEntry.absolutePath, "android", "android-studio-script")
+        } else {
+            listOf("tauri", "android", "android-studio-script")
+        }
 
         execOperations.exec {
-            workingDir(File(projectDir, rootDirRel))
+            workingDir(working)
             executable(executable)
             args(args)
             if (logger.isEnabled(LogLevel.DEBUG)) {

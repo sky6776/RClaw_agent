@@ -103,6 +103,8 @@ fn active_turn(touches_history: bool) -> (ActiveTurn, mpsc::Receiver<Interjectio
     let (event_tx, event_rx) = mpsc::channel(1);
     (
         ActiveTurn {
+            handoff_id: None,
+            commit: Arc::new(Mutex::new(())),
             cancel: CancellationToken::new(),
             event_tx,
             touches_history,

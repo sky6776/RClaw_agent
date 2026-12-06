@@ -318,16 +318,37 @@ pub(crate) struct InheritedTurnContext {
     bot_ctx: Option<crate::bots::BotTurnCtx>,
     /// workflow ask 的提问上下文（只有 workflow 子代理有；其它为 None）。
     workflow: Option<Arc<workflow_service::WorkflowAskContext>>,
+    /// 父轮的附件读取作用域（R20-12）：仅前台等待阶段继承，detach 时撤销。
+    attachment: Option<rclaw_tools::files::AttachmentScope>,
 }
 
 impl InheritedTurnContext {
-    fn capture() -> Self {
+    /// `inherit_attachment`：只有仍与父轮联动的前台等待阶段才继承附件作用域
+    /// （显式后台任务从 t=0 就是独立的，不继承）。
+    fn capture(inherit_attachment: bool) -> Self {
+        let attachment = if inherit_attachment {
+            rclaw_tools::files::current_attachment_scope().map(|mut scope| {
+                // 子代理用独立撤销令牌：detach 只撤销子代理，不影响父轮。
+                scope.revoked = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+                scope
+            })
+        } else {
+            None
+        };
         InheritedTurnContext {
             access: rclaw_tools::access::current_access(),
             chat: crate::turn::rewind::current_chat(),
             bot_ctx: crate::bots::current_bot_ctx(),
             workflow: workflow_service::current_workflow_ask(),
+            attachment,
         }
+    }
+
+    /// 本上下文的附件撤销令牌（detach 时撤销、任务结束时回收）。
+    fn attachment_revoker(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.attachment
+            .as_ref()
+            .and_then(|scope| scope.revoked.clone())
     }
 
     /// 进程重启后恢复的执行：没有发起方 task 可抓，按快照重建——会话键取任务规格里持久化
@@ -341,6 +362,8 @@ impl InheritedTurnContext {
             chat,
             bot_ctx: None,
             workflow: None,
+            // 进程重启后的恢复没有父轮可联动：不继承附件作用域（R20-12）。
+            attachment: None,
         }
     }
 
@@ -352,9 +375,17 @@ impl InheritedTurnContext {
     }
 
     async fn run<F: std::future::Future>(self, fut: F) -> F::Output {
+        let attachment = self.attachment.clone();
+        // 附件作用域与子代理生命周期同域：detach 置位后立即失效（R20-12）。
+        let scoped = async move {
+            match attachment {
+                Some(scope) => rclaw_tools::files::scope_attachment_shared(scope, fut).await,
+                None => fut.await,
+            }
+        };
         let fut = crate::turn::rewind::CURRENT_CHAT.scope(
             self.chat,
-            rclaw_tools::access::scope_access(self.access, fut),
+            rclaw_tools::access::scope_access(self.access, scoped),
         );
         let workflow = self.workflow;
         let bot_ctx = self.bot_ctx;
@@ -409,6 +440,9 @@ pub struct AgentToolRuntime {
     /// 待应答的 escalate 问题（Layer 3 实时通道）：question_id → 应答发送端。
     /// journal 是持久事实源；这张表只覆盖「步骤仍在等待」的进程内窗口。
     pending_escalations: Arc<StdMutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>>,
+    /// 子代理附件作用域的撤销令牌（R20-12）：agent_id → 令牌。自动转后台
+    /// （detach）或任务结束时置位，之后该子代理不再能读用户附件。
+    attachment_revokers: Arc<StdMutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
 }
 
 impl AgentToolRuntime {
@@ -452,6 +486,19 @@ impl AgentToolRuntime {
             model_factory: Arc::new(std::sync::OnceLock::new()),
             model_cache: Arc::new(StdMutex::new(HashMap::new())),
             pending_escalations: Arc::new(StdMutex::new(HashMap::new())),
+            attachment_revokers: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    /// detach/结束时撤销子代理的附件作用域（R20-12）：置位并回收令牌。
+    pub(crate) fn revoke_attachment_scope(&self, agent_id: &str) {
+        let revoker = self
+            .attachment_revokers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(agent_id);
+        if let Some(revoker) = revoker {
+            revoker.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -565,6 +612,8 @@ impl AgentToolRuntime {
             chat,
             bot_ctx: None,
             workflow: None,
+            // 后台 driver 没有父轮 task：不继承附件作用域（R20-12）。
+            attachment: None,
         }
     }
 
@@ -1316,7 +1365,8 @@ impl AgentToolRuntime {
         let cancel = CancellationToken::new();
         // 此处仍在发起方 turn 的 task 里：权限 / 会话键 / bot 身份都在这里抓；权限随快照
         // 持久化，进程重启后的恢复按它还原沙箱。
-        let inherited = InheritedTurnContext::capture();
+        // 只有前台等待阶段（带结果通道）才继承附件作用域；显式后台任务不继承。
+        let inherited = InheritedTurnContext::capture(foreground_result_tx.is_some());
         self.insert_queued_execution(
             agent_id.clone(),
             spec.clone(),
@@ -1366,13 +1416,20 @@ impl AgentToolRuntime {
                 }
             });
         }
+        // 登记撤销令牌放在**启动准备成功之后**（R21-11）：此前任何失败都会早退，
+        // 不会在工作表里留下没人回收的条目。
+        if let Some(revoker) = inherited.attachment_revoker() {
+            if let Ok(mut map) = self.attachment_revokers.lock() {
+                map.insert(agent_id.clone(), revoker);
+            }
+        }
         let runtime = self.clone();
         let spawned_agent_id = agent_id.clone();
         tokio::spawn(inherited.run(async move {
             let _skill_activity = skill_activity;
             runtime
                 .run_background_execution(
-                    spawned_agent_id,
+                    spawned_agent_id.clone(),
                     spec,
                     team_name,
                     identity,
@@ -1380,6 +1437,8 @@ impl AgentToolRuntime {
                     foreground_result_tx,
                 )
                 .await;
+            // 任务结束：撤销并回收附件作用域令牌（R20-12）。
+            runtime.revoke_attachment_scope(&spawned_agent_id);
         }));
 
         Ok(json!({

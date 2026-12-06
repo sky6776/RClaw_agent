@@ -28,6 +28,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rclaw_llm::web::{WebModel, WebVendor};
 use rclaw_llm::{ProviderConfig, ProviderFlavor, SwappableProvider};
 use rclaw_tools::{BackendId, WebSearchControl};
 
@@ -153,6 +154,37 @@ fn session_model_key(channel: &str, chat_id: &str) -> String {
     format!("{channel}\u{1f}{chat_id}")
 }
 
+/// 从持久化记录解析 Web 选择。
+fn parse_web_selection(value: &serde_json::Value) -> Result<WebSelection, String> {
+    let model = value
+        .get("model")
+        .and_then(|model| model.as_str())
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .ok_or_else(|| "会话模型记录缺少 model".to_string())?
+        .to_string();
+    let effort = value
+        .get("effort")
+        .and_then(|effort| effort.as_str())
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+        .map(str::to_string);
+    let search = value
+        .get("search")
+        .and_then(|search| search.as_bool())
+        .unwrap_or(false);
+    Ok(WebSelection {
+        model,
+        effort,
+        search,
+    })
+}
+
+/// 判断 canonical id 的厂商段。
+fn parse_canonical_model(model: &str) -> Option<(WebVendor, String)> {
+    rclaw_llm::web::parse_canonical(model)
+}
+
 fn check_expected_identity(
     config: &ProviderConfig,
     expected_provider: Option<&str>,
@@ -206,6 +238,54 @@ struct SessionModelEntry {
     profile_params: bool,
 }
 
+/// 会话的免费网页模型选择（§21.2 / §22.2）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebSelection {
+    /// canonical 模型 id（`vendor/model`）。
+    pub model: String,
+    pub effort: Option<String>,
+    pub search: bool,
+}
+
+/// 发送票据的「选择身份」：只读会话选择 KV/缓存，**不取厂商锁**。
+///
+/// 厂商闸门持有期间（`WebModels::with_credential_gate`）用它复核原始选择未被
+/// 并发切换；真正的模型对象由 `WebModels::resolve_at_fingerprint` 按闸门快照解析。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionIdentity {
+    /// 免费网页模型：canonical 模型 + 规范化后的档位/搜索。
+    Web {
+        canonical: String,
+        effort: Option<String>,
+        search: bool,
+    },
+    /// 付费 API 模型（会话级覆盖）。
+    Paid {
+        config_name: String,
+        model: String,
+        route_tag: String,
+    },
+    /// 没有会话覆盖：用 bot/主 provider（身份由 live provider 决定）。
+    Default,
+}
+
+/// 一轮对话实际走哪条路由（`session_route` 的解析结果）。
+pub enum SessionRoute {
+    /// 没有会话覆盖：用 bot/主 provider。
+    Default,
+    /// 付费 API 模型。
+    Paid {
+        config: ProviderConfig,
+        provider: Arc<dyn rclaw_llm::Provider>,
+    },
+    /// 免费网页模型。
+    Web {
+        model: WebModel,
+        effort: Option<String>,
+        search: bool,
+    },
+}
+
 /// 斜杠命令注册表。持有一份 provider 热切换句柄、rclaw.toml 路径与当前选中的 provider 名。
 pub struct SlashRegistry {
     provider: Arc<SwappableProvider>,
@@ -234,6 +314,12 @@ pub struct SlashRegistry {
     /// 启动期压缩预算（threshold, tail）：切到更小窗口的会话模型前必须放得下，
     /// 否则拒绝切换，避免自动压缩永远不触发。
     session_budget: Option<(usize, usize)>,
+    /// 免费网页模型运行时（凭据/目录/验证码）；None = 未启用。
+    web_models: Option<Arc<crate::web_models::WebModels>>,
+    /// 会话的 Web 选择（与 `session_models` 的付费覆盖互斥）。
+    session_web: Mutex<HashMap<String, WebSelection>>,
+    /// 外发预览/确认的 KV 读改删串行化（原子领取/条件置位）。
+    egress_lock: Mutex<()>,
 }
 
 impl SlashRegistry {
@@ -255,6 +341,9 @@ impl SlashRegistry {
             session_revisions: Mutex::new(HashMap::new()),
             session_epoch: AtomicU64::new(0),
             session_budget: None,
+            web_models: None,
+            session_web: Mutex::new(HashMap::new()),
+            egress_lock: Mutex::new(()),
         }
     }
 
@@ -290,6 +379,31 @@ impl SlashRegistry {
         self
     }
 
+    /// 注入免费网页模型运行时。
+    pub fn with_web_models(mut self, web: Arc<crate::web_models::WebModels>) -> Self {
+        self.web_models = Some(web);
+        self
+    }
+
+    /// 按配置开关挂载（None = `[web_models] enabled=false`）。
+    pub fn with_optional_web_models(
+        mut self,
+        web: Option<Arc<crate::web_models::WebModels>>,
+    ) -> Self {
+        self.web_models = web;
+        self
+    }
+
+    /// 共享的网页模型运行时（宿主命令用）。
+    pub fn web_models(&self) -> Option<Arc<crate::web_models::WebModels>> {
+        self.web_models.clone()
+    }
+
+    /// 某会话当前的状态版本（发送票据绑定用）。
+    pub fn session_revision_of(&self, channel: &str, chat_id: &str) -> u64 {
+        self.session_revision(&session_model_key(channel, chat_id))
+    }
+
     /// 注入跨 provider 构造工厂（模型选择器跨厂切换需要）。
     pub fn with_provider_factory(mut self, factory: ProviderFactory) -> Self {
         self.provider_factory = Some(factory);
@@ -305,6 +419,23 @@ impl SlashRegistry {
     }
 
     /// live provider 身份 `(name, model)`：状态条 / UI 不读启动快照。
+    /// 付费路由标签：包含端点摘要（桌面与运行时必须用同一算法）。
+    pub fn paid_route_tag(config: &rclaw_llm::config::ProviderConfig) -> String {
+        config.paid_route_tag()
+    }
+
+    /// 当前 live provider 的路由标签（Default 路由的提交身份）。
+    pub fn live_route_tag(&self) -> Option<String> {
+        self.live_provider_config()
+            .map(|config| Self::paid_route_tag(&config))
+    }
+
+    /// 当前 live provider 的完整配置快照：Default 端点身份（provider/model/tag）必须
+    /// 从**同一次读取**派生，不能多次 live 读取拼装（R15 P2-01）。
+    pub fn live_provider_config(&self) -> Option<rclaw_llm::config::ProviderConfig> {
+        self.provider.current_config().ok()
+    }
+
     pub fn live_provider_summary(&self) -> Option<(String, String)> {
         self.provider
             .current_config()
@@ -317,22 +448,76 @@ impl SlashRegistry {
         crate::thinking::state_from(&self.provider)
     }
 
-    fn model_state_of(&self, config: &ProviderConfig) -> crate::thinking::ModelState {
-        let models = MODEL_PROFILES
+    fn paid_model_options(&self) -> Vec<crate::thinking::ModelOption> {
+        MODEL_PROFILES
             .iter()
             .map(|profile| crate::thinking::ModelOption {
-                model: profile.model,
-                label: profile.label,
-                provider: profile.provider,
+                model: profile.model.to_string(),
+                label: profile.label.to_string(),
+                provider: profile.provider.to_string(),
+                tier: "paid".to_string(),
+                vendor: None,
+                media: false,
                 efforts: crate::thinking::options_for_model(profile.model),
+                supports_search: false,
+                catalog_stale: false,
+                default_thinking: None,
+                refreshable: false,
+                credential_present: true,
+                login_state: "ready".to_string(),
+                badge: String::new(),
+                color: String::new(),
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn model_state_of(&self, config: &ProviderConfig) -> crate::thinking::ModelState {
+        let mut models = self.paid_model_options();
+        models.extend(self.web_model_options());
         crate::thinking::ModelState {
             supported: !models.is_empty(),
             provider: config.name.clone(),
             model: config.default_model.clone(),
             models,
+            unavailable_reason: None,
         }
+    }
+
+    /// 选择器里的免费网页模型（每个厂商的全部 live/内置模型）。
+    fn web_model_options(&self) -> Vec<crate::thinking::ModelOption> {
+        let Some(web) = self.web_models.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for vendor in WebVendor::ALL {
+            let login = web.login_state(vendor);
+            for model in web.models(vendor) {
+                out.push(crate::thinking::ModelOption {
+                    model: model.canonical.clone(),
+                    label: model.label.clone(),
+                    provider: vendor.id().to_string(),
+                    tier: "free".to_string(),
+                    vendor: Some(vendor.id().to_string()),
+                    media: model.vision,
+                    efforts: model
+                        .thinking_levels
+                        .iter()
+                        .map(|value| crate::thinking::thinking_option(value))
+                        .collect(),
+                    supports_search: model.web_search,
+                    catalog_stale: web.catalog_stale(vendor),
+                    default_thinking: model.default_thinking.clone(),
+                    refreshable: vendor.refreshable(),
+                    // 用指纹缓存判「有已发布凭据」：本函数常在会话变更锁内调用，
+                    // 取厂商锁会与签票/落库形成锁环（B1）。
+                    credential_present: web.account_fingerprint(vendor).is_some(),
+                    login_state: login.as_str().to_string(),
+                    badge: vendor.badge().to_string(),
+                    color: vendor.color().to_string(),
+                });
+            }
+        }
+        out
     }
 
     /// 「模型 + 思考强度」的完整状态：**同一份 live 配置快照**生成，避免两次读之间
@@ -346,6 +531,7 @@ impl SlashRegistry {
                 revision,
                 model: self.model_state_of(&config),
                 thinking: crate::thinking::state_from_config(&config),
+                search: Default::default(),
             },
             Err(_) => crate::thinking::LlmState {
                 revision,
@@ -354,8 +540,10 @@ impl SlashRegistry {
                     provider: String::new(),
                     model: String::new(),
                     models: Vec::new(),
+                    unavailable_reason: None,
                 },
                 thinking: crate::thinking::ThinkingState::unsupported(String::new(), String::new()),
+                search: Default::default(),
             },
         }
     }
@@ -371,13 +559,50 @@ impl SlashRegistry {
         let _guard = self.config_mutation.lock();
         let key = session_model_key(channel, chat_id);
         let revision = self.session_revision(&key);
+        if let Some(selection) = self.web_selection_locked(channel, chat_id) {
+            return self.web_llm_state(channel, chat_id, revision, selection);
+        }
+        // kind=web 但记录损坏：显式显示不可用，绝不回落成付费状态。
+        if let Ok(Some(raw)) = self.load_session_selection(channel, chat_id) {
+            if raw.get("kind").and_then(|kind| kind.as_str()) == Some("web") {
+                let model = raw
+                    .get("model")
+                    .and_then(|model| model.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let paid = self.paid_model_options();
+                return crate::thinking::LlmState {
+                    revision,
+                    model: crate::thinking::ModelState {
+                        supported: !paid.is_empty(),
+                        provider: "web".to_string(),
+                        model,
+                        models: paid,
+                        unavailable_reason: None,
+                    },
+                    thinking: crate::thinking::ThinkingState::unsupported(
+                        "web".to_string(),
+                        String::new(),
+                    ),
+                    search: Default::default(),
+                };
+            }
+        }
         let config = self.effective_session_config(channel, chat_id, fallback);
         match config {
-            Some(config) => crate::thinking::LlmState {
-                revision,
-                model: self.model_state_of(&config),
-                thinking: crate::thinking::state_from_config(&config),
-            },
+            Some(config) => {
+                let mut model = self.model_state_of(&config);
+                // 内部会话（bot/grp/cron/heartbeat）不展示不可用的免费项。
+                if !Self::web_scope_allowed(channel, chat_id) {
+                    model.models.retain(|option| option.tier != "free");
+                }
+                crate::thinking::LlmState {
+                    revision,
+                    model,
+                    thinking: crate::thinking::state_from_config(&config),
+                    search: Default::default(),
+                }
+            }
             None => crate::thinking::LlmState {
                 revision,
                 model: crate::thinking::ModelState {
@@ -385,10 +610,975 @@ impl SlashRegistry {
                     provider: String::new(),
                     model: String::new(),
                     models: Vec::new(),
+                    unavailable_reason: None,
                 },
                 thinking: crate::thinking::ThinkingState::unsupported(String::new(), String::new()),
+                search: Default::default(),
             },
         }
+    }
+
+    /// 会话的 Web 选择（缓存优先，其次持久化）。
+    ///
+    /// 冷读回填与 setter 的缓存/版本发布在同一把会话变更闸门内（R24-07）：
+    /// 读取期间不可能插入新选择，旧值也就不会在版本检查之后写回缓存。
+    pub fn web_selection(&self, channel: &str, chat_id: &str) -> Option<WebSelection> {
+        let _guard = self.session_mutation_guard();
+        self.web_selection_locked(channel, chat_id)
+    }
+
+    /// 已持会话变更闸门的读取（setter/签票/插队复核沿用这条锁内路径，R24-07）。
+    fn web_selection_locked(&self, channel: &str, chat_id: &str) -> Option<WebSelection> {
+        let key = session_model_key(channel, chat_id);
+        if let Some(selection) = self
+            .session_web
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned())
+        {
+            return Some(selection);
+        }
+        let value = self
+            .load_session_selection(channel, chat_id)
+            .ok()
+            .flatten()?;
+        let kind = value
+            .get("kind")
+            .and_then(|kind| kind.as_str())
+            .unwrap_or("paid");
+        if kind != "web" {
+            return None;
+        }
+        let selection = parse_web_selection(&value).ok()?;
+        if let Ok(mut cache) = self.session_web.lock() {
+            cache.insert(key, selection.clone());
+        }
+        Some(selection)
+    }
+
+    /// 存在 kind=web 记录但解析失败（模型为空等）：调用方必须报错，不得回落付费。
+    /// 调用方必须已持会话变更闸门（R24-07）。
+    fn invalid_web_selection_locked(&self, channel: &str, chat_id: &str) -> bool {
+        if self.web_selection_locked(channel, chat_id).is_some() {
+            return false;
+        }
+        match self.load_session_selection(channel, chat_id) {
+            Ok(Some(raw)) => raw.get("kind").and_then(|kind| kind.as_str()) == Some("web"),
+            _ => false,
+        }
+    }
+
+    /// 作用域门（§14.3 / §21.4）：只允许用户普通会话；bot/群成员/后台轮拒绝。
+    pub fn web_scope_allowed(channel: &str, chat_id: &str) -> bool {
+        let channel_ok = matches!(channel, "desktop" | "cli");
+        let chat = chat_id.trim();
+        channel_ok
+            && !chat.is_empty()
+            && !chat.starts_with("bot-")
+            && !chat.starts_with("grp-")
+            && !chat.starts_with("cron-")
+            && !chat.starts_with("heartbeat")
+    }
+
+    /// 只读「选择身份」（不取厂商锁、不写库）：签票/落库在厂商闸门内复核用。
+    ///
+    /// 与 [`Self::session_route`] 的差别：Web 分支不做目录规范化（那需要厂商锁），
+    /// 因此调用方应先用 `session_route` 完成规范化并持久化修正，再用本方法复核。
+    pub fn session_selection_identity(
+        &self,
+        channel: &str,
+        chat_id: &str,
+    ) -> Result<SelectionIdentity, String> {
+        let _guard = self.session_mutation_guard();
+        self.session_selection_identity_locked(channel, chat_id)
+    }
+
+    /// 已持会话变更闸门的身份读取（R24-07）：签票/落库/插队复核沿用锁内路径，
+    /// 不能再取同一把锁。
+    pub fn session_selection_identity_locked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+    ) -> Result<SelectionIdentity, String> {
+        if let Some(selection) = self.web_selection_locked(channel, chat_id) {
+            if !Self::web_scope_allowed(channel, chat_id) {
+                return Err("当前会话不允许使用免费网页模型（仅限普通用户会话）".to_string());
+            }
+            return Ok(SelectionIdentity::Web {
+                canonical: selection.model,
+                effort: selection.effort,
+                search: selection.search,
+            });
+        }
+        if self.invalid_web_selection_locked(channel, chat_id) {
+            return Err("保存的免费模型选择已失效，请重新选择".to_string());
+        }
+        match self.load_session_entry(channel, chat_id) {
+            Ok(Some(entry)) => Ok(SelectionIdentity::Paid {
+                config_name: entry.config.name.clone(),
+                model: entry.config.default_model.clone(),
+                route_tag: Self::paid_route_tag(&entry.config),
+            }),
+            Ok(None) => Ok(SelectionIdentity::Default),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 当前选择的路由标签（与签票同一算法；不取厂商锁、不写库）。
+    ///
+    /// 插队消息在并入当前轮之前用它复核「点击时的目的地 == 现在仍是同一目的地」。
+    pub fn current_route_tag(&self, channel: &str, chat_id: &str) -> Option<String> {
+        let _guard = self.session_mutation_guard();
+        self.current_route_tag_locked(channel, chat_id)
+    }
+
+    /// 已持会话变更闸门的路由标签读取（R24-07：插队复核在闸门内用它）。
+    pub fn current_route_tag_locked(&self, channel: &str, chat_id: &str) -> Option<String> {
+        match self
+            .session_selection_identity_locked(channel, chat_id)
+            .ok()?
+        {
+            SelectionIdentity::Web { canonical, .. } => {
+                let (vendor, _) = parse_canonical_model(&canonical)?;
+                Some(format!("web:{}:{}", vendor.id(), canonical))
+            }
+            SelectionIdentity::Paid { route_tag, .. } => Some(route_tag),
+            SelectionIdentity::Default => self.live_route_tag(),
+        }
+    }
+
+    /// 解析一轮的实际路由。Web 选择非法时返回错误（绝不静默回落付费）。
+    pub fn session_route(&self, channel: &str, chat_id: &str) -> Result<SessionRoute, String> {
+        if let Some(selection) = self.web_selection(channel, chat_id) {
+            return self.web_route(channel, chat_id, selection);
+        }
+        match self.load_session_entry(channel, chat_id) {
+            Ok(Some(entry)) => Ok(SessionRoute::Paid {
+                config: entry.config,
+                provider: entry.provider,
+            }),
+            Ok(None) => Ok(SessionRoute::Default),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn web_route(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        mut selection: WebSelection,
+    ) -> Result<SessionRoute, String> {
+        let web = self
+            .web_models
+            .as_ref()
+            .ok_or_else(|| "免费网页模型未启用".to_string())?;
+        if !Self::web_scope_allowed(channel, chat_id) {
+            return Err("当前会话不允许使用免费网页模型（仅限普通用户会话）".to_string());
+        }
+        let model = web.resolve(&selection.model).ok_or_else(|| {
+            format!(
+                "免费模型「{}」已不可用，请重新选择",
+                rclaw_store::redact::safe_display_text(&selection.model, "未知模型")
+            )
+        })?;
+        // 过期凭据不在这里硬拒绝：执行前由 WebModels 先尝试 refresh（已知到期先续期，
+        // 失败才引导重登）；这里只拦「完全没有凭据」。
+        // 用指纹缓存判定（不取厂商锁）：本函数常在会话变更锁内被调用，取厂商锁会成环。
+        if web.account_fingerprint(model.vendor()).is_none() {
+            return Err(format!("{} 尚未登录，请先完成登录", model.vendor().label()));
+        }
+        let effort = model.normalize_effort(selection.effort.as_deref());
+        // §24.3 / §22.4：发送前按当前目录复核能力；保存值失效时**持久化修正**
+        // （不是只在本次路由里掩盖），revision 递增会推动 UI 显示真实档位/开关。
+        let search = selection.search && model.web_search;
+        let effort_changed =
+            selection.effort.is_some() && selection.effort.as_deref() != effort.as_deref();
+        let search_changed = selection.search != search;
+        // 规范化写入的结局（R21-07）：失配/写失败时不能继续返回**旧选择**算出的
+        // 路由——签票/提交会拿到与 KV 不一致的候选。
+        enum NormalizeOutcome {
+            Applied,
+            Skipped,
+            Conflict,
+        }
+        let mut normalize_outcome = NormalizeOutcome::Applied;
+        if effort_changed || search_changed {
+            let observed = selection.clone();
+            selection.effort = effort.clone();
+            selection.search = search;
+            // R19-10：CAS、缓存与 revision 必须在**同一把会话变更闸门**内完成。
+            // 否则显式 setter 可以插在「写 KV 后、写缓存/版本前」：旧规范化恢复后
+            // 覆盖缓存，又单独读写 revision，数据库/缓存/版本三者互相不一致。
+            // 闸门内先复核 KV 仍是 observed；显式 setter 先赢则放弃本次修正。
+            match self.session_mutation_guard() {
+                Ok(_freeze) => {
+                    // 闸门内读权威记录：既用于 observed 复核，也在失配时用最新值
+                    // 纠正内存缓存（R22-07：旧缓存不能在下一次路由继续抢先生效）。
+                    let latest_result = self.load_session_selection(channel, chat_id);
+                    let latest = latest_result.as_ref().ok().cloned().flatten();
+                    let still_observed = latest
+                        .as_ref()
+                        .map(|value| {
+                            value.get("kind").and_then(|kind| kind.as_str()) == Some("web")
+                                && value.get("model").and_then(|model| model.as_str())
+                                    == Some(observed.model.as_str())
+                                && value.get("effort").and_then(|effort| effort.as_str())
+                                    == observed.effort.as_deref()
+                                && value.get("search").and_then(|search| search.as_bool())
+                                    == Some(observed.search)
+                        })
+                        .unwrap_or(false);
+                    if !still_observed {
+                        // 用权威值纠正缓存（R23-09）：只有**读成功**且明确非 web
+                        // 才删除缓存；读失败不能据此删。
+                        if latest_result.is_ok() {
+                            let key = session_model_key(channel, chat_id);
+                            let fresh = latest.as_ref().and_then(|value| {
+                                (value.get("kind").and_then(|kind| kind.as_str()) == Some("web"))
+                                    .then(|| parse_web_selection(value).ok())
+                                    .flatten()
+                            });
+                            if let Ok(mut cache) = self.session_web.lock() {
+                                match fresh {
+                                    Some(selection) => {
+                                        cache.insert(key, selection);
+                                    }
+                                    None => {
+                                        cache.remove(&key);
+                                    }
+                                }
+                            }
+                        }
+                        normalize_outcome = NormalizeOutcome::Conflict;
+                    } else {
+                        let persist_result =
+                            self.persist_web_selection_if(channel, chat_id, &observed, &selection);
+                        // revision 在**同一把闸门内**推进（R20-08）：CAS 成功即更新。
+                        // 只在**实际写入成功**时推进（R15-05）。
+                        match persist_result {
+                            Ok(true) => {
+                                let key = session_model_key(channel, chat_id);
+                                let revision = self.session_revision(&key);
+                                self.set_session_revision(&key, revision + 1);
+                            }
+                            // 无 store = 纯内存运行：没有可竞争的 setter，按跳过处理。
+                            Ok(false) => {
+                                if self.session_store.is_some() {
+                                    normalize_outcome = NormalizeOutcome::Conflict;
+                                } else {
+                                    normalize_outcome = NormalizeOutcome::Skipped;
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    channel,
+                                    chat_id,
+                                    %error,
+                                    "修正失效的模型档位/搜索开关失败"
+                                );
+                                normalize_outcome = NormalizeOutcome::Conflict;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(channel, chat_id, %error, "会话变更闸门不可用，本次不修正档位");
+                    normalize_outcome = NormalizeOutcome::Conflict;
+                }
+            }
+            if search_changed {
+                tracing::info!(
+                    channel,
+                    chat_id,
+                    "联网搜索能力已撤销，本次按关闭发送并持久化修正"
+                );
+            }
+            if effort_changed {
+                tracing::info!(channel, chat_id, "思考档位已失效，回退默认档位并持久化修正");
+            }
+        }
+        // 规范化没写成（期间被显式 setter 抢先/写入失败）：本次选择已不可信，
+        // 让调用方重试，而不是返回旧快照算出的路由（R21-07）。
+        if matches!(normalize_outcome, NormalizeOutcome::Conflict) {
+            return Err("会话模型状态已更新，请重试".to_string());
+        }
+        Ok(SessionRoute::Web {
+            search,
+            model,
+            effort,
+        })
+    }
+
+    /// 会话当前身份 `(provider, model)`（web 选择时 provider 是厂商 id）。
+    fn session_identity(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        fallback: Option<&ProviderConfig>,
+    ) -> (String, String) {
+        if let Some(selection) = self.web_selection_locked(channel, chat_id) {
+            if let Some((vendor, _)) = parse_canonical_model(&selection.model) {
+                return (vendor.id().to_string(), selection.model);
+            }
+        }
+        match self.effective_session_config(channel, chat_id, fallback) {
+            Some(config) => (config.name, config.default_model),
+            None => (String::new(), String::new()),
+        }
+    }
+
+    fn web_llm_state(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        revision: u64,
+        selection: WebSelection,
+    ) -> crate::thinking::LlmState {
+        let web = self.web_models.as_ref();
+        let Some(model) = web.and_then(|web| web.resolve(&selection.model)) else {
+            // 免费功能关闭/模型下架：保留当前 Web 身份（厂商/模型/reason），
+            // 同时仍列出真实付费选项，用户可从同一选择器切回付费（§12/§14.1）。
+            let paid = self.paid_model_options();
+            let parsed = rclaw_llm::web::catalog::parse_canonical(&selection.model);
+            let (provider, reason) = match (&parsed, web.is_some()) {
+                (Some((vendor, _)), true) => (vendor.id().to_string(), "model_removed"),
+                (Some((vendor, _)), false) => (vendor.id().to_string(), "disabled"),
+                (None, true) => (String::new(), "invalid_selection"),
+                (None, false) => (String::new(), "disabled"),
+            };
+            return crate::thinking::LlmState {
+                revision,
+                model: crate::thinking::ModelState {
+                    supported: !paid.is_empty(),
+                    provider,
+                    model: selection.model,
+                    models: paid,
+                    unavailable_reason: Some(reason.to_string()),
+                },
+                thinking: crate::thinking::ThinkingState::unsupported(String::new(), String::new()),
+                search: Default::default(),
+            };
+        };
+        let vendor = model.vendor();
+        let current = model.normalize_effort(selection.effort.as_deref());
+        let search = selection.search && model.web_search;
+        let mut options = self.paid_model_options();
+        if Self::web_scope_allowed(channel, chat_id) {
+            options.extend(self.web_model_options());
+        }
+        let needs_login = web
+            .map(|web| {
+                matches!(
+                    web.login_state(vendor),
+                    crate::web_models::LoginState::NeedsLogin
+                )
+            })
+            .unwrap_or(false);
+        crate::thinking::LlmState {
+            revision,
+            model: crate::thinking::ModelState {
+                supported: true,
+                provider: vendor.id().to_string(),
+                model: model.canonical.clone(),
+                models: options,
+                unavailable_reason: needs_login.then(|| "needs_login".to_string()),
+            },
+            thinking: crate::thinking::ThinkingState {
+                supported: !model.thinking_levels.is_empty(),
+                provider: vendor.id().to_string(),
+                model: model.canonical.clone(),
+                current,
+                options: model
+                    .thinking_levels
+                    .iter()
+                    .map(|value| crate::thinking::thinking_option(value))
+                    .collect(),
+            },
+            search: crate::thinking::SearchState {
+                supported: model.web_search,
+                current: search,
+            },
+        }
+    }
+
+    fn load_session_selection(
+        &self,
+        channel: &str,
+        chat_id: &str,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let Some(store) = self.session_store.as_ref() else {
+            return Ok(None);
+        };
+        store
+            .journal()
+            .kv_get(&rclaw_store::session::session_model_key(channel, chat_id))
+            .map_err(|error| format!("读取会话模型失败: {error}"))
+    }
+
+    /// 无条件写入（调用方已持有会话变更闸门：`set_model`/`set_web_search` 等显式用户操作）。
+    fn persist_web_selection(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        selection: &WebSelection,
+    ) -> Result<(), String> {
+        let Some(store) = self.session_store.as_ref() else {
+            return Ok(());
+        };
+        store
+            .journal()
+            .kv_set(
+                &rclaw_store::session::session_model_key(channel, chat_id),
+                &serde_json::json!({
+                    "kind": "web",
+                    "model": selection.model,
+                    "effort": selection.effort,
+                    "search": selection.search,
+                }),
+            )
+            .map_err(|error| format!("保存会话模型失败: {error}"))?;
+        if let Ok(mut cache) = self.session_web.lock() {
+            cache.insert(
+                rclaw_store::session::session_model_key(channel, chat_id),
+                selection.clone(),
+            );
+        }
+        Ok(())
+    }
+
+    /// 条件规范化写入（R15-05）：**原子 CAS**——比较与写入同一事务；期间
+    /// 显式用户设置先赢则放弃。返回是否实际写入（调用方据此决定是否推进版本）。
+    fn persist_web_selection_if(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected: &WebSelection,
+        corrected: &WebSelection,
+    ) -> Result<bool, String> {
+        let Some(store) = self.session_store.as_ref() else {
+            return Ok(false);
+        };
+        let expected_json = serde_json::json!({
+            "kind": "web",
+            "model": expected.model,
+            "effort": expected.effort,
+            "search": expected.search,
+        });
+        let corrected_json = serde_json::json!({
+            "kind": "web",
+            "model": corrected.model,
+            "effort": corrected.effort,
+            "search": corrected.search,
+        });
+        let wrote = store
+            .journal()
+            .kv_compare_and_set(
+                &rclaw_store::session::session_model_key(channel, chat_id),
+                &expected_json,
+                &corrected_json,
+            )
+            .map_err(|error| format!("保存会话模型失败: {error}"))?;
+        if wrote {
+            if let Ok(mut cache) = self.session_web.lock() {
+                cache.insert(
+                    rclaw_store::session::session_model_key(channel, chat_id),
+                    corrected.clone(),
+                );
+            }
+        }
+        Ok(wrote)
+    }
+
+    /// 设置某会话的联网搜索开关（仅 Web 模型）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_session_web_search_at(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        enabled: bool,
+        expected_provider: Option<&str>,
+        expected_model: Option<&str>,
+        expected_revision: Option<u64>,
+        fallback: Option<&ProviderConfig>,
+    ) -> Result<crate::thinking::LlmState, String> {
+        let _mutation = self
+            .config_mutation
+            .lock()
+            .map_err(|_| "配置修改锁已损坏，未修改搜索开关。".to_string())?;
+        let key = session_model_key(channel, chat_id);
+        let current_revision = self.session_revision(&key);
+        if let Some(expected) = expected_revision {
+            if expected != current_revision {
+                return Err("状态已更新，请刷新后重试".into());
+            }
+        }
+        let (current_provider, current_model) = self.session_identity(channel, chat_id, fallback);
+        if let Some(expected) = expected_provider {
+            if !expected.is_empty() && expected != current_provider {
+                return Err("模型已切换，请刷新后重试".into());
+            }
+        }
+        if let Some(expected) = expected_model {
+            if !expected.is_empty() && expected != current_model {
+                return Err("模型已切换，请刷新后重试".into());
+            }
+        }
+        if self.invalid_web_selection_locked(channel, chat_id) {
+            return Err("免费模型选择已失效，请重新选择模型".to_string());
+        }
+        let Some(mut selection) = self.web_selection_locked(channel, chat_id) else {
+            return Err("联网搜索只对免费网页模型开放".to_string());
+        };
+        let model = self
+            .web_models
+            .as_ref()
+            .and_then(|web| web.resolve(&selection.model))
+            .ok_or_else(|| "免费模型已不可用".to_string())?;
+        if enabled && !model.web_search {
+            return Err(format!("{} 未声明联网搜索能力", model.label));
+        }
+        selection.search = enabled && model.web_search;
+        self.persist_web_selection(channel, chat_id, &selection)?;
+        if let Ok(mut cache) = self.session_web.lock() {
+            cache.insert(key.clone(), selection.clone());
+        }
+        let revision = self.set_session_revision(&key, current_revision + 1);
+        Ok(self.web_llm_state(channel, chat_id, revision, selection))
+    }
+
+    /// 首次向某厂商外发本会话历史前的一次性确认（按 chat × vendor × 账号指纹）。
+    pub fn web_egress_fingerprint(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        vendor: WebVendor,
+    ) -> Option<String> {
+        let store = self.session_store.as_ref()?;
+        let key = format!("web_egress/{channel}/{chat_id}/{}", vendor.id());
+        let value = store.journal().kv_get(&key).ok().flatten()?;
+        value
+            .get("fingerprint")
+            .and_then(|fingerprint| fingerprint.as_str())
+            .map(str::to_string)
+    }
+
+    /// 写入某会话的「首次外发」预览（含实际投影范围与账号代际）。
+    pub fn set_egress_preview(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        value: &serde_json::Value,
+    ) -> Result<(), String> {
+        let store = self
+            .session_store
+            .as_ref()
+            .ok_or_else(|| "会话存储未启用".to_string())?;
+        let key = format!("web_egress_preview/{channel}/{chat_id}");
+        let _guard = self.egress_lock.lock().ok();
+        store
+            .journal()
+            .kv_set(&key, value)
+            .map_err(|error| format!("保存外发预览失败: {error}"))
+    }
+
+    /// 条件发布预览（R25 P1）：单聊按票面会话见证（有行要求同一行；首发行要求
+    /// 仍无行）在同一事务里写入，防止核过旧行后覆盖新预览。
+    pub fn set_egress_preview_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        value: &serde_json::Value,
+        expected_session: Option<i64>,
+        must_be_absent: bool,
+    ) -> Result<bool, String> {
+        let store = self
+            .session_store
+            .as_ref()
+            .ok_or_else(|| "会话存储未启用".to_string())?;
+        let key = format!("web_egress_preview/{channel}/{chat_id}");
+        let _guard = self.egress_lock.lock().ok();
+        store
+            .journal()
+            .kv_set_if_session(
+                &key,
+                value,
+                channel,
+                chat_id,
+                expected_session,
+                must_be_absent,
+            )
+            .map_err(|error| format!("保存外发预览失败: {error}"))
+    }
+
+    pub fn egress_preview(&self, channel: &str, chat_id: &str) -> Option<serde_json::Value> {
+        let store = self.session_store.as_ref()?;
+        let key = format!("web_egress_preview/{channel}/{chat_id}");
+        store
+            .journal()
+            .kv_get(&key)
+            .ok()
+            .flatten()
+            .filter(|value| !value.is_null())
+            .filter(|value| value.get("taken").is_none())
+    }
+
+    /// 原子领取预览（读取并删除）：确认只允许发生一次。
+    pub fn take_egress_preview(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_id: &str,
+    ) -> Option<serde_json::Value> {
+        let store = self.session_store.as_ref()?;
+        let key = format!("web_egress_preview/{channel}/{chat_id}");
+        // 领取 = 读预览 + 核会话行 + 写墓碑，在 store 的**同一事务**里完成
+        //（R24 P1）：并发的会话删除/重建不能插在领取与墓碑之间。
+        let _guard = self.egress_lock.lock().ok()?;
+        if channel == "group" {
+            // 群聊 scope 没有 SQLite session 行：按房间预览键原子领取（R25 P1）。
+            store
+                .journal()
+                .kv_take_preview_if_key(&key, expected_id)
+                .ok()
+                .flatten()
+        } else {
+            store
+                .journal()
+                .kv_take_preview_if_session(&key, channel, chat_id, expected_id)
+                .ok()
+                .flatten()
+        }
+    }
+
+    /// 当前会话行主键（预览冻结用）。`Ok(None)` = 会话不存在（首发前）；
+    /// `Err` = 存储不可用/读失败（调用方必须 fail closed，不能当成「无会话」）。
+    pub fn session_row_id(&self, channel: &str, chat_id: &str) -> Result<Option<i64>, String> {
+        let Some(store) = self.session_store.as_ref() else {
+            return Ok(None);
+        };
+        store
+            .session_watermark(channel, chat_id)
+            .map(|watermark| watermark.map(|watermark| watermark.row_id))
+            .map_err(|error| format!("读取会话身份失败: {error}"))
+    }
+
+    /// 恢复被领取的预览（授权写失败/厂商闸门未通过时回滚）。
+    ///
+    /// 会话存在性 / 会话行身份 / 当前预览值 / 写回在 store 的**同一事务**里复核
+    ///（R22 P1-04）：删除会话、同键重建、已有更新预览都不会被旧 JSON 覆盖；
+    /// 读库失败向上返回，不再折叠成「会话已删除」。
+    pub fn restore_egress_preview(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_id: &str,
+        value: &serde_json::Value,
+    ) -> Result<bool, String> {
+        let store = self
+            .session_store
+            .as_ref()
+            .ok_or_else(|| "会话存储未启用".to_string())?;
+        let key = format!("web_egress_preview/{channel}/{chat_id}");
+        if value.get("preview_id").and_then(|id| id.as_str()) != Some(expected_id) {
+            return Err("外发预览标识不一致".to_string());
+        }
+        let expected_session = value.get("session_row_id").and_then(|id| id.as_i64());
+        let _guard = self.egress_lock.lock().ok();
+        store
+            .journal()
+            .kv_restore_preview_if_session(
+                &key,
+                value,
+                channel,
+                chat_id,
+                expected_session,
+                expected_id,
+            )
+            .map_err(|error| format!("恢复外发预览失败: {error}"))
+    }
+
+    pub fn clear_egress_preview(&self, channel: &str, chat_id: &str) {
+        let Some(store) = self.session_store.as_ref() else {
+            return;
+        };
+        let key = format!("web_egress_preview/{channel}/{chat_id}");
+        let _ = store.journal().kv_set(&key, &serde_json::Value::Null);
+    }
+
+    /// 完整确认：绑定账号指纹、凭据代际与实际投影摘要（§15.3/§17.3）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn confirm_web_egress_full(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        vendor: WebVendor,
+        authorization_id: &str,
+        fingerprint: &str,
+        generation: u64,
+        history_digest: &str,
+        history_len: usize,
+        payload_digest: &str,
+        projection_digest: &str,
+        history_seq: Option<&[i64]>,
+        question_seq: Option<i64>,
+        // 群聊拟发正文的摘要：发送入口按它判断「这条正文是否已被确认」（R6）。
+        // 单聊/总结传空串。
+        draft_digest: &str,
+        // 群聊每席冻结的精确投影摘要（member_id → payload digest）：派发时逐席核对
+        // 「发给这家厂商的到底是哪份字节」（R6）。单聊/总结传 None。
+        seats: Option<&[(String, String)]>,
+        // 首轮发送票据的 send_id（B06）：绑定后「内容相同的另一张票」不能再借用
+        // 未建立授权。单聊必填；群聊/总结传空串。
+        send_id: &str,
+        // 确认时凭据的发布身份（R19-03）：跨重启接管历史授权时，用它证明
+        // 「仍是同一份持久凭据」（代际数字在重启后重置，不能单独作证）。
+        credential_publish_id: &str,
+        // 群总结的目标席位（R3 P1-02）：同一厂商的另一个席位不能共用这次确认；
+        // 单聊/成员轮传空串。
+        member_id: &str,
+        // 预览冻结的会话行身份（R24 P1）：授权写入与会话行在同一事务里复核，
+        // 会话被删除/重建后不能再写授权。None = 首发前尚无会话行。
+        expected_session: Option<i64>,
+    ) -> Result<(), String> {
+        let store = self
+            .session_store
+            .as_ref()
+            .ok_or_else(|| "会话存储未启用".to_string())?;
+        let key = format!("web_egress/{channel}/{chat_id}/{}", vendor.id());
+        // 确认写入与建立/代际推进共用 egress 锁：三者对同一份授权的更新互斥。
+        let _guard = self.egress_lock.lock().ok();
+        // 群聊预览 scope 尾部带 vendor（与 take 的 scope 一致），单聊不带
+        //（R26 P1：群聊确认曾因查错墓碑键而必然失败）。
+        let preview_key = if channel == "group" {
+            format!("web_egress_preview/{channel}/{chat_id}/{}", vendor.id())
+        } else {
+            format!("web_egress_preview/{channel}/{chat_id}")
+        };
+        let session_scope = if channel == "group" {
+            None
+        } else {
+            Some((channel, chat_id))
+        };
+        let written = store
+            .journal()
+            .kv_confirm_after_take(
+                &key,
+                &serde_json::json!({
+                    "authorization_id": authorization_id,
+                    "fingerprint": fingerprint,
+                    "credential_publish_id": credential_publish_id,
+                    "generation": generation,
+                    "history_digest": history_digest,
+                    "history_len": history_len,
+                    "history_seq": history_seq,
+                    "question_seq": question_seq,
+                    "draft_digest": draft_digest,
+                    "send_id": send_id,
+                    "payload_digest": payload_digest,
+                    "projection_digest": projection_digest,
+                    "member_id": member_id,
+                    "seats": seats.map(|entries| {
+                        entries.iter().cloned().collect::<std::collections::BTreeMap<_, _>>()
+                    }),
+                    "established": false,
+                }),
+                &preview_key,
+                authorization_id,
+                session_scope,
+                expected_session,
+            )
+            .map_err(|error| format!("保存外发确认失败: {error}"))?;
+        if !written {
+            return Err("会话记录已变化，请重新发送".to_string());
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// 读取完整确认（groups 的旧确认只有 fingerprint，其余字段为 None）。
+    /// 首个确认轮成功发送后置位：之后新增的历史属于后续轮次，无需再次确认。
+    pub fn mark_web_egress_established(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        vendor: WebVendor,
+        expected_authorization_id: &str,
+        expected_payload_digest: &str,
+        expected_generation: u64,
+        expected_fingerprint: &str,
+    ) -> Result<(), String> {
+        let store = self
+            .session_store
+            .as_ref()
+            .ok_or_else(|| "会话存储未启用".to_string())?;
+        let key = format!("web_egress/{channel}/{chat_id}/{}", vendor.id());
+        let _guard = self.egress_lock.lock().ok();
+        let Some(mut value) = store.journal().kv_get(&key).ok().flatten() else {
+            return Ok(());
+        };
+        if value.is_null() {
+            return Ok(());
+        }
+        // 只标「本轮实际使用的这份授权」：并发新确认不被旧轮回执置位。
+        let same_authorization = value.get("authorization_id").and_then(|id| id.as_str())
+            == Some(expected_authorization_id);
+        let same_payload = value
+            .get("payload_digest")
+            .and_then(|digest| digest.as_str())
+            == Some(expected_payload_digest);
+        let same_generation = value
+            .get("generation")
+            .and_then(|generation| generation.as_u64())
+            == Some(expected_generation);
+        let same_fingerprint = value
+            .get("fingerprint")
+            .and_then(|fingerprint| fingerprint.as_str())
+            == Some(expected_fingerprint);
+        if !same_authorization
+            || expected_authorization_id.is_empty()
+            || !same_payload
+            || expected_payload_digest.is_empty()
+            || !same_generation
+            || !same_fingerprint
+        {
+            return Ok(());
+        }
+        if let Some(object) = value.as_object_mut() {
+            object.insert("established".into(), serde_json::Value::Bool(true));
+        }
+        store
+            .journal()
+            .kv_set(&key, &value)
+            .map_err(|error| format!("保存外发确认状态失败: {error}"))
+    }
+
+    /// 同账号续期后推进授权代际：只有仍是原授权且代际未变时才 CAS。
+    /// 返回 false 表示授权已被替换/清除，本次发送必须拒绝。
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_egress_generation(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        vendor: WebVendor,
+        authorization_id: &str,
+        expected_generation: u64,
+        new_generation: u64,
+        // 已验证的同账号续期要在同一 CAS 里更新发布身份（R20-02）：只改数字
+        // 会让绑定保留旧发布身份，下次重启把合法续期误判成「另一份凭据」。
+        new_publish_id: Option<&str>,
+    ) -> bool {
+        let Some(store) = self.session_store.as_ref() else {
+            return false;
+        };
+        let key = format!("web_egress/{channel}/{chat_id}/{}", vendor.id());
+        let _guard = match self.egress_lock.lock() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+        let Some(mut value) = store.journal().kv_get(&key).ok().flatten() else {
+            return false;
+        };
+        if value.is_null() {
+            return false;
+        }
+        let same_id =
+            value.get("authorization_id").and_then(|id| id.as_str()) == Some(authorization_id);
+        let same_generation = value
+            .get("generation")
+            .and_then(|generation| generation.as_u64())
+            == Some(expected_generation);
+        if !same_id || !same_generation {
+            return false;
+        }
+        if let Some(object) = value.as_object_mut() {
+            object.insert("generation".into(), serde_json::Value::from(new_generation));
+            if let Some(publish) = new_publish_id.filter(|publish| !publish.is_empty()) {
+                object.insert(
+                    "credential_publish_id".into(),
+                    serde_json::Value::from(publish),
+                );
+            }
+        }
+        store.journal().kv_set(&key, &value).is_ok()
+    }
+
+    /// 跨重启接管历史授权（R19-03）：持久代际数字在重启后从启动值重新登记，
+    /// 与绑定里上一进程的代际必然不等。只有「授权 ID 未替换 + 账号指纹一致 +
+    /// 持久凭据发布身份一致」才把绑定的代际改写为当前代际；换号/轮换/替换都拒绝。
+    #[allow(clippy::too_many_arguments)]
+    pub fn takeover_egress_generation(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        vendor: WebVendor,
+        authorization_id: &str,
+        expected_generation: u64,
+        new_generation: u64,
+        expected_fingerprint: &str,
+        expected_publish_id: &str,
+    ) -> bool {
+        let Some(store) = self.session_store.as_ref() else {
+            return false;
+        };
+        if expected_publish_id.is_empty() {
+            return false;
+        }
+        let key = format!("web_egress/{channel}/{chat_id}/{}", vendor.id());
+        let _guard = match self.egress_lock.lock() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+        let Some(mut value) = store.journal().kv_get(&key).ok().flatten() else {
+            return false;
+        };
+        if value.is_null() {
+            return false;
+        }
+        let same = |field: &str, expected: &str| {
+            value.get(field).and_then(|value| value.as_str()) == Some(expected)
+        };
+        if !same("authorization_id", authorization_id)
+            || !same("fingerprint", expected_fingerprint)
+            || !same("credential_publish_id", expected_publish_id)
+            || expected_fingerprint.is_empty()
+            || value.get("generation").and_then(|value| value.as_u64()) != Some(expected_generation)
+        {
+            return false;
+        }
+        if let Some(object) = value.as_object_mut() {
+            object.insert("generation".into(), serde_json::Value::from(new_generation));
+        }
+        store.journal().kv_set(&key, &value).is_ok()
+    }
+
+    pub fn web_egress_binding(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        vendor: WebVendor,
+    ) -> Option<serde_json::Value> {
+        let store = self.session_store.as_ref()?;
+        let key = format!("web_egress/{channel}/{chat_id}/{}", vendor.id());
+        store.journal().kv_get(&key).ok().flatten()
+    }
+
+    /// 记录确认（保存账号指纹；换号/清除凭据后指纹变化会再次要求确认）。
+    pub fn confirm_web_egress(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        vendor: WebVendor,
+        fingerprint: &str,
+    ) -> Result<(), String> {
+        let store = self
+            .session_store
+            .as_ref()
+            .ok_or_else(|| "会话存储未启用".to_string())?;
+        let key = format!("web_egress/{channel}/{chat_id}/{}", vendor.id());
+        store
+            .journal()
+            .kv_set(&key, &serde_json::json!({ "fingerprint": fingerprint }))
+            .map_err(|error| format!("保存外发确认失败: {error}"))
     }
 
     /// 当前 chat 的独立 provider（没有覆盖时 None，调用方回落到 bot/主 provider）。
@@ -405,6 +1595,10 @@ impl SlashRegistry {
             if let Some(entry) = cache.get(&key) {
                 return Some(entry.provider.clone());
             }
+        }
+        // Web 选择不走付费 provider：后台/辅助轮由调用方使用各自路由。
+        if self.web_selection(channel, chat_id).is_some() {
+            return None;
         }
         let _guard = match self.config_mutation.lock() {
             Ok(guard) => guard,
@@ -454,6 +1648,46 @@ impl SlashRegistry {
                 return Err("状态已更新，请刷新后重试".into());
             }
         }
+        // 免费网页模型：与付费 provider 完全独立的路由。
+        if let Some(web) = self.web_models.as_ref() {
+            if let Some(entry) = web.resolve(model) {
+                let (current_provider, current_model) =
+                    self.session_identity(channel, chat_id, fallback);
+                if let Some(expected) = expected_provider {
+                    if !expected.is_empty() && expected != current_provider {
+                        return Err("模型已切换，请刷新后重试".into());
+                    }
+                }
+                if let Some(expected) = expected_model {
+                    if !expected.is_empty() && expected != current_model {
+                        return Err("模型已切换，请刷新后重试".into());
+                    }
+                }
+                if !Self::web_scope_allowed(channel, chat_id) {
+                    return Err("当前会话不允许使用免费网页模型（仅限普通用户会话）".to_string());
+                }
+                if web.login_state(entry.vendor()) != crate::web_models::LoginState::Ready {
+                    return Err(format!(
+                        "{} 尚未登录：请先在模型菜单里点「登录」，完成后再选择",
+                        entry.vendor().label()
+                    ));
+                }
+                let selection = WebSelection {
+                    model: entry.canonical.clone(),
+                    effort: entry.default_thinking.clone(),
+                    search: false,
+                };
+                self.persist_web_selection(channel, chat_id, &selection)?;
+                if let Ok(mut cache) = self.session_models.lock() {
+                    cache.remove(&key);
+                }
+                if let Ok(mut cache) = self.session_web.lock() {
+                    cache.insert(key.clone(), selection.clone());
+                }
+                let revision = self.set_session_revision(&key, current_revision + 1);
+                return Ok(self.web_llm_state(channel, chat_id, revision, selection));
+            }
+        }
         let current = self
             .effective_session_config(channel, chat_id, fallback)
             .ok_or_else(|| "读取当前模型失败".to_string())?;
@@ -468,6 +1702,9 @@ impl SlashRegistry {
             None,
             true,
         )?;
+        if let Ok(mut cache) = self.session_web.lock() {
+            cache.remove(&key);
+        }
         if let Ok(mut cache) = self.session_models.lock() {
             cache.insert(
                 key.clone(),
@@ -483,6 +1720,7 @@ impl SlashRegistry {
             revision,
             model: self.model_state_of(&config),
             thinking: crate::thinking::state_from_config(&config),
+            search: Default::default(),
         })
     }
 
@@ -508,6 +1746,43 @@ impl SlashRegistry {
             if expected != current_revision {
                 return Err("状态已更新，请刷新后重试".into());
             }
+        }
+        if self.invalid_web_selection_locked(channel, chat_id) {
+            return Err("免费模型选择已失效，请重新选择模型".to_string());
+        }
+        if let Some(mut selection) = self.web_selection_locked(channel, chat_id) {
+            let (current_provider, current_model) =
+                self.session_identity(channel, chat_id, fallback);
+            if let Some(expected) = expected_provider {
+                if !expected.is_empty() && expected != current_provider {
+                    return Err("模型已切换，请刷新后重试".into());
+                }
+            }
+            if let Some(expected) = expected_model {
+                if !expected.is_empty() && expected != current_model {
+                    return Err("模型已切换，请刷新后重试".into());
+                }
+            }
+            let entry = self
+                .web_models
+                .as_ref()
+                .and_then(|web| web.resolve(&selection.model))
+                .ok_or_else(|| "免费模型已不可用".to_string())?;
+            let next = if matches!(value, "default" | "") {
+                entry.default_thinking.clone()
+            } else {
+                if !entry.accepts_effort(value) {
+                    return Err(format!("模型「{}」不支持思考强度「{value}」", entry.label));
+                }
+                Some(value.to_string())
+            };
+            selection.effort = next;
+            self.persist_web_selection(channel, chat_id, &selection)?;
+            if let Ok(mut cache) = self.session_web.lock() {
+                cache.insert(key.clone(), selection.clone());
+            }
+            let revision = self.set_session_revision(&key, current_revision + 1);
+            return Ok(self.web_llm_state(channel, chat_id, revision, selection));
         }
         let current = self
             .effective_session_config(channel, chat_id, fallback)
@@ -558,6 +1833,7 @@ impl SlashRegistry {
             revision,
             model: self.model_state_of(&config),
             thinking: crate::thinking::state_from_config(&config),
+            search: Default::default(),
         })
     }
 
@@ -568,6 +1844,9 @@ impl SlashRegistry {
         if let Ok(mut cache) = self.session_models.lock() {
             cache.remove(&key);
         }
+        if let Ok(mut cache) = self.session_web.lock() {
+            cache.remove(&key);
+        }
         // 删除后保留一个更高的 revision：已打开的窗口下一次 GET 能应用默认状态，
         // 而不是被旧的更大 revision 拦住。
         let current = self.session_revision(&key);
@@ -575,7 +1854,10 @@ impl SlashRegistry {
             revisions.insert(key.clone(), current + 1);
         }
         if let Some(store) = self.session_store.as_ref() {
-            if let Err(error) = store.journal().kv_delete(&key) {
+            if let Err(error) = store
+                .journal()
+                .kv_delete(&rclaw_store::session::session_model_key(channel, chat_id))
+            {
                 tracing::warn!(%error, "删除会话模型 kv 失败");
             }
         }
@@ -601,6 +1883,9 @@ impl SlashRegistry {
     /// 会丢掉仍然有效的模型设置。调用方已持 `config_mutation`。
     pub fn invalidate_all_session_models_locked(&self) {
         if let Ok(mut cache) = self.session_models.lock() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.session_web.lock() {
             cache.clear();
         }
         let next_epoch = self
@@ -705,6 +1990,9 @@ impl SlashRegistry {
         else {
             return Ok(None);
         };
+        if value.get("kind").and_then(|kind| kind.as_str()) == Some("web") {
+            return Err("该会话使用免费网页模型，不是付费 provider".to_string());
+        }
         let model = value
             .get("model")
             .and_then(|model| model.as_str())
@@ -766,6 +2054,7 @@ impl SlashRegistry {
             .kv_set(
                 &rclaw_store::session::session_model_key(channel, chat_id),
                 &serde_json::json!({
+                    "kind": "paid",
                     "provider": provider,
                     "base_url": base_url,
                     "model": model,
@@ -1203,6 +2492,7 @@ impl SlashRegistry {
             revision,
             model: self.model_state_of(&config),
             thinking: crate::thinking::state_from_config(&config),
+            search: Default::default(),
         })
     }
 
@@ -1257,6 +2547,7 @@ impl SlashRegistry {
                 provider: String::new(),
                 model: String::new(),
                 models: Vec::new(),
+                unavailable_reason: None,
             },
         }
     }
@@ -1416,7 +2707,76 @@ impl SlashRegistry {
             revision,
             model: self.model_state_of(&pcfg),
             thinking: crate::thinking::state_from_config(&pcfg),
+            search: Default::default(),
         })
+    }
+
+    /// 选择器里的付费模型清单 `(model, label)`（只读 profile 表）。
+    pub fn paid_model_choices() -> Vec<(String, String)> {
+        MODEL_PROFILES
+            .iter()
+            .map(|profile| (profile.model.to_string(), profile.label.to_string()))
+            .collect()
+    }
+
+    /// 按模型 profile 构造一个**不落盘**的付费 provider（多模型对比的总结用）。
+    ///
+    /// 与 `set_model_at` 使用同一套同源/鉴权校验，但不修改配置与 live provider。
+    pub fn build_provider_for_model(
+        &self,
+        model: &str,
+    ) -> Result<(ProviderConfig, Arc<dyn rclaw_llm::Provider>), String> {
+        let profile =
+            resolve_model_spec(model).ok_or_else(|| format!("不支持的模型「{model}」"))?;
+        let current_cfg = self
+            .provider
+            .current_config()
+            .map_err(|error| format!("读取当前 provider 失败：{error}"))?;
+        let snapshot = std::fs::read_to_string(&self.config_path).map_err(|error| {
+            format!(
+                "读取 rclaw.toml 失败（{}）：{error}",
+                self.config_path.display()
+            )
+        })?;
+        let target_flavor = profile_flavor(profile);
+        let target_provider = if target_flavor != ProviderFlavor::Generic
+            && current_cfg.flavor == target_flavor
+            && same_origin(&current_cfg.base_url, profile.base_url)
+        {
+            current_cfg.name.clone()
+        } else {
+            profile.provider.to_string()
+        };
+        let Some(factory) = self.provider_factory.as_ref() else {
+            return Err("配置事务未启用，无法构造该付费模型".to_string());
+        };
+        let profile_override = ProviderProfileOverride {
+            model: profile.model,
+            media_wire: profile.media_wire,
+            thinking: profile.thinking,
+            reasoning_effort: profile.reasoning_effort,
+            reasoning_field: profile.reasoning_field,
+            max_tokens_key: profile.max_tokens_key,
+            max_tokens: profile.max_tokens,
+        };
+        let mut pcfg = factory(&target_provider, &snapshot, Some(&profile_override))
+            .map_err(|error| format!("provider「{target_provider}」不可用：{error}"))?;
+        if !same_origin(&pcfg.base_url, profile.base_url) {
+            return Err(format!(
+                "provider「{target_provider}」的端点与官方端点不同源，拒绝发送该模型的 key"
+            ));
+        }
+        if !matches!(pcfg.auth, rclaw_llm::AuthScheme::Bearer) {
+            return Err(format!(
+                "provider「{target_provider}」使用自定义鉴权头，官方 profile 只接受 bearer"
+            ));
+        }
+        pcfg.base_url = profile.base_url.to_string();
+        let built: Arc<dyn rclaw_llm::Provider> = Arc::from(
+            rclaw_llm::build_provider(pcfg.clone())
+                .map_err(|error| format!("构造付费 provider 失败：{error}"))?,
+        );
+        Ok((pcfg, built))
     }
 
     /// `/search` 显示状态；`/search <provider>` 把方式移到首位；

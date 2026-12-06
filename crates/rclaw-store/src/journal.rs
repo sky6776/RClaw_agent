@@ -352,6 +352,308 @@ impl JournalStore {
         Ok(())
     }
 
+    /// 带会话记录见证的 kv 写入（R6 P1-03）：记录比较与 KV 写入**同一事务**。
+    ///
+    /// `expected`：会话行必须仍是它；`must_be_absent`：会话行必须仍不存在；
+    /// `(None, false)` = 不约束（旧入口语义）。见证失配返回 `Ok(false)`，
+    /// 不写入任何内容。
+    pub fn kv_set_if_session(
+        &self,
+        key: &str,
+        value: &Value,
+        channel: &str,
+        chat_id: &str,
+        expected: Option<i64>,
+        must_be_absent: bool,
+    ) -> Result<bool> {
+        let text = serde_json::to_string(value)?;
+        self.db.transaction(|tx| {
+            if !session_record_matches(tx, channel, chat_id, expected, must_be_absent)? {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, text, now_ms()],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// 原子领取预览（R24 P1）：**同一事务**内核对预览 ID、会话行（value 里
+    /// 冻结的 `session_row_id`）并写墓碑。领取与删除/重建不会交错。
+    pub fn kv_take_preview_if_session(
+        &self,
+        key: &str,
+        channel: &str,
+        chat_id: &str,
+        expected_id: &str,
+    ) -> Result<Option<Value>> {
+        self.db.transaction(|tx| {
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(current) = current else {
+                return Ok(None);
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&current) else {
+                return Ok(None);
+            };
+            if value.is_null() || value.get("taken").is_some() {
+                return Ok(None);
+            }
+            if value.get("preview_id").and_then(|id| id.as_str()) != Some(expected_id) {
+                return Ok(None);
+            }
+            let current_session: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM session WHERE channel = ?1 AND chat_id = ?2",
+                    params![channel, chat_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(sid) = current_session else {
+                return Ok(None);
+            };
+            if let Some(expected) = value.get("session_row_id").and_then(|id| id.as_i64()) {
+                if expected != sid {
+                    // 同一 chat_id 已删除后重建：旧预览不能领取到新会话。
+                    return Ok(None);
+                }
+            }
+            let text = serde_json::to_string(&serde_json::json!({ "taken": expected_id }))?;
+            tx.execute(
+                "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, text, now_ms()],
+            )?;
+            Ok(Some(value))
+        })
+    }
+
+    /// 原子领取预览（不要求会话行；群聊房间 scope 用，R25 P1）。比较预览 ID
+    /// 后写墓碑；预览若冻结了 `session_row_id` 也不在这里核对。
+    pub fn kv_take_preview_if_key(&self, key: &str, expected_id: &str) -> Result<Option<Value>> {
+        self.db.transaction(|tx| {
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(current) = current else {
+                return Ok(None);
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&current) else {
+                return Ok(None);
+            };
+            if value.is_null() || value.get("taken").is_some() {
+                return Ok(None);
+            }
+            if value.get("preview_id").and_then(|id| id.as_str()) != Some(expected_id) {
+                return Ok(None);
+            }
+            let text = serde_json::to_string(&serde_json::json!({ "taken": expected_id }))?;
+            tx.execute(
+                "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, text, now_ms()],
+            )?;
+            Ok(Some(value))
+        })
+    }
+
+    /// 确认写授权（R25 P1）：**同一事务**内核对会话行（单聊；首发要求仍无行）、
+    /// 预览键当前是**本次领取**的墓碑，再写授权。群聊传 `session=None`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_confirm_after_take(
+        &self,
+        key: &str,
+        value: &Value,
+        preview_key: &str,
+        expected_preview: &str,
+        session: Option<(&str, &str)>,
+        expected_session: Option<i64>,
+    ) -> Result<bool> {
+        let text = serde_json::to_string(value)?;
+        self.db.transaction(|tx| {
+            if let Some((channel, chat_id)) = session {
+                let current: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM session WHERE channel = ?1 AND chat_id = ?2",
+                        params![channel, chat_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                match expected_session {
+                    Some(expected) => {
+                        if current != Some(expected) {
+                            return Ok(false);
+                        }
+                    }
+                    // 首发确认：那一刻仍应没有会话行（消息尚未追加）。
+                    None => {
+                        if current.is_some() {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            let current_preview: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    params![preview_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(current_preview) = current_preview else {
+                return Ok(false);
+            };
+            let Ok(current_preview) = serde_json::from_str::<Value>(&current_preview) else {
+                return Ok(false);
+            };
+            if current_preview.get("taken").and_then(|id| id.as_str())
+                != Some(expected_preview)
+            {
+                // 更新的一次领取已发生：旧确认不得覆盖。
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, text, now_ms()],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// 条件恢复预览（R22 P1-04）：**同一事务**内核对会话行（可选 row_id）、
+    /// 当前预览值并写回。会话已删除 / 同键重建 / 当前已有不同预览 → 不写，
+    /// 返回 `Ok(false)`；读库错误向上返回。
+    pub fn kv_restore_preview_if_session(
+        &self,
+        key: &str,
+        value: &Value,
+        channel: &str,
+        chat_id: &str,
+        expected_session: Option<i64>,
+        expected_preview: &str,
+    ) -> Result<bool> {
+        let text = serde_json::to_string(value)?;
+        self.db.transaction(|tx| {
+            let current_session: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM session WHERE channel = ?1 AND chat_id = ?2",
+                    params![channel, chat_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(sid) = current_session else {
+                return Ok(false);
+            };
+            if let Some(expected) = expected_session {
+                if expected != sid {
+                    // 同键删除后重建：旧预览不属于新会话。
+                    return Ok(false);
+                }
+            }
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(current) = current {
+                let Ok(current) = serde_json::from_str::<Value>(&current) else {
+                    return Ok(false);
+                };
+                if !current.is_null() {
+                    if current.get("taken").and_then(|id| id.as_str()) == Some(expected_preview) {
+                        // 本次领取留下的墓碑：允许回滚写回。
+                    } else if current.get("taken").is_some() {
+                        // 期间已有别的领取：不能把更早的预览写回
+                        //（R23 P1-04：A 领取后 B 创建并领取的空值歧义）。
+                        return Ok(false);
+                    } else {
+                        // 同一预览已在位（幂等）或已被更新的预览替换（保留新值）。
+                        return Ok(current == *value);
+                    }
+                }
+            }
+            tx.execute(
+                "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, text, now_ms()],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// 带会话记录见证的 kv 删除（R6 P1-03）：比较与删除同一事务，失配返回
+    /// `Ok(false)` 且不删除。目标本就不存在时按幂等成功返回 `Ok(true)`（`/goal clear`）。
+    pub fn kv_delete_if_session(
+        &self,
+        key: &str,
+        channel: &str,
+        chat_id: &str,
+        expected: Option<i64>,
+        must_be_absent: bool,
+    ) -> Result<bool> {
+        self.db.transaction(|tx| {
+            if !session_record_matches(tx, channel, chat_id, expected, must_be_absent)? {
+                return Ok(false);
+            }
+            tx.execute("DELETE FROM kv WHERE key = ?1", params![key])?;
+            Ok(true)
+        })
+    }
+
+    /// 原子 CAS（R15-05/P1）：仅当现值 JSON 等于 `expected` 时写入 `value`。
+    /// 比较与写入在**同一事务**里——此前「读出来比一下再写」两步之间可被
+    /// 显式用户设置插队，旧修正会覆盖新选择。
+    pub fn kv_compare_and_set(
+        &self,
+        key: &str,
+        expected: &serde_json::Value,
+        value: &serde_json::Value,
+    ) -> Result<bool> {
+        let expected_text = serde_json::to_string(expected)?;
+        let value_text = serde_json::to_string(value)?;
+        self.db.transaction(|tx| {
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match current {
+                // 现值 JSON 语义相等即放行（kv 是字符串存储，重序列化可能差异）。
+                Some(current_text) => {
+                    let same = serde_json::from_str::<serde_json::Value>(&current_text)
+                        .map(|parsed| parsed == *expected)
+                        .unwrap_or(false)
+                        || current_text == expected_text;
+                    if !same {
+                        return Ok(false);
+                    }
+                }
+                None => return Ok(false),
+            }
+            tx.execute(
+                "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3)                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, value_text, now_ms()],
+            )?;
+            Ok(true)
+        })
+    }
+
     pub fn kv_delete(&self, key: &str) -> Result<()> {
         self.db.with(|conn| {
             conn.execute("DELETE FROM kv WHERE key = ?1", params![key])?;
@@ -375,6 +677,30 @@ impl JournalStore {
             Ok(deleted > 0)
         })
     }
+}
+
+/// 会话记录见证（R6 P1-03）：在调用方事务里核对会话行身份。
+fn session_record_matches(
+    tx: &Transaction<'_>,
+    channel: &str,
+    chat_id: &str,
+    expected: Option<i64>,
+    must_be_absent: bool,
+) -> Result<bool> {
+    let current: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM session WHERE channel = ?1 AND chat_id = ?2",
+            params![channel, chat_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if must_be_absent {
+        return Ok(current.is_none());
+    }
+    if let Some(expected) = expected {
+        return Ok(current == Some(expected));
+    }
+    Ok(true)
 }
 
 /// 在给定连接 / 事务上追加一条事件，返回其 `seq`。`seq = max(seq) + 1` 必须与 INSERT 同在

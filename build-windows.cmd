@@ -28,9 +28,11 @@ echo [1/2] npm run build ...
 call npm run build || goto :fail
 popd
 
-rem 2) Desktop binary: plain --release on Windows; release-termux is for Termux only
-echo [2/2] cargo build --release -p rclaw-desktop ...
-cargo build --release -p rclaw-desktop || goto :fail
+rem 2) Desktop binary: release must enable custom-protocol (C2 entry gate
+rem requires it; without it tauri::is_dev()=true and the build script fails).
+rem release-termux is for Termux only.
+echo [2/2] cargo build --release -p rclaw-desktop --features tauri/custom-protocol ...
+cargo build --release -p rclaw-desktop --features tauri/custom-protocol || goto :fail
 
 echo.
 echo Build OK: target\release\rclaw-desktop.exe

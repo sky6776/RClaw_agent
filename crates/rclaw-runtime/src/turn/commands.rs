@@ -18,6 +18,74 @@ enum RuntimeCommand {
     Sync,
 }
 
+/// 是否是运行时认识的**本地控制命令**（`/cancel`、`/context`、`/compact`…）。
+///
+/// 只有这些命令允许不带发送票据进入：其它斜杠文本按普通正文处理，必须有票。
+pub fn is_control_command(content: &str) -> bool {
+    RuntimeCommand::parse(content).is_some()
+}
+
+/// C2 控制命令前置分类：UI 分流、`send_message` 守卫、启动重投共用同一份规则。
+///
+/// 分类只回答「这条原文会走哪条路径」，不是审批凭据：`send_message` 仍按提交原文
+/// 自行复核。Web 准入只对真正会外发的类别生效，本地控制命令在入口关闭时照常可用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandClass {
+    /// 普通消息 / 未知斜杠：走冻结、票据与 Web 准入。
+    Ordinary,
+    /// 只在本地执行：不需票据、不建 pending、不外发。
+    LocalOnly,
+    /// `/compact`：免票，但走来源准入与材料准备。
+    Compact,
+    /// `/goal <合法目标>`：写入成功后按普通消息准入。
+    StartsTurn,
+    /// Web 禁止、付费可跑（带参 `/workflow`）。
+    WebForbidden,
+}
+
+/// 按提交原文分类（与运行时实际分发使用同一套命令头解析）。
+pub fn classify_command(content: &str) -> CommandClass {
+    let trimmed = content.trim();
+    if !trimmed.starts_with('/') {
+        return CommandClass::Ordinary;
+    }
+    if let Some(command) = RuntimeCommand::parse(trimmed) {
+        return match command {
+            RuntimeCommand::Compact => CommandClass::Compact,
+            RuntimeCommand::Goal => match super::parse_goal_command(trimmed) {
+                super::GoalCommand::Show | super::GoalCommand::Clear => CommandClass::LocalOnly,
+                // 超长目标在运行时只回执（`handle_goal`），不进入 turn。
+                super::GoalCommand::Set(objective) if objective.chars().count() > 2000 => {
+                    CommandClass::LocalOnly
+                }
+                super::GoalCommand::Set(_) => CommandClass::StartsTurn,
+            },
+            _ => CommandClass::LocalOnly,
+        };
+    }
+    // `/llmodel`、`/search`、`/searchfallback`、`/help` 只改本机状态或只读回执。
+    // 命令头口径与 `RuntimeCommand::parse`/`SlashRegistry::try_handle` 完全一致：
+    // 只剥一个 `/` 再跳过空白。`//help` 在运行时不是命令（按普通正文进模型），
+    // 这里也不能分类成 LocalOnly——否则免票规则会比实际分发更宽。
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return CommandClass::Ordinary;
+    };
+    let rest = rest.trim_start();
+    let name = rest.split_whitespace().next().unwrap_or("");
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "llmodel" | "search" | "searchfallback" | "help"
+    ) {
+        return CommandClass::LocalOnly;
+    }
+    // `/workflow`：无参是用法提示（本地），带参在 Web 上禁止（付费可跑）。
+    match super::workflow_expansion_of_text(trimmed) {
+        super::WorkflowExpansion::Expanded(_) => CommandClass::WebForbidden,
+        super::WorkflowExpansion::Usage => CommandClass::LocalOnly,
+        super::WorkflowExpansion::NotWorkflow => CommandClass::Ordinary,
+    }
+}
+
 impl RuntimeCommand {
     fn parse(content: &str) -> Option<Self> {
         let rest = content.trim().strip_prefix('/')?.trim_start();
@@ -44,18 +112,27 @@ impl RuntimeCommand {
     /// 只认 [`is_privileged`] 的会话。`/cancel`、`/context`、`/compact`、`/goal`、`/tools`、
     /// `/fork`、单会话 `/export`、只读 `/skills list|status|help` 仍对所有用户开放。
     fn requires_privilege(self, content: &str) -> bool {
-        let second = content
-            .split_whitespace()
-            .nth(1)
+        // 与 `RuntimeCommand::parse` 同一命令头口径（`/` 后可有空白）：按去掉命令名
+        // 后的第一个参数判定，否则 `/ skills pin`、`/ export all` 会被 `nth(1)`
+        // 读成命令名本身而绕过特权门（R9 P0-01）。
+        let after_slash = content
+            .trim()
+            .strip_prefix('/')
+            .map(str::trim_start)
+            .unwrap_or_else(|| content.trim());
+        let mut words = after_slash.split_whitespace();
+        let _command = words.next();
+        let first_arg = words
+            .next()
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         match self {
             Self::Clear | Self::Log | Self::Rewind | Self::Sync => true,
             Self::Skills => matches!(
-                second.as_str(),
+                first_arg.as_str(),
                 "pin" | "unpin" | "adopt" | "restore" | "curate"
             ),
-            Self::Export => second == "all",
+            Self::Export => super::export_all_requested(content),
             Self::Cancel
             | Self::Context
             | Self::Tools
@@ -89,6 +166,67 @@ pub(super) enum DispatchOutcome {
     StartTurn(Box<BusMessage>),
 }
 
+/// 提交会话记录见证（R6 P1-02/P1-03）：异步/事务入口用它把「记录未变」复核
+/// 推进到实际读取/写入点。`Any` = 旧入口无见证（保持原行为）。
+#[derive(Clone, Copy)]
+pub(super) enum RecordWitness {
+    Any,
+    Exact(i64),
+    Absent,
+}
+
+/// C2（R4 P1-05）：控制命令的提交记录身份在首个会话级副作用前复核。
+///
+/// 没有提交身份（旧入口/无期望）不做额外约束；有期望时记录必须仍是同一条
+/// （`require_absent` = 提交时要求会话尚不存在）。
+///
+/// Web 首发（R5 P1-01）：提交事务先创建会话行再签票，提交前冻结的「缺席」在
+/// dispatch 时必然看得到这条新行。此时用**本次发送票据**反查其用户行所属会话，
+/// 证明当前会话行正是这次提交创建的；票据失效/会话按不同记录重建都会失配。
+///
+/// 返回值是后续读取/写入要沿用的见证（R6 P1-02）：`Exact(id)`/`Absent` 直接交给
+/// 存储层在同一个读快照/事务里复核，避免「复核完到实际读取之间」的窗口。
+fn control_record_identity_ok(
+    manager: &TurnManager,
+    channel: &str,
+    chat_id: &str,
+    expected: Option<i64>,
+    require_absent: bool,
+    web_send_id: Option<&str>,
+) -> Result<RecordWitness, String> {
+    if expected.is_none() && !require_absent {
+        return Ok(RecordWitness::Any);
+    }
+    let actual = manager
+        .session
+        .session_row_id(channel, chat_id)
+        .map_err(|error| format!("校验会话记录失败: {error}"))?;
+    if let Some(expected) = expected {
+        if actual == Some(expected) {
+            return Ok(RecordWitness::Exact(expected));
+        }
+    } else if actual.is_none() {
+        // 提交时要求缺席、现在仍缺席：后续读取/写入必须保持这一约束。
+        return Ok(RecordWitness::Absent);
+    }
+    if expected.is_none() && require_absent {
+        if let Some(send_id) = web_send_id {
+            if let Ok(Some(binding)) = manager.session.pending_turn_binding(send_id) {
+                if binding.channel == channel
+                    && binding.chat_id == chat_id
+                    && binding.session_row_id == actual
+                    && actual.is_some()
+                {
+                    return Ok(RecordWitness::Exact(
+                        binding.session_row_id.unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+    }
+    Err("会话记录已变化，命令未执行".to_string())
+}
+
 /// 在进入活动 turn 路由前处理所有即时命令。
 ///
 /// [`DispatchOutcome::Handled`] 表示命令已执行并完成结果分发；[`NotHandled`] 表示未知
@@ -99,8 +237,27 @@ pub(super) enum DispatchOutcome {
 /// [`NotHandled`]: DispatchOutcome::NotHandled
 /// [`StartTurn`]: DispatchOutcome::StartTurn
 pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> DispatchOutcome {
-    if msg.source() != MessageSource::User {
-        return DispatchOutcome::NotHandled;
+    match msg.source() {
+        MessageSource::User => {}
+        MessageSource::Control => {
+            // 宿主的取消控制帧：只认 /cancel，静默取消（不回执、不落库）。
+            // 带 handoff 身份时只取消那一次交接；无身份才按会话级处理。
+            if matches!(
+                RuntimeCommand::parse(&msg.content),
+                Some(RuntimeCommand::Cancel)
+            ) {
+                match msg.handoff_id() {
+                    Some(handoff_id) => {
+                        manager.active_cancel_handoff(&msg.channel, &msg.chat_id, handoff_id);
+                    }
+                    None => {
+                        manager.active_cancel_session(&msg.channel, &msg.chat_id);
+                    }
+                }
+            }
+            return DispatchOutcome::Handled;
+        }
+        _ => return DispatchOutcome::NotHandled,
     }
 
     if let Some(command) = RuntimeCommand::parse(&msg.content) {
@@ -121,6 +278,45 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
                 .await;
             return DispatchOutcome::Handled;
         }
+        let record_identity = (msg.submit_record(), msg.submit_record_absent());
+        let text_web_send_id = msg.web_send_id().map(str::to_string);
+        // R7 P1-02：`/export all` 是全局操作，不按来源会话记录做提交门。
+        let export_all =
+            matches!(command, RuntimeCommand::Export) && super::export_all_requested(&msg.content);
+        let needs_record_check = !export_all
+            && matches!(
+                command,
+                RuntimeCommand::Clear
+                    | RuntimeCommand::Log
+                    | RuntimeCommand::Rewind
+                    | RuntimeCommand::Fork
+                    | RuntimeCommand::Export
+                    | RuntimeCommand::Sync
+                    | RuntimeCommand::Compact
+                    | RuntimeCommand::Goal
+            );
+        let record_witness = if needs_record_check {
+            match control_record_identity_ok(
+                manager,
+                &msg.channel,
+                &msg.chat_id,
+                record_identity.0,
+                record_identity.1,
+                msg.web_send_id(),
+            ) {
+                Ok(witness) => witness,
+                Err(error) => {
+                    // R6 P1-03：记录门失配也要先收口仍 pending 的 Web 票，再回执。
+                    manager.reject_pending_web_ticket(msg);
+                    manager
+                        .send_command_reply(&msg.channel, &msg.chat_id, error)
+                        .await;
+                    return DispatchOutcome::Handled;
+                }
+            }
+        } else {
+            RecordWitness::Any
+        };
         let response = match command {
             RuntimeCommand::Cancel => {
                 manager.route_cancel(TurnKey::from_msg(msg)).await;
@@ -137,8 +333,28 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
                 let manager = manager.clone();
                 let channel = msg.channel.clone();
                 let chat_id = msg.chat_id.clone();
+                let expected = record_identity;
+                let text_web_send_id = text_web_send_id.clone();
+                // §4.3 CompactAdmission 的提交事实：入口门禁是否成立 + 是否启动重投。
+                let entry_ok = msg.entry_ok();
+                let from_replay = msg.replayed();
                 tokio::spawn(async move {
-                    let response = manager.handle_compact(&channel, &chat_id).await;
+                    // C2（R4 P1-05）：等待期间记录可能被删除/重建——在首次会话级
+                    // 读写（handle_compact）之前再复核一次提交身份。
+                    if let Err(error) = control_record_identity_ok(
+                        &manager,
+                        &channel,
+                        &chat_id,
+                        expected.0,
+                        expected.1,
+                        text_web_send_id.as_deref(),
+                    ) {
+                        manager.send_command_reply(&channel, &chat_id, error).await;
+                        return;
+                    }
+                    let response = manager
+                        .handle_compact_admitted(&channel, &chat_id, entry_ok, from_replay)
+                        .await;
                     manager
                         .send_command_reply(&channel, &chat_id, response)
                         .await;
@@ -157,8 +373,27 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
                 let channel = msg.channel.clone();
                 let chat_id = msg.chat_id.clone();
                 let content = msg.content.clone();
+                let expected = record_identity;
+                let witness = record_witness;
+                let text_web_send_id = text_web_send_id.clone();
                 tokio::spawn(async move {
-                    let response = manager.handle_fork(&channel, &chat_id, &content).await;
+                    // C2（R5 P1-04）：等待期间源会话记录可能被删除/重建——无参 fork
+                    // 按会话键复制活动视图，必须在读取前复核提交身份。
+                    if let Err(error) = control_record_identity_ok(
+                        &manager,
+                        &channel,
+                        &chat_id,
+                        expected.0,
+                        expected.1,
+                        text_web_send_id.as_deref(),
+                    ) {
+                        manager.send_command_reply(&channel, &chat_id, error).await;
+                        return;
+                    }
+                    // R6 P1-02：见证继续下传到实际存储读取（同快照复核）。
+                    let response = manager
+                        .handle_fork_checked(&channel, &chat_id, &content, witness)
+                        .await;
                     manager
                         .send_command_reply(&channel, &chat_id, response)
                         .await;
@@ -166,12 +401,121 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
                 return DispatchOutcome::Handled;
             }
             RuntimeCommand::Goal => {
+                // C2（设计 v20 §4.1；R3 P1-05）：正文已确定只回执的 `/goal`
+                // （Show/Clear/超长）若带着 Web 票据，必须在 `handle_goal` 执行
+                // 副作用（例如 Clear 删 KV）**之前**按票据收口，并立即返回——
+                // 旧票不允许再执行 handler。
+                if msg.web_send_id().is_some()
+                    && classify_command(&msg.content) != CommandClass::StartsTurn
+                {
+                    manager.reject_pending_web_ticket(msg);
+                    manager
+                        .send_command_reply(
+                            &msg.channel,
+                            &msg.chat_id,
+                            "该命令的发送票据已失效，请重新发送".to_string(),
+                        )
+                        .await;
+                    return DispatchOutcome::Handled;
+                }
+                // C2（R8 P1-01）：Web 首发 Set 必须在**首次写目标之前**完成完整提交
+                // 见证：票面同会话/同模型 + 实时账号指纹/凭据发布身份/完整选择
+                // 与票面冻结值逐项一致 + 持久用户行正文就是这次解析的命令。
+                // 随后 handle_goal_checked 在同一事务里再核对这份见证并写目标。
+                let mut web_goal_witness: Option<super::WebGoalWitness> = None;
+                if let Some(send_id) = msg.web_send_id() {
+                    if classify_command(&msg.content) == CommandClass::StartsTurn {
+                        let binding = manager.session.pending_turn_binding(send_id).ok().flatten();
+                        let route = manager
+                            .slash
+                            .as_ref()
+                            .map(|slash| slash.session_route(&msg.channel, &msg.chat_id));
+                        let witness = (|| -> Option<super::WebGoalWitness> {
+                            let binding = binding.as_ref()?;
+                            let route = route.as_ref()?.as_ref().ok()?;
+                            let crate::slash::SessionRoute::Web {
+                                model,
+                                effort,
+                                search,
+                            } = route
+                            else {
+                                return None;
+                            };
+                            if binding.channel != msg.channel
+                                || binding.chat_id != msg.chat_id
+                                || binding.model_id != model.canonical
+                            {
+                                return None;
+                            }
+                            let web = manager.slash.as_ref()?.web_models()?;
+                            let vendor = model.vendor();
+                            let (credential, _generation) = web.credential_snapshot(vendor)?;
+                            let fingerprint =
+                                rclaw_llm::web::catalog::account_fingerprint(vendor, &credential);
+                            let publish_id =
+                                crate::web_models::credential_publish_id(vendor, &credential);
+                            let selection_json = serde_json::json!({
+                                "effort": effort,
+                                "search": search,
+                            })
+                            .to_string();
+                            if binding.account_fingerprint.as_deref() != Some(fingerprint.as_str())
+                                || binding.credential_publish_id.as_deref()
+                                    != Some(publish_id.as_str())
+                                || binding.selection_json.as_deref()
+                                    != Some(selection_json.as_str())
+                            {
+                                return None;
+                            }
+                            // 持久用户行正文见证：目标必须从已核验的原命令派生。
+                            let persisted = manager
+                                .session
+                                .message_by_id(&msg.channel, &msg.chat_id, binding.record_id)
+                                .ok()
+                                .flatten()?;
+                            let command =
+                                persisted.content.iter().find_map(|block| block.as_text())?;
+                            if command != msg.content {
+                                return None;
+                            }
+                            Some(super::WebGoalWitness {
+                                send_id: send_id.to_string(),
+                                fingerprint,
+                                publish_id,
+                                selection_json,
+                                command: command.to_string(),
+                            })
+                        })();
+                        let Some(witness) = witness else {
+                            manager.reject_pending_web_ticket(msg);
+                            manager
+                                .send_command_reply(
+                                    &msg.channel,
+                                    &msg.chat_id,
+                                    "该命令的发送票据已失效、登录态或模型已变化，请重新发送"
+                                        .to_string(),
+                                )
+                                .await;
+                            return DispatchOutcome::Handled;
+                        };
+                        web_goal_witness = Some(witness);
+                    }
+                }
                 match manager
-                    .handle_goal(&msg.channel, &msg.chat_id, &msg.content)
+                    .handle_goal_checked(
+                        &msg.channel,
+                        &msg.chat_id,
+                        &msg.content,
+                        record_witness,
+                        web_goal_witness.as_ref(),
+                    )
                     .await
                 {
                     // 查询 / 清除 / 超长 / 写库失败：只回执，不进入 turn。
                     GoalCommandOutcome::Reply(text) => {
+                        // 写库失败等运行期才确定的 Reply：handler 之后再兜底收口
+                        //（静态 Reply 已在上面提前收口，这里是幂等重复）。
+                        manager.reject_pending_web_ticket(msg);
                         manager
                             .send_command_reply(&msg.channel, &msg.chat_id, text)
                             .await;
@@ -207,8 +551,34 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
                 let channel = msg.channel.clone();
                 let chat_id = msg.chat_id.clone();
                 let content = msg.content.clone();
+                let expected = record_identity;
+                let witness = if export_all {
+                    RecordWitness::Any
+                } else {
+                    record_witness
+                };
+                let text_web_send_id = text_web_send_id.clone();
                 tokio::spawn(async move {
-                    let response = manager.handle_export(&channel, &chat_id, &content).await;
+                    // C2（R5 P1-04）：当前会话导出按会话键读取记录，等待期间被
+                    // 删除/重建会导出到另一段历史——读取前复核提交身份。
+                    // R7 P1-02：`/export all` 是全局读取，不做来源会话记录门。
+                    if !export_all {
+                        if let Err(error) = control_record_identity_ok(
+                            &manager,
+                            &channel,
+                            &chat_id,
+                            expected.0,
+                            expected.1,
+                            text_web_send_id.as_deref(),
+                        ) {
+                            manager.send_command_reply(&channel, &chat_id, error).await;
+                            return;
+                        }
+                    }
+                    // R6 P1-02：见证下传到实际 transcript 读取（同快照复核）。
+                    let response = manager
+                        .handle_export_checked(&channel, &chat_id, &content, witness)
+                        .await;
                     manager
                         .send_command_reply(&channel, &chat_id, response)
                         .await;
@@ -217,6 +587,8 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
             }
             RuntimeCommand::Sync => {
                 // 「立即同步」要等一轮网络往返：同样放独立任务，不占路由任务。
+                // C2（R5 P1-04）：同步是全局操作，不按会话键读记录；提交会话门
+                // 已在 dispatch 前按提交身份复核，这里沿用同一语义（不再按会话复核）。
                 let manager = manager.clone();
                 let channel = msg.channel.clone();
                 let chat_id = msg.chat_id.clone();
@@ -289,7 +661,7 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
 
 #[cfg(test)]
 mod tests {
-    use super::RuntimeCommand;
+    use super::*;
 
     #[test]
     fn runtime_command_parser_matches_only_complete_names() {
@@ -327,5 +699,36 @@ mod tests {
         ] {
             assert_eq!(RuntimeCommand::parse(input), None, "input={input}");
         }
+    }
+
+    #[test]
+    fn classifier_uses_the_same_single_slash_command_head() {
+        // 运行时 `try_handle`/`RuntimeCommand::parse` 只剥一个 `/`：`//help` 是普通
+        // 正文（会进模型），分类不能把它当成本地命令免票。
+        assert_eq!(classify_command("/help"), CommandClass::LocalOnly);
+        assert_eq!(classify_command("  /HELP  "), CommandClass::LocalOnly);
+        assert_eq!(classify_command("//help"), CommandClass::Ordinary);
+        assert_eq!(classify_command("//search"), CommandClass::Ordinary);
+        assert_eq!(classify_command("//llmodel"), CommandClass::Ordinary);
+        assert_eq!(classify_command("/etc/hosts"), CommandClass::Ordinary);
+        assert_eq!(classify_command("hello /help"), CommandClass::Ordinary);
+        // /workflow：无参用法提示是本地命令；带参在 Web 上禁止。
+        assert_eq!(classify_command("/workflow"), CommandClass::LocalOnly);
+        assert_eq!(
+            classify_command("/workflow 做迁移"),
+            CommandClass::WebForbidden
+        );
+        assert_eq!(
+            classify_command("//workflow 做迁移"),
+            CommandClass::Ordinary
+        );
+        // /goal：查询/清除/超长只回执；合法目标写入后才是 starts_turn。
+        assert_eq!(classify_command("/goal"), CommandClass::LocalOnly);
+        assert_eq!(classify_command("/goal clear"), CommandClass::LocalOnly);
+        assert_eq!(classify_command("/goal 完成迁移"), CommandClass::StartsTurn);
+        let too_long = format!("/goal {}", "长".repeat(2001));
+        assert_eq!(classify_command(&too_long), CommandClass::LocalOnly);
+        // /compact 单独一类（免票但走来源准入）。
+        assert_eq!(classify_command("/compact"), CommandClass::Compact);
     }
 }

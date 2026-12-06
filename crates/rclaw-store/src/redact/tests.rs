@@ -471,3 +471,100 @@ fn pairing_codes_are_spotted_in_a_message() {
         std::borrow::Cow::Borrowed(_)
     ));
 }
+
+/// 配对解析在匹配前缀前会移除全部空白（前缀内部也适用，R18/R19 P0）：检测必须同口径，
+/// 否则带空白的有效码能进配对入口却漏检；文件名还要去掉前置词边界。
+#[test]
+fn pairing_codes_with_whitespace_and_filenames_are_spotted() {
+    let body = "eyJzIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjMiLCJrIjoiQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBIn0";
+    for text in [
+        // 前缀内部空白（配对解析会去掉）。
+        format!("rclaw -pair-v1.{body}"),
+        format!("rclaw- pair - v1 . {body}"),
+        format!("帮我加入 rclaw\t-pair-v1.{body} 谢谢"),
+        // 前缀之后的长空白间隔。
+        format!("rclaw-pair-v1.        {body}"),
+        format!("\u{3000}rclaw-pair-v1.\u{3000}{body}"),
+    ] {
+        assert!(contains_pairing_code(&text), "{text}");
+    }
+    for name in [
+        // 紧邻字母/数字、没有前置词边界。
+        format!("photo_rclaw-pair-v1.{body}.jpg"),
+        format!("xrclaw-pair-v1.{body}.png"),
+        // 前缀内部空白 + 文件名。
+        format!("Screenshot rclaw -pair-v1.{body}.png"),
+        format!("共享 rclaw-pair-v1.{body}.txt"),
+        // 无扩展名也成立。
+        format!("rclaw-pair-v1.{body}"),
+    ] {
+        assert!(contains_pairing_code_in_filename(&name), "{name}");
+    }
+    for name in [
+        "IMG_20260101_120000.jpg",
+        "会议纪要 rclaw-pair 说明.txt",
+        "photo_rclaw-pair-v1.短.jpg",
+        "rclaw-pair-v1.xxxxxxxx.pdf",
+    ] {
+        assert!(!contains_pairing_code_in_filename(name), "{name}");
+    }
+}
+
+/// 首段只解出 1 个 base64 字符（还凑不满一个字节、shape 仍是 Unknown）时，
+/// 配对解析照样会移除后续全部空白并解码；检测与遮盖必须跨过任何长度的空白，
+/// 否则「首段很短 + 长空白 + 剩余正文」的合法配对码会漏检、只剩后半截被遮。
+#[test]
+fn pairing_code_short_first_segment_before_first_byte_is_not_skipped() {
+    let body = "eyJzIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjMiLCJrIjoiQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBIn0";
+    let text = format!("rclaw-pair-v1.{}\n\n\n\n\n\n\n\n{}", &body[..1], &body[1..]);
+    assert!(contains_pairing_code(&text), "{text}");
+    assert_eq!(redact_pairing_codes(&text), "[REDACTED]");
+    // 正文检测与遮盖用同一跨度：前半段与后半段都不能留下。
+    assert!(!redact_pairing_codes(&text).contains(&body[1..20]));
+}
+
+/// 引用旧媒体：UI 把 `[引用媒体] <path>` / `[附件] <name>` 写进正文。紧邻普通字母的
+/// 文件名配对码正文规则会因词边界漏检，聊天正文检查必须落到文件名规则（R3 P0-01）。
+#[test]
+fn chat_text_checks_attachment_and_quoted_media_filenames() {
+    let body = "eyJzIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjMiLCJrIjoiQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBIn0";
+    // 前缀前面直接是普通字母（不是分隔符）：正文规则要求词边界，会跳过它。
+    let name = format!("xrclaw-pair-v1.{body}.jpg");
+    // 正文规则本身（词边界）确实漏掉它——用文件名规则才能命中。
+    assert!(!contains_pairing_code(&format!(
+        "[引用媒体] uploads/{name}"
+    )));
+    for text in [
+        format!("[引用媒体] uploads/{name}"),
+        format!("> 引用A消息：\n> [引用媒体] uploads/{name}\n\n然后呢"),
+        format!("> [附件] {name}（已放入 agent 工作区）"),
+        format!("  [附件] {name}"),
+    ] {
+        assert!(contains_pairing_code_in_chat_text(&text), "{text}");
+    }
+    assert!(!contains_pairing_code_in_chat_text(
+        "[引用媒体] uploads/IMG_20260101_120000.jpg"
+    ));
+}
+
+/// R8 P0-01：附件提示可能整段跨行；聊天正文检查必须对整个原文用文件名口径，
+/// 不能按行切片（首行前缀不完整、续行不继承提示范围）。
+#[test]
+fn chat_text_checks_wrapped_attachment_filename_code() {
+    let body = "eyJzIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjMiLCJrIjoiQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBIn0";
+    let text = format!("[附件] xrclaw-\npair-v1.{body}");
+    assert!(contains_pairing_code_in_chat_text(&text), "{text}");
+    let masked = redact_pairing_codes_in_chat_text(&text);
+    assert!(!masked.contains(&body[..20]), "{masked}");
+}
+
+/// R7 P0-01 / R9：前一个未闭合残片在词段内部遇到第二张码的前缀时必须截断，
+/// 检测与遮盖都不能吞掉第二张码的正文。
+#[test]
+fn overlapping_candidate_does_not_swallow_next_code() {
+    let body = "eyJzIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjMiLCJrIjoiQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBIn0";
+    let text = format!("rclaw-pair-v1.QUJD-rclaw-pair-v1.{body}");
+    assert!(contains_pairing_code(&text), "{text}");
+    let masked = redact_pairing_codes(&text);
+    assert!(!masked.contains(&body[..20]), "{masked}");
+}

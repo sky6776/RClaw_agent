@@ -240,11 +240,13 @@ fn match_redaction_at(text: &str, bytes: &[u8], i: usize) -> Option<(usize, Stri
 pub const PAIRING_CODE_PREFIX: &[u8] = b"rclaw-pair-v1.";
 /// 正文不是 JSON 对象的「配对码」（示例、残片）按长度猜续行：续行与上一段之间最多隔这么多
 /// 字节（`\r\n` 加缩进）。
+///
+/// 边界（R1 评审 P2）：`BodyShape::Other` 的单行短片段没有「这里开始是配对码」的
+/// 可信标志，与普通正文不可区分——只在紧邻前缀/折行时按本文档前缀口径识别；
+/// 设计只要求前缀与续行口径，不把任意无前缀片段纳入。
 const PAIRING_CODE_WRAP_GAP: usize = 4;
 /// 同上：续行至少这么长才算（短词多半是正文）。
 const PAIRING_CODE_WRAP_MIN: usize = 16;
-/// 正文还没结束的配对码：续行与上一段之间最多隔这么多字节（换行、缩进、引用符）。
-const PAIRING_CODE_OPEN_GAP: usize = 64;
 /// 一段配对码最多往后找这么远（配对码本身不超过 8 KiB）。
 const PAIRING_CODE_SCAN_MAX: usize = 16 * 1024;
 /// 前缀后面至少跟着这么多个字符才当成真的配对码（[`contains_pairing_code`]）。正文是
@@ -259,22 +261,219 @@ const PAIRING_CODE_MIN_BODY: usize = 24;
 pub fn contains_pairing_code(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0usize;
-    while i + PAIRING_CODE_PREFIX.len() <= bytes.len() {
-        if is_boundary_before(bytes, i) && ci_starts_with(bytes, i, PAIRING_CODE_PREFIX) {
-            let len = pairing_code_len(text, i);
-            let body = bytes[i + PAIRING_CODE_PREFIX.len()..i + len]
+    while i < bytes.len() {
+        // 前缀首字节是 `r`：其余位置不必尝试前缀匹配（R7 P2-04）。
+        if bytes[i].eq_ignore_ascii_case(&b'r') && is_boundary_before(bytes, i) {
+            if let Some(prefix_end) = prefix_span(text, i) {
+                let len = pairing_code_len(text, i, prefix_end);
+                let body = bytes[prefix_end..i + len]
+                    .iter()
+                    .filter(|byte| is_word(**byte))
+                    .count();
+                if body >= PAIRING_CODE_MIN_BODY {
+                    return true;
+                }
+                i += len.max(1);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 文件名专用检测（R16–R19）：与配对解析口径一致——先去掉**全部**空白（前缀内部
+/// 也适用），且**不要求前置词边界**（`photo<code>.jpg` 这类紧邻字母的码必须命中）。
+///
+/// 保留连续嵌入与残片检测（长度门槛同正文）。保守拒绝可接受，调用方不得回显
+/// 候选内容。
+pub fn contains_pairing_code_in_filename(name: &str) -> bool {
+    contains_pairing_code(name) || has_embedded_pairing_code(name)
+}
+
+/// 任意位置（**不要求前置词边界**）的候选：前缀可含空白，正文达到长度门槛即算。
+///
+/// 与 [`contains_pairing_code`] 的边界口径互补：`photo<码>.jpg`、旧摘要里的
+/// `- [附件] x<码>` 这类紧邻字母的形态必须命中（R16–R19、R6 P0-02）。
+fn has_embedded_pairing_code(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        // 边界候选由 [`contains_pairing_code`] 负责，这里只扫嵌入位置（R7 P2-04）。
+        if !text.is_char_boundary(i)
+            || !bytes[i].eq_ignore_ascii_case(&b'r')
+            || is_boundary_before(bytes, i)
+        {
+            continue;
+        }
+        if let Some(prefix_end) = prefix_span(text, i) {
+            let len = pairing_code_len(text, i, prefix_end);
+            let body = bytes[prefix_end..i + len]
                 .iter()
                 .filter(|byte| is_word(**byte))
                 .count();
             if body >= PAIRING_CODE_MIN_BODY {
                 return true;
             }
-            i += len;
-        } else {
-            i += 1;
         }
     }
     false
+}
+
+/// 正文里逐个前缀跨度遮盖「不要求词边界」的候选（文件名口径的遮盖）。
+fn mask_embedded_pairing_codes(text: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // 边界候选已由 `mask_pairing_codes` 处理，这里只补嵌入形态。
+        if text.is_char_boundary(i)
+            && bytes[i].eq_ignore_ascii_case(&b'r')
+            && !is_boundary_before(bytes, i)
+        {
+            if let Some(prefix_end) = prefix_span(text, i) {
+                let len = pairing_code_len(text, i, prefix_end);
+                let body = bytes[prefix_end..i + len]
+                    .iter()
+                    .filter(|byte| is_word(**byte))
+                    .count();
+                if body >= PAIRING_CODE_MIN_BODY {
+                    let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    out.push_str(&text[copied..i]);
+                    out.push_str("[REDACTED]");
+                    i += len;
+                    copied = i;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut out) => {
+            out.push_str(&text[copied..]);
+            std::borrow::Cow::Owned(out)
+        }
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
+/// 聊天正文的配对码检查（R3 P0-01，R8 P0-01）：词边界规则 + **任意位置**的
+/// 文件名式嵌入候选（含跨行、前缀内部空白、紧邻字母）。
+///
+/// 附件提示（`[引用媒体] <path>` / `[附件] <name>`）可能被折行，提示与码正文
+/// 跨越多行；逐行切片会漏掉它们。这里直接对整个原文做文件名口径扫描——配对解析
+/// 本身也是「删除全部空白后解码」，跨行与逐行结果一致。
+/// 分类、签票、预检、确认、提交、群发送与重投都用这一口径。
+pub fn contains_pairing_code_in_chat_text(text: &str) -> bool {
+    contains_pairing_code_in_filename(text)
+}
+
+/// 聊天正文的配对码遮盖（R4 P0-02）：先按通用规则遮一遍；附件/引用行里
+/// 文件名规则命中的剩余内容整段替换为 `[REDACTED]`（保留缩进/引用标记/行标记）。
+///
+/// 通用遮盖器按「前缀 + 正文跨度」工作，对「紧邻字母且前缀内部含空白」的文件名码
+/// 可能整段匹配不上；这类行按文件名口径判定后直接抹掉行内容，避免旧材料进入请求。
+pub fn redact_pairing_codes_in_chat_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let masked = mask_pairing_codes(text);
+    if !contains_pairing_code_in_chat_text(&masked) {
+        return masked;
+    }
+    let mut out = String::with_capacity(masked.len());
+    for line in masked.split_inclusive('\n') {
+        let (body, carriage, newline) = match line.strip_suffix('\n') {
+            // CRLF 行的 `\r` 单独保留：替换行内容不该顺手改掉换行风格。
+            Some(body) => match body.strip_suffix('\r') {
+                Some(body) => (body, "\r", "\n"),
+                None => (body, "", "\n"),
+            },
+            None => (line, "", ""),
+        };
+        // 缩进 + 任意层 `> ` 引用标记之后仍要看到行标记。
+        let mut prefix_end = 0usize;
+        let mut rest = body.trim_start();
+        prefix_end += body.len() - rest.len();
+        while let Some(after) = rest.strip_prefix('>') {
+            prefix_end += 1;
+            let trimmed = after.trim_start();
+            prefix_end += after.len() - trimmed.len();
+            rest = trimmed;
+        }
+        let marker = rest
+            .starts_with("[附件]")
+            .then_some("[附件]")
+            .or_else(|| rest.starts_with("[引用媒体]").then_some("[引用媒体]"));
+        if let Some(marker) = marker {
+            let content = &rest[marker.len()..];
+            if contains_pairing_code_in_filename(content) {
+                out.push_str(&body[..prefix_end + marker.len()]);
+                out.push_str(" [REDACTED]");
+                out.push_str(carriage);
+                out.push_str(newline);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// 摘要文本的配对码遮盖（R6 P0-02）：聊天正文口径 + **去空白/不要求词边界**的
+/// 嵌入候选。
+///
+/// 旧确定性摘要会把用户/助手摘录包装成 `- …`、`1. …`、`assistant: …`，行标记
+/// 不一定在行首；文件名式（前缀内部含空白、紧邻字母）的候选还可能落在任意位置。
+/// 这些材料会进入付费摘要 prompt、新 boundary 与摘要镜像，必须按摘要口径遮掉。
+pub fn redact_pairing_codes_in_summary(text: &str) -> std::borrow::Cow<'_, str> {
+    let masked = redact_pairing_codes_in_chat_text(text);
+    if !has_embedded_pairing_code(masked.as_ref()) {
+        return masked;
+    }
+    std::borrow::Cow::Owned(mask_embedded_pairing_codes(masked.as_ref()).into_owned())
+}
+
+/// 展示用安全文本（R10 P2-03）：任意文本（模型 id / 标签 / 备注）命中配对码时
+/// 替换成固定占位，绝不把原值回显到 UI、错误文案或预览 DTO。
+pub fn safe_display_text<'a>(text: &'a str, placeholder: &'a str) -> std::borrow::Cow<'a, str> {
+    if contains_pairing_code_in_filename(text) {
+        std::borrow::Cow::Borrowed(placeholder)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// 从 `start` 起按配对解析口径（跳过全部 Unicode 空白）匹配固定前缀，返回前缀
+/// 结束的字节位置。配对码解析器在匹配前缀与解码之前会移除全部 `char::is_whitespace`，
+/// 检测必须用同一口径，否则带空白的有效码能进配对入口却漏检。
+fn prefix_span(text: &str, start: usize) -> Option<usize> {
+    if start > text.len() || !text.is_char_boundary(start) {
+        return None;
+    }
+    let mut expected = PAIRING_CODE_PREFIX.iter();
+    let mut want = *expected.next()?;
+    for (offset, ch) in text[start..].char_indices() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !ch.is_ascii() || ch.to_ascii_lowercase() as u8 != want.to_ascii_lowercase() {
+            return None;
+        }
+        match expected.next() {
+            Some(next) => want = *next,
+            None => return Some(start + offset + ch.len_utf8()),
+        }
+    }
+    None
+}
+
+/// 前缀之后的正文起点：解析器会移除空白，检测同样跳过（长间隔也成立）。
+fn body_start_after_prefix(text: &str, prefix_end: usize) -> usize {
+    prefix_end
+        + text[prefix_end..]
+            .chars()
+            .take_while(|ch| ch.is_whitespace())
+            .map(char::len_utf8)
+            .sum::<usize>()
 }
 
 /// 只把配对码换成 `[REDACTED]`，别的不动（[`redact_sensitive_text`] 还会遮掉各种密钥，
@@ -290,16 +489,33 @@ fn mask_pairing_codes(text: &str) -> std::borrow::Cow<'_, str> {
     let mut out: Option<String> = None;
     let mut copied = 0usize;
     let mut i = 0usize;
-    while i + PAIRING_CODE_PREFIX.len() <= bytes.len() {
-        if is_boundary_before(bytes, i) && ci_starts_with(bytes, i, PAIRING_CODE_PREFIX) {
-            let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
-            out.push_str(&text[copied..i]);
-            out.push_str("[REDACTED]");
-            i += pairing_code_len(text, i);
-            copied = i;
-        } else {
-            i += 1;
+    while i < bytes.len() {
+        // 遮盖比检测更宽：紧邻字母的文件名码（`xrclaw-pair-v1.…`）正文规则因词边界
+        // 跳过，但历史/日志里仍必须遮掉（R3 P2-01）。嵌入候选只有达到正文门槛才遮
+        //（短片段留给普通正文；附件行由 `redact_pairing_codes_in_chat_text` 处理，
+        // R4 P2-02）。
+        // 前缀首字节是 `r`：其余位置不必尝试前缀匹配（R7 P2-04）。嵌入候选
+        // （紧邻字母、前缀内部含空白）同样在这里识别，只有达到正文门槛才遮
+        //（R7 P0-01：边界/嵌入/通用脱敏共用同一跨度判定）。
+        let boundary = is_boundary_before(bytes, i);
+        if bytes[i].eq_ignore_ascii_case(&b'r') {
+            if let Some(prefix_end) = prefix_span(text, i) {
+                let len = pairing_code_len(text, i, prefix_end);
+                let body = bytes[prefix_end..i + len]
+                    .iter()
+                    .filter(|byte| is_word(**byte))
+                    .count();
+                if boundary || body >= PAIRING_CODE_MIN_BODY {
+                    let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    out.push_str(&text[copied..i]);
+                    out.push_str("[REDACTED]");
+                    i += len;
+                    copied = i;
+                    continue;
+                }
+            }
         }
+        i += 1;
     }
     match out {
         Some(mut out) => {
@@ -312,19 +528,80 @@ fn mask_pairing_codes(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// `start` 处（前缀的第一个字节）的配对码占多少字节，折行的续行也算进去。
 ///
-/// 配对码的正文是一个 JSON 对象的 base64url：边读边解，这个对象闭合的地方就是配对码结束
-/// 的地方。结束之前，断行、缩进、引用符（`> `）后面接着的字符都还是它的一部分，哪怕最后
-/// 一行只剩几个字符；结束之后的内容一个字节也不多遮。正文不是这个形状（解出来不以 `{`
-/// 开头：示例、残片）时退回按长度猜——隔着一小段空白、紧跟着的长串同类字符才算续行。
-fn pairing_code_len(text: &str, start: usize) -> usize {
+/// 配对码正文是 JSON 值的 base64url（解析器接受对象 `{…}`，serde 也接受序列
+/// `[…]`）：边读边解，值闭合的地方就是配对码结束的地方。结束之前，断行、缩进、
+/// 引用符（`> `）后面接着的字符都还是它的一部分，哪怕最后一行只剩几个字符；
+/// 结束之后的内容一个字节也不多遮。正文不是这个形状（示例、残片）时退回按长度猜：
+/// 隔着一小段空白、紧跟着的长串同类字符才算续行。
+///
+/// R5 P2-01：跨空白时先记为**暂定**跨度，只有后续解码确认了合法 JSON 根形态
+/// （`{`/`[`）才提交；否则返回暂定点之前的长度，避免「前缀 + 长空白 + 普通长词」
+/// 被累计进正文门槛。
+/// `[from, to)` 内最早的可识别前缀起点（含嵌在词段内部、以 `-`/`_` 为前置边界的
+/// 起点，R7 P0-01）。`from` 允许等于候选自身起点：正文紧跟着另一张码的前缀时，
+/// 当前候选应在零正文处截断。
+fn first_prefix_start_in(text: &str, from: usize, to: usize) -> Option<usize> {
     let bytes = text.as_bytes();
-    let mut end = start + PAIRING_CODE_PREFIX.len();
+    let to = to.min(bytes.len());
+    let mut k = from;
+    while k < to {
+        if text.is_char_boundary(k)
+            && bytes[k].eq_ignore_ascii_case(&b'r')
+            && prefix_span(text, k).is_some()
+        {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+fn pairing_code_len(text: &str, start: usize, body_start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let first_start = body_start_after_prefix(text, body_start);
+    let mut end = first_start;
+    // 已确认跨度（含闭合值）与暂定起点：前缀后隔了空白时，首个词段先按暂定处理。
+    let mut committed_end = first_start;
+    let mut pending_start: Option<usize> = (first_start > body_start).then_some(first_start);
+    // 紧贴前缀的首段按既有残片口径计入（R5 P2-01）；只有隔空白的首段才需要形态确认。
+    let attached_first = first_start == body_start;
+    // 正文不是 JSON（示例、残片）时的旧「短间隔长续段」遮盖分支（R6 P2-01）。
+    let mut legacy_wrap = false;
     let mut body = PairingBody::default();
     loop {
-        let run = run_len(bytes, end, is_word);
+        let run_start = end;
+        let full_run = run_len(bytes, end, is_word);
+        // R7 P0-01：续段内部可再出现一张新码的前缀起点（`-`/`_` 之后也是词边界，
+        // 但属于同一词段）。当前候选必须在那个起点截断，把第二个候选交回外层；
+        // 否则外层会按跨度跳过它，检测与遮盖都漏掉后半张码。
+        let cut = first_prefix_start_in(text, run_start, run_start + full_run);
+        let run = cut.map(|k| k - run_start).unwrap_or(full_run);
         body.feed(&bytes[end..end + run]);
         end += run;
-        if body.shape == BodyShape::Closed || end - start > PAIRING_CODE_SCAN_MAX {
+        if attached_first && run_start == first_start {
+            committed_end = end;
+        }
+        if legacy_wrap {
+            committed_end = end;
+        }
+        match body.shape {
+            BodyShape::Open => {
+                committed_end = end;
+                pending_start = None;
+            }
+            BodyShape::Closed => {
+                committed_end = end;
+                pending_start = None;
+                break;
+            }
+            // 解出明确的非 JSON 值首字节：先按旧残片规则看是否还有短间隔长续段。
+            BodyShape::Other => {}
+            BodyShape::Unknown => {}
+        }
+        if cut.is_some() {
+            break;
+        }
+        if end.saturating_sub(start) > PAIRING_CODE_SCAN_MAX {
             break;
         }
         // 解析配对码时空白都会被去掉（`char::is_whitespace`），这里按同样的口径跳过。
@@ -334,17 +611,59 @@ fn pairing_code_len(text: &str, start: usize) -> usize {
             .map(char::len_utf8)
             .sum();
         let next = run_len(bytes, end + gap, is_word);
-        let wrapped = if body.shape == BodyShape::Open {
-            gap > 0 && gap <= PAIRING_CODE_OPEN_GAP && next > 0
-        } else {
-            gap > 0 && gap <= PAIRING_CODE_WRAP_GAP && next >= PAIRING_CODE_WRAP_MIN
+        let within_scan = end.saturating_sub(start) + gap <= PAIRING_CODE_SCAN_MAX;
+        // R6 P0-01：跨空白前若下一个词段本身就是一张新配对码的前缀，绝不能把它
+        // 并进当前候选（否则外层会跳过对它的独立检查）。前缀里的 `.` 不可能出现在
+        // base64url 正文里，所以这个边界对合法码也成立。
+        let next_is_prefix = next > 0 && prefix_span(text, end + gap).is_some();
+        let wrapped = match body.shape {
+            // 配对解析在解码前移除**全部**空白：正文中间的任意长度空白都必须
+            // 继续视为同一段（只受总扫描上限约束），否则可构造长空白绕过检测。
+            BodyShape::Open => gap > 0 && within_scan && next > 0 && !next_is_prefix,
+            // 还没解出首字节：跨过空白后只有能解出 `{`/`[`（允许 JSON 前导空白）
+            // 才继续；无法判定（只解出空白/不足一字节）先记为暂定。
+            BodyShape::Unknown => {
+                gap > 0
+                    && within_scan
+                    && next > 0
+                    && !next_is_prefix
+                    && unknown_continues_json_object(&body, &bytes[end + gap..end + gap + next])
+            }
+            // 旧残片规则：短间隔 + 长续段才按长度猜；进入后沿用同一跨度。
+            BodyShape::Other | BodyShape::Closed => {
+                gap > 0
+                    && gap <= PAIRING_CODE_WRAP_GAP
+                    && next >= PAIRING_CODE_WRAP_MIN
+                    && within_scan
+                    && !next_is_prefix
+            }
         };
         if !wrapped {
             break;
         }
+        if body.shape == BodyShape::Other
+            && !attached_first
+            && !legacy_wrap
+            && pending_start.is_some()
+        {
+            // R7 P2-01：隔空白且尚未确认 JSON 根的首词保持暂定语义——不能因为
+            // 后面又跟着一个长词就把它计入正文门槛（「前缀 + 普通长词 + 普通长词」）。
+            break;
+        }
+        if body.shape == BodyShape::Other {
+            // R6 P2-01：进入旧残片分支即确认此前（含暂定）跨度都按长度遮盖；
+            // 之后再遇 Other 时逐段提交（恢复旧实现的可达性）。
+            committed_end = end;
+            pending_start = None;
+            legacy_wrap = true;
+        } else if body.shape == BodyShape::Unknown && pending_start.is_none() {
+            // 只回滚**尚未承诺**的字节：当前段已提交（紧贴前缀的首段），
+            // 暂定起点从下一段开始（R6 P2-01）。
+            pending_start = Some(end);
+        }
         end += gap;
     }
-    end - start
+    pending_start.unwrap_or(committed_end) - start
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -369,22 +688,60 @@ struct PairingBody {
     bit_count: u32,
     /// 没闭合的 `{` / `[` 层数。
     depth: u32,
+    /// 根形态字节（`{` 或 `[`），用于根后首个非空白字节的语法校验。
+    root: u8,
+    /// 根后首个非空白字节已校验（R8 P2-01）：普通文本偶然解出 `{`/`[` 后，
+    /// 下一个字节明显不符合 JSON 语法就停止承诺跨度。
+    evidence_checked: bool,
     in_string: bool,
     escaped: bool,
+}
+
+/// base64url 字符 → 6 位值（`is_word` 之外一律按 `_`=63 处理，与 feed 一致）。
+fn sextet(c: u8) -> u32 {
+    match c {
+        b'A'..=b'Z' => u32::from(c - b'A'),
+        b'a'..=b'z' => u32::from(c - b'a') + 26,
+        b'0'..=b'9' => u32::from(c - b'0') + 52,
+        b'-' => 62,
+        _ => 63,
+    }
+}
+
+/// `Unknown` 状态下跨过长空白后，下一段是否仍可能是同一个 JSON 值。
+///
+/// 用当前未满字节的位继续解码，跳过 JSON 前导空白：
+/// - 解出 `{` / `[`（对象或序列根形态）→ 判定为同一张码，继续；
+/// - 解出明确的其余字节 → 截断；
+/// - 整段只解出 JSON 空白、或还没凑满一个字节（无法判定）→ **暂定继续**：
+///   合法配对码可以把前导空白/首字节拆到多个短段里（R4 P0-01），
+///   只要后续段最终解出 `{`/`[` 就仍是同一张码。误判由 24 字符正文门槛兜底，
+///   「前缀 + 长空白 + 普通长单词」会在第一个字母处截断。
+fn unknown_continues_json_object(body: &PairingBody, next: &[u8]) -> bool {
+    let mut bits = body.bits;
+    let mut bit_count = body.bit_count;
+    for &c in next {
+        bits = (bits << 6) | sextet(c);
+        bit_count += 6;
+        if bit_count >= 8 {
+            bit_count -= 8;
+            let byte = (bits >> bit_count) as u8;
+            bits &= (1 << bit_count) - 1;
+            match byte {
+                b' ' | b'\t' | b'\r' | b'\n' => continue,
+                b'{' | b'[' => return true,
+                _ => return false,
+            }
+        }
+    }
+    true
 }
 
 impl PairingBody {
     /// 喂进一串 base64url 字符（调用方保证都是 `is_word` 的字符）。
     fn feed(&mut self, chars: &[u8]) {
         for &c in chars {
-            let sextet = match c {
-                b'A'..=b'Z' => c - b'A',
-                b'a'..=b'z' => c - b'a' + 26,
-                b'0'..=b'9' => c - b'0' + 52,
-                b'-' => 62,
-                _ => 63,
-            };
-            self.bits = (self.bits << 6) | u32::from(sextet);
+            self.bits = (self.bits << 6) | sextet(c);
             self.bit_count += 6;
             if self.bit_count >= 8 {
                 self.bit_count -= 8;
@@ -397,14 +754,20 @@ impl PairingBody {
 
     fn push(&mut self, byte: u8) {
         match self.shape {
-            BodyShape::Unknown => {
-                self.shape = if byte == b'{' {
+            BodyShape::Unknown => match byte {
+                // 解析器把正文解成 `PairingCode` 结构体：serde 派生反序列化既接受
+                // 对象 `{…}` 也接受序列 `[…]`（visit_seq），两种都是合法根形态。
+                b'{' | b'[' => {
                     self.depth = 1;
-                    BodyShape::Open
-                } else {
-                    BodyShape::Other
-                };
-            }
+                    self.root = byte;
+                    self.evidence_checked = false;
+                    self.shape = BodyShape::Open;
+                }
+                // 配对解析允许 JSON 前导空白（R3 P2-02）：解码出的空白不改变
+                // 「首字节还没确定」的状态。
+                b' ' | b'\t' | b'\r' | b'\n' => {}
+                _ => self.shape = BodyShape::Other,
+            },
             BodyShape::Open if self.in_string => {
                 if self.escaped {
                     self.escaped = false;
@@ -414,17 +777,36 @@ impl PairingBody {
                     self.in_string = false;
                 }
             }
-            BodyShape::Open => match byte {
-                b'"' => self.in_string = true,
-                b'{' | b'[' => self.depth += 1,
-                b'}' | b']' => {
-                    self.depth -= 1;
-                    if self.depth == 0 {
-                        self.shape = BodyShape::Closed;
+            BodyShape::Open => {
+                // R8 P2-01：根后首个非空白字节必须符合该根形态的 JSON 语法；普通
+                // 文本偶然解出 `{`/`[` 后，下一个字符明显非法就停止承诺跨度。
+                if !self.evidence_checked && !byte.is_ascii_whitespace() {
+                    let valid = match self.root {
+                        b'{' => matches!(byte, b'"' | b'}'),
+                        b'[' => matches!(
+                            byte,
+                            b'"' | b'{' | b'[' | b']' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n'
+                        ),
+                        _ => false,
+                    };
+                    if !valid {
+                        self.shape = BodyShape::Other;
+                        return;
                     }
+                    self.evidence_checked = true;
                 }
-                _ => {}
-            },
+                match byte {
+                    b'"' => self.in_string = true,
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' => {
+                        self.depth -= 1;
+                        if self.depth == 0 {
+                            self.shape = BodyShape::Closed;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             BodyShape::Closed | BodyShape::Other => {}
         }
     }

@@ -24,6 +24,9 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use rclaw_core::{ContentBlock, Message, Role};
 
+/// transcript 行：消息 + compaction boundary 的 meta 原文（R6 P1-02 checked 读取）。
+type TranscriptRow = (Message, Option<String>);
+
 use crate::db::{now_ms, Db};
 use crate::fs::Layout;
 use crate::journal::JournalStore;
@@ -70,6 +73,9 @@ pub struct SessionWatermark {
     pub max_message_id: i64,
     /// `COUNT(*)`（只算本会话）。
     pub message_count: i64,
+    /// 会话来源版本（`session.source_version`）：`has_web_origin` 每次写入都自增。
+    /// 与消息水位同一读快照，`/compact` 落库时用它识别「只改来源标记」的变化。
+    pub source_version: i64,
 }
 
 /// 会话列表条目（桌面版多会话管理 / `/export all` / 交接）。
@@ -402,6 +408,14 @@ impl CompactionMeta {
     }
 }
 
+/// 附件副本引用（持久记录回查结果）：副本叶名、sha256 与字节数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentCopyRef {
+    pub file_name: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
 impl SessionStore {
     /// 打开（必要时创建）`layout.db_file`。生产装配必须用本方法并处理错误。
     pub fn open(layout: Layout) -> Result<Self> {
@@ -442,6 +456,7 @@ impl SessionStore {
     pub fn append(&self, channel: &str, chat_id: &str, message: &Message) -> Result<i64> {
         self.db.transaction(|tx| {
             let sid = ensure_session(tx, channel, chat_id)?;
+            record_attachment_owners(tx, sid, message)?;
             insert_message(tx, sid, message, None)
         })
     }
@@ -535,6 +550,7 @@ impl SessionStore {
             head_until,
             tail_from,
             None,
+            None,
             &|| false,
         )? {
             CompactionAppend::Inserted(id) => Ok(id),
@@ -562,7 +578,7 @@ impl SessionStore {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<i64>> {
         match self.append_compaction_guarded(
-            channel, chat_id, summary, head_until, tail_from, None, cancelled,
+            channel, chat_id, summary, head_until, tail_from, None, None, cancelled,
         )? {
             CompactionAppend::Inserted(id) => Ok(Some(id)),
             CompactionAppend::Cancelled => Ok(None),
@@ -592,6 +608,7 @@ impl SessionStore {
         head_until: Option<i64>,
         tail_from: i64,
         expected_watermark: Option<SessionWatermark>,
+        expected_source_version: Option<i64>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<CompactionAppend> {
         if head_until.is_some_and(|h| h >= tail_from) {
@@ -622,6 +639,18 @@ impl SessionStore {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 if (max_id, count) != (expected.max_message_id, expected.message_count) {
+                    return Ok(CompactionAppend::Superseded);
+                }
+            }
+            // 来源版本 CAS（§4.3）：只改 `has_web_origin` 的写入不改消息水位，
+            // 摘要计划必须在这里复读比较；不一致即作废（不落 boundary）。
+            if let Some(expected) = expected_source_version {
+                let actual: i64 = tx.query_row(
+                    "SELECT IFNULL(source_version, 0) FROM session WHERE id = ?1",
+                    params![sid],
+                    |row| row.get(0),
+                )?;
+                if actual != expected {
                     return Ok(CompactionAppend::Superseded);
                 }
             }
@@ -704,10 +733,16 @@ impl SessionStore {
                 params![sid],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
+            let source_version: i64 = conn.query_row(
+                "SELECT IFNULL(source_version, 0) FROM session WHERE id = ?1",
+                params![sid],
+                |row| row.get(0),
+            )?;
             let watermark = SessionWatermark {
                 row_id: sid,
                 max_message_id,
                 message_count,
+                source_version,
             };
             Ok((load_active_raw(conn, sid, None)?, Some(watermark)))
         })?;
@@ -732,10 +767,16 @@ impl SessionStore {
                 params![sid],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
+            let source_version: i64 = conn.query_row(
+                "SELECT IFNULL(source_version, 0) FROM session WHERE id = ?1",
+                params![sid],
+                |row| row.get(0),
+            )?;
             Ok(Some(SessionWatermark {
                 row_id: sid,
                 max_message_id,
                 message_count,
+                source_version,
             }))
         })
     }
@@ -743,6 +784,51 @@ impl SessionStore {
     /// [`Self::load_active`] 的别名（runtime 语义压缩流程沿用此名）。
     pub fn load_all(&self, channel: &str, chat_id: &str) -> Result<Vec<Message>> {
         self.load_active(channel, chat_id)
+    }
+
+    /// 查找本会话实例的附件副本（R19-01/R20-01）。
+    ///
+    /// 授权以 **attachment_owner**（会话行主键 + send_id + idx）为准：分叉不继承、
+    /// 删除/重建后不可读；带 `pending_turns` 的 Web 发送必须已 `answered`
+    ///（pending/claimed/rejected/expired 一律不授权）。
+    pub fn find_attachment_ref(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        send_id: &str,
+        index: usize,
+    ) -> Result<Option<AttachmentCopyRef>> {
+        if send_id.is_empty() {
+            return Ok(None);
+        }
+        self.db.read_snapshot(|conn| {
+            let found: Option<(String, String, i64)> = conn
+                .query_row(
+                    "SELECT o.file_name, o.sha256, o.size FROM attachment_owner o                      JOIN session s ON s.id = o.session_id                      WHERE s.channel = ?1 AND s.chat_id = ?2 AND o.send_id = ?3 AND o.idx = ?4                      LIMIT 1",
+                    params![channel, chat_id, send_id, index as i64],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((file_name, sha256, size)) = found else {
+                return Ok(None);
+            };
+            // Web 外发：票据未答（含被拒/取消）不提供读取。
+            let state: Option<String> = conn
+                .query_row(
+                    "SELECT state FROM pending_turns WHERE send_id = ?1 AND channel = ?2 AND chat_id = ?3",
+                    params![send_id, channel, chat_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if state.as_deref().is_some_and(|state| state != "answered") {
+                return Ok(None);
+            }
+            Ok(Some(AttachmentCopyRef {
+                file_name,
+                sha256,
+                size: size.max(0) as u64,
+            }))
+        })
     }
 
     /// 预览「追加一条 compaction boundary 之后的活动视图」：**只读**，不落任何行。
@@ -971,14 +1057,27 @@ impl SessionStore {
     }
 
     /// 完整 transcript 连同每行的 `meta`（compaction boundary 行为 `Some`）。
-    fn load_transcript_with_meta(
+    /// transcript 读取（含 meta）的提交见证版（R6 P1-02）：记录比较与
+    /// transcript 读取在同一个读快照里完成；失配返回 `Ok(None)`。
+    fn load_transcript_with_meta_checked(
         &self,
         channel: &str,
         chat_id: &str,
-    ) -> Result<Vec<(Message, Option<String>)>> {
-        self.db.with(|conn| {
-            let Some(sid) = session_id(conn, channel, chat_id)? else {
-                return Ok(Vec::new());
+        expected: Option<i64>,
+        must_be_absent: bool,
+    ) -> Result<Option<Vec<TranscriptRow>>> {
+        self.db.read_snapshot(|conn| {
+            let current = session_id(conn, channel, chat_id)?;
+            if must_be_absent && current.is_some() {
+                return Ok(None);
+            }
+            if let Some(expected) = expected {
+                if current != Some(expected) {
+                    return Ok(None);
+                }
+            }
+            let Some(sid) = current else {
+                return Ok(Some(Vec::new()));
             };
             let mut stmt = conn.prepare_cached(
                 "SELECT id, data, meta FROM message WHERE session_id = ?1 ORDER BY id",
@@ -993,7 +1092,7 @@ impl SessionStore {
                     out.push((message, meta));
                 }
             }
-            Ok(out)
+            Ok(Some(out))
         })
     }
 
@@ -1179,9 +1278,10 @@ impl SessionStore {
                     "锚点消息 {anchor_message_id} 不在会话 {channel}/{chat_id} 的转录里"
                 )));
             }
+            // 来源标记随分叉继承（§4.3）：子会话的历史全部来自源会话。
             tx.execute(
-                "INSERT INTO session(channel, chat_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
-                params![channel, new_chat_id, now],
+                "INSERT INTO session(channel, chat_id, created_at, updated_at, has_web_origin)                  SELECT ?1, ?2, ?3, ?3, has_web_origin FROM session WHERE id = ?4",
+                params![channel, new_chat_id, now, sid],
             )?;
             let new_sid = session_id(tx, channel, new_chat_id)?.ok_or_else(|| {
                 StoreError::Other(format!("会话行创建后不可见: {channel}/{new_chat_id}"))
@@ -1362,9 +1462,36 @@ impl SessionStore {
         chat_id: &str,
         limit: usize,
     ) -> Result<Vec<(i64, i64, String)>> {
-        let rows = self.db.with(|conn| {
-            let Some(sid) = session_id(conn, channel, chat_id)? else {
-                return Ok(Vec::new());
+        Ok(self
+            .recent_user_anchors_checked(channel, chat_id, limit, None, false)?
+            .unwrap_or_default())
+    }
+
+    /// [`Self::recent_user_anchors`] 的提交见证版（R6 P1-02）：记录比较与锚点读取在
+    /// **同一个读快照**里完成。`expected`/`must_be_absent` 语义同
+    /// [`crate::web_store::WebStore::claim_pending_turn_by_id`] 之外的记录门：有期望时
+    /// 会话行必须仍是它；`must_be_absent` 时会话行必须仍不存在。不改约束传
+    /// `(None, false)`。见证失配返回 `Ok(None)`，调用方按「记录已变化」处理。
+    pub fn recent_user_anchors_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        limit: usize,
+        expected: Option<i64>,
+        must_be_absent: bool,
+    ) -> Result<Option<Vec<(i64, i64, String)>>> {
+        let rows = self.db.read_snapshot(|conn| {
+            let current = session_id(conn, channel, chat_id)?;
+            if must_be_absent && current.is_some() {
+                return Ok(None);
+            }
+            if let Some(expected) = expected {
+                if current != Some(expected) {
+                    return Ok(None);
+                }
+            }
+            let Some(sid) = current else {
+                return Ok(Some(Vec::new()));
             };
             // 与 `recent_window` 同一套 JSON 防护：手改坏的行用 json_valid 挡在 SQL 层
             // （否则 json_each 对非法 JSON 直接让整条查询报错，/fork 列表整体失效）；
@@ -1386,23 +1513,27 @@ impl SessionStore {
             for row in rows {
                 out.push(row?);
             }
-            Ok(out)
+            Ok(Some(out))
         })?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, ts, data)| {
-                let preview = parse_message(id, &data)
-                    .map(|m| {
-                        m.content
-                            .iter()
-                            .filter_map(|b| b.as_text())
-                            .collect::<String>()
-                    })
-                    .unwrap_or_default();
-                let preview: String = preview.trim().chars().take(120).collect();
-                (id, ts, preview)
-            })
-            .collect())
+        let Some(rows) = rows else {
+            return Ok(None);
+        };
+        Ok(Some(
+            rows.into_iter()
+                .map(|(id, ts, data)| {
+                    let preview = parse_message(id, &data)
+                        .map(|m| {
+                            m.content
+                                .iter()
+                                .filter_map(|b| b.as_text())
+                                .collect::<String>()
+                        })
+                        .unwrap_or_default();
+                    let preview: String = preview.trim().chars().take(120).collect();
+                    (id, ts, preview)
+                })
+                .collect(),
+        ))
     }
 
     /// `/clear`：清空全部会话级数据（会话 / 消息 / checkpoint / usage 锚点）并 `VACUUM`。
@@ -1525,8 +1656,27 @@ impl SessionStore {
     /// compaction boundary 行额外带 `meta`（`{"compaction": {head_until, tail_from}}`），
     /// 导出文件据此可区分摘要行与普通 user 消息、重建活动视图。
     pub fn export_transcript_jsonl(&self, channel: &str, chat_id: &str) -> Result<String> {
+        Ok(self
+            .export_transcript_jsonl_checked(channel, chat_id, None, false)?
+            .unwrap_or_default())
+    }
+
+    /// [`Self::export_transcript_jsonl`] 的提交见证版（R6 P1-02）：记录比较与读取在
+    /// 同一个读快照里完成；失配返回 `Ok(None)`（调用方按「记录已变化」处理）。
+    pub fn export_transcript_jsonl_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected: Option<i64>,
+        must_be_absent: bool,
+    ) -> Result<Option<String>> {
+        let Some(rows) =
+            self.load_transcript_with_meta_checked(channel, chat_id, expected, must_be_absent)?
+        else {
+            return Ok(None);
+        };
         let mut out = String::new();
-        for (msg, meta) in self.load_transcript_with_meta(channel, chat_id)? {
+        for (msg, meta) in rows {
             let mut value = serde_json::to_value(&msg)?;
             if let Some(meta) = meta
                 .as_deref()
@@ -1539,7 +1689,7 @@ impl SessionStore {
             out.push_str(&serde_json::to_string(&value)?);
             out.push('\n');
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// 全库消息粗筛：文本块（`content[].type == "text"`）里同时包含全部 `terms` 的普通消息行
@@ -1929,7 +2079,7 @@ fn role_name(role: &Role) -> &'static str {
     }
 }
 
-fn session_id(conn: &Connection, channel: &str, chat_id: &str) -> Result<Option<i64>> {
+pub(crate) fn session_id(conn: &Connection, channel: &str, chat_id: &str) -> Result<Option<i64>> {
     Ok(conn
         .query_row(
             "SELECT id FROM session WHERE channel = ?1 AND chat_id = ?2",
@@ -2021,10 +2171,10 @@ impl SessionStore {
 ///
 /// `updated_at` 取 `max(旧值, now)`：时钟回拨不会让会话在列表里倒退（对齐 ZCode
 /// `max(time_updated, ?)`）。
-fn ensure_session(conn: &Connection, channel: &str, chat_id: &str) -> Result<i64> {
+pub(crate) fn ensure_session(conn: &Connection, channel: &str, chat_id: &str) -> Result<i64> {
     let now = now_ms();
     conn.execute(
-        "INSERT INTO session(channel, chat_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?3) \
+        "INSERT INTO session(channel, chat_id, created_at, updated_at, has_web_origin) VALUES (?1, ?2, ?3, ?3, 0) \
          ON CONFLICT(channel, chat_id) DO UPDATE SET \
          updated_at = max(session.updated_at, excluded.updated_at)",
         params![channel, chat_id, now],
@@ -2040,7 +2190,7 @@ fn ensure_session_untouched(conn: &Connection, channel: &str, chat_id: &str) -> 
     }
     let now = now_ms();
     conn.execute(
-        "INSERT INTO session(channel, chat_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?3) \
+        "INSERT INTO session(channel, chat_id, created_at, updated_at, has_web_origin) VALUES (?1, ?2, ?3, ?3, 0) \
          ON CONFLICT(channel, chat_id) DO NOTHING",
         params![channel, chat_id, now],
     )?;
@@ -2132,7 +2282,48 @@ fn validate_compaction_anchors(
     Ok(())
 }
 
-fn insert_message(
+/// 把消息里的附件副本登记为**本会话实例**的读取所有权（R20-01）。
+///
+/// 路径形态 `.attachments/{send_id}/{index}/{leaf}`；只看 `AttachmentRef` 块，
+/// 与用户行同一事务写入。分叉复制走独立 INSERT，不经这里——分支不继承父会话许可。
+pub(crate) fn record_attachment_owners(
+    tx: &rusqlite::Connection,
+    session_id: i64,
+    message: &Message,
+) -> Result<()> {
+    for block in &message.content {
+        let ContentBlock::AttachmentRef {
+            path,
+            size,
+            sha256,
+            send_id,
+            ..
+        } = block
+        else {
+            continue;
+        };
+        if send_id.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts.len() != 4 || parts[0] != ".attachments" || parts[1] != send_id {
+            continue;
+        }
+        let Ok(index) = parts[2].parse::<i64>() else {
+            continue;
+        };
+        if parts[3].is_empty() {
+            continue;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO attachment_owner(session_id, send_id, idx, file_name, sha256, size)              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![session_id, send_id, index, parts[3], sha256, *size as i64],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_message(
     conn: &Connection,
     session_id: i64,
     message: &Message,

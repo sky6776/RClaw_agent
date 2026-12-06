@@ -72,7 +72,10 @@ pub(super) async fn resolve_path_with(
     } else {
         &STATE_DB_NAMES[..1]
     };
-    if (is_state_db_file(base, &resolved) && !reserved_real_directory(&resolved, policy))
+    // 房间目录/房间 JSON：即使是真实目录也不能被删除或改写（GroupStore 的
+    // 版本/实例 CAS 只能经它自己的临界区维护；R19 P1-06）。
+    if is_group_room_state_path(base, &resolved)
+        || (is_state_db_file(base, &resolved) && !reserved_real_directory(&resolved, policy))
         || is_reserved_name_link(base, &resolved, link_names)
     {
         return Err(ToolResult::err(format!(
@@ -170,7 +173,38 @@ const STATE_DB_NAMES: &[&str] = &[
     "state.sqlite-wal",
     "state.sqlite-shm",
     "state.sqlite-journal",
+    // C2 清扫锁与迁移结果（§8.15）：与数据库同等保护，工作区面板/文件工具不得
+    // 删除、改名或覆盖（R15 P1-10）。
+    "state.sqlite.lock",
+    "state.migration.json",
+    // APK 首迁见证（R17 P1-09）：与库同等保护，面板/文件工具不得覆盖伪造。
+    "state.apk_install.json",
+    // 升级交接（R21 P0-01）：与迁移结果同等保护。
+    "state.migration.handoff.json",
 ];
+
+/// 群房间状态（`<base>/bots/groups/<id>.json`）及其祖先目录/别名落点。
+///
+/// 路径组件按大小写折叠比较（与 [`within_folded`] 同口径，R20 P1-06）：真实房间
+/// 目录保留其它大小写拼写时不能与硬编码小写目录错配。
+pub(super) fn is_group_room_state_path(base: &Path, resolved: &Path) -> bool {
+    let base = physical_normalize(base);
+    let rooms = base.join("bots").join("groups");
+    let same_path = |a: &Path, b: &Path| within_folded(a, b) && within_folded(b, a);
+    let matches = |path: &Path| {
+        within_folded(path, &rooms)
+            || (!same_path(path, &base) && within_folded(&rooms, path))
+            || (path
+                .parent()
+                .is_some_and(|parent| same_path(parent, &rooms))
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
+    };
+    let target = physical_normalize(resolved);
+    matches(&target) || resolved.canonicalize().is_ok_and(|real| matches(&real))
+}
 
 /// `resolved` 是否触及工作区根下的运行时数据库文件。
 ///
@@ -195,6 +229,20 @@ pub(super) fn is_state_db_file(base: &Path, resolved: &Path) -> bool {
         if first_component_is_reserved(relative) {
             return true;
         }
+    }
+    // 群房间文件与房间祖先目录（R18 P1-05）：房间的版本/实例 CAS 由 GroupStore
+    // 在共享临界区内维护，旁路写入/递归删除会让版本留在旧值或复活旧房间。
+    let rooms = base.join("bots").join("groups");
+    if target == rooms || (target != base && rooms.starts_with(&target)) {
+        return true;
+    }
+    if target.parent() == Some(rooms.as_path())
+        && target
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return true;
     }
     reserved_dir_in_raw_spelling(&base, resolved)
 }
@@ -707,6 +755,22 @@ pub(super) fn media_type_from_name(name: &str) -> Option<(MediaKind, &'static st
     }
 }
 
+/// 已在内存中核对过的媒体字节 → data URI（与路径读取同一编码格式）。A03/C3：
+/// 受信附件通道的字节不再落回路径，也绝不按路径重读。
+pub(super) fn media_data_uri_from_bytes(
+    bytes: Vec<u8>,
+    name: &str,
+    kind: MediaKind,
+    mime: &str,
+) -> ToolResult {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let url = format!("data:{mime};base64,{encoded}");
+    let block = ContentBlock::media_url(kind, url);
+    ToolResult::ok_with_attachments(
+        format!("OK: 已读取发送附件 {name}，类型 {mime}，将作为多模态输入附加给模型。"),
+        vec![block],
+    )
+}
 pub(super) fn read_media_as_data_uri(path: &str, kind: MediaKind, mime: &str) -> ToolResult {
     let meta = match fs::metadata(path) {
         Ok(m) => m,

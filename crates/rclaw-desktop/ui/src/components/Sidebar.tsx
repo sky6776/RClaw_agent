@@ -90,6 +90,7 @@ export interface SidebarProps {
   onImportBundle: (file: File) => void;
   onOpenBotChat: (name: string) => void;
   onOpenGroupCreate: () => void;
+  onOpenMultiChat: () => void;
   onManageBots: () => void;
   onOpenActivity: () => void;
   onOpenBrowser?: () => void;
@@ -145,6 +146,7 @@ export default function Sidebar({
   onImportBundle,
   onOpenBotChat,
   onOpenGroupCreate,
+  onOpenMultiChat,
   onManageBots,
   onOpenActivity,
   onOpenBrowser,
@@ -624,6 +626,15 @@ export default function Sidebar({
           }}
         >
           发起群聊…
+        </button>
+        <button
+          className={item}
+          onClick={() => {
+            setNewMenuOpen(false);
+            onOpenMultiChat();
+          }}
+        >
+          多模型对比…
         </button>
         {bots.length > 0 && (
           <>

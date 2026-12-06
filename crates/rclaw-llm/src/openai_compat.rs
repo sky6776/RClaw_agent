@@ -500,13 +500,43 @@ fn convert_tools(tools: &[rclaw_core::ToolSchema]) -> Vec<Value> {
 }
 
 fn join_text(m: &Message) -> String {
-    m.content
+    let mut text = m
+        .content
         .iter()
         .filter_map(|b| b.as_text())
         .collect::<Vec<_>>()
-        .join("")
+        .join("");
+    // 附件引用：付费路径与 agent read 工具需要能定位到服务端校验过的不可变副本。
+    // 只输出工作区相对路径，不暴露绝对路径。
+    for block in &m.content {
+        if let ContentBlock::AttachmentRef {
+            path,
+            name,
+            mime,
+            send_id,
+            ..
+        } = block
+        {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            // 付费轮不暴露 `.attachments` 路径（A03/C3）：read 工具凭 attachment
+            // 引用（send_id + index）经受信句柄读取核对过的副本。index 取路径段，
+            // 缺省 0（单附件）。
+            let index = path
+                .split('/')
+                .nth(2)
+                .and_then(|part| part.parse::<u64>().ok())
+                .unwrap_or(0);
+            text.push_str(&format!(
+                "[附件] {name}（MIME: {mime}；发送引用 send_id={send_id} index={index}；读取方式：read 工具的 attachment 参数，字段 send_id={send_id}、index={index}；不要按路径读取）",
+                send_id = send_id,
+                index = index,
+            ));
+        }
+    }
+    text
 }
-
 /// User 消息里真正发给模型的可见内容。
 ///
 /// - 只有文本时保持旧行为：`content` 是字符串，兼容纯文本模型；
@@ -602,6 +632,14 @@ fn user_visible_content(
                     blocks.push(block);
                 }
             },
+            ContentBlock::AttachmentRef {
+                path, name, mime, ..
+            } => {
+                blocks.push(json!({
+                    "type": "text",
+                    "text": format!("[附件] {name}（MIME: {mime}；工作区路径：{path}）")
+                }));
+            }
             _ => {}
         }
     }

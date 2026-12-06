@@ -65,6 +65,25 @@ pub struct AndroidConfig {
     /// 用户通过 APK 文件编辑器明确保存过的 Python 脚本：相对 skills 路径 -> SHA-256。
     #[serde(default)]
     pub approved_skill_scripts: HashMap<String, String>,
+    /// C2 首迁的 APK 安装代际（PackageManager 事实，由 Java 侧随启动 JSON 下发）：
+    /// bootstrap 用它核对「这次迁移来自哪一次安装」，不再只依赖可被陈旧记录遮蔽的
+    /// 落盘见证（R19 P1-03）。
+    #[serde(default)]
+    pub apk_last_update_time_ms: Option<i64>,
+    #[serde(default)]
+    pub apk_first_install_time_ms: Option<i64>,
+    #[serde(default)]
+    pub apk_source_dir: Option<String>,
+    #[serde(default)]
+    pub apk_package: Option<String>,
+    /// 本次进程的 filesDir（Kotlin `context.getFilesDir()`）：首迁的落盘见证只在
+    /// 这个固定私有位置读取，不再靠「向上找名为 files 的祖先」（R20 P1-03）。
+    #[serde(default)]
+    pub apk_files_dir: Option<String>,
+    /// 安装事实版本（R22 P2-04）：新宿主恒为 1；缺失 = 旧宿主，取证失败时可与
+    /// 「旧宿主不支持」区分（前者 fail closed，后者才允许落盘见证回退）。
+    #[serde(default)]
+    pub apk_facts_version: Option<i64>,
 }
 
 impl AndroidConfig {
@@ -642,6 +661,2070 @@ pub struct AndroidHostContext {
 
 static HOST_CONTEXT: OnceLock<Mutex<Option<AndroidHostContext>>> = OnceLock::new();
 
+/// `:weblogin` 进程回传的登录结果（session → JSON；只保存成功/终止状态）。
+static WEB_LOGIN_RESULTS: OnceLock<Mutex<std::collections::HashMap<String, String>>> =
+    OnceLock::new();
+
+/// 宿主已启动、仍可接收结果的登录会话（取消后即撤销接收资格）。
+static WEB_LOGIN_ACTIVE: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+
+/// 已领取终态、等待宿主校验/保存的会话（拒绝第二个终态进入结果表）。
+static WEB_LOGIN_CLAIMED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+
+/// 已结束的 :weblogin 会话记录（R19-05）：`(session, pid, 宿主清理完成)`。
+///
+/// Activity 在**杀进程前**发出的帧只能证明「窗口已收尾」；真正的退出见证由宿主
+/// 按登记的 pid 观察（kill(pid, 0) == ESRCH），随后由宿主幂等清理本会话目录，
+/// 两步都完成才算退净。撤销/取消**不清除**该记录（已结束的进程无法补发帧）。
+static WEB_LOGIN_FINISHED: OnceLock<Mutex<std::collections::VecDeque<(String, i32, bool)>>> =
+    OnceLock::new();
+
+fn web_login_finished() -> &'static Mutex<std::collections::VecDeque<(String, i32, bool)>> {
+    WEB_LOGIN_FINISHED.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+/// 启动握手文件（R22-01）：宿主在拉起 Activity 前写入 `abort=0`，Activity 在
+/// **初始化 WebView 之前**把自己 pid 写进去并检查 abort；取消先到则该 Activity
+/// 拒绝初始化。没有 pid 又没有 abort 的会话不能证明退出（保持占用）。
+fn handshake_path(session: &str) -> Option<std::path::PathBuf> {
+    host_context().map(|context| {
+        context
+            .files_dir
+            .join(format!("weblogin-{session}.handshake"))
+    })
+}
+
+fn abort_marker_path(session: &str) -> Option<std::path::PathBuf> {
+    host_context().map(|context| context.files_dir.join(format!("weblogin-{session}.abort")))
+}
+
+/// 隔离进程的终态结果文件（R26-04）：Activity 在广播/退出之前原子写入，
+/// 广播迟到或进程先退出都不会丢结果；宿主领取后删除。
+fn result_file_path(session: &str) -> Option<std::path::PathBuf> {
+    host_context().map(|context| context.files_dir.join(format!("weblogin-{session}.result")))
+}
+
+/// 交接确认文件（R28-03）：宿主成功领取终态后写入；:weblogin 进程的交接
+/// 循环看到它即确认「宿主已纳管」，结束交接等待并退出进程。
+fn ack_file_path(session: &str) -> Option<std::path::PathBuf> {
+    host_context().map(|context| context.files_dir.join(format!("weblogin-{session}.ack")))
+}
+
+/// 握手状态文件（R24-01）：`prepared` = 宿主已准备、Activity 未领取；
+/// `pid=<n>` = Activity 已在**跨进程锁内**领取并登记进程；`aborted` = 宿主在
+/// 领取前取消。领取与撤销在同一个锁目录里串行，不存在「读旧状态再覆写」。
+const HANDSHAKE_PREPARED: &str = "prepared";
+const HANDSHAKE_ABORTED: &str = "aborted";
+
+/// 跨进程临界区（R25-02/R26-01）：**全局** lock 文件上的内核互斥（Android 用
+/// fcntl，与 Kotlin 的 FileChannel.lock 同一机制）。POSIX 记录锁按进程归属，
+/// 同进程两个线程可以同时取得——因此宿主内再叠一把进程级互斥，从打开 FD 到
+/// 关闭 FD 全程串行；持有进程退出时内核释放。锁文件是全局且**永不删除**的，
+/// 避免等待者锁住旧 inode、新持有者锁住新 inode。
+fn handshake_lock_path() -> Option<std::path::PathBuf> {
+    host_context().map(|context| context.files_dir.join("weblogin-handshake.lock"))
+}
+
+static HANDSHAKE_PROCESS_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
+struct HandshakeLock<'a> {
+    _file: std::fs::File,
+    /// 宿主进程内互斥（R26-01）：POSIX 记录锁不区分同进程的两个 FD。
+    _process: std::sync::MutexGuard<'a, ()>,
+}
+
+#[cfg(target_os = "android")]
+fn try_lock_handshake(file: &std::fs::File) -> bool {
+    use std::os::unix::io::AsRawFd as _;
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as libc::c_short;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    lock.l_start = 0;
+    lock.l_len = 0;
+    // F_SETLK 非阻塞：被其他进程持有时返回 EAGAIN/EACCES。
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock as *const libc::flock) == 0 }
+}
+
+#[cfg(not(target_os = "android"))]
+fn try_lock_handshake(_file: &std::fs::File) -> bool {
+    // 该握手协议只在 Android 使用；桌面编译期保留无锁实现。
+    true
+}
+
+fn acquire_handshake_lock(_session: &str) -> Option<HandshakeLock<'static>> {
+    acquire_handshake_lock_budget(_session, std::time::Duration::from_secs(2))
+}
+
+/// 同上，但锁等待预算可调（R31-07）：启动路径的重判按剩余时间截断锁等待。
+fn acquire_handshake_lock_budget(
+    _session: &str,
+    budget: std::time::Duration,
+) -> Option<HandshakeLock<'static>> {
+    acquire_handshake_lock_deadline(_session, std::time::Instant::now() + budget)
+}
+
+/// 有界取锁（R38-10/R39-09）：try 轮询按剩余时长截断，**取锁成功前也复
+/// 查截止**（到期即使锁恰好可用也不领取）；损坏按可取处理（into_inner，
+/// 同进程其它入口已按损坏续作）。
+fn bounded_lock<T>(
+    lock: &Mutex<T>,
+    deadline: std::time::Instant,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match lock.try_lock() {
+            Ok(guard) => {
+                // 取得后复查截止（R41-06）：到期归还锁（不使用其内容）。
+                if deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .is_zero()
+                {
+                    return None;
+                }
+                return Some(guard);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(5).min(remaining));
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                // 取得后复查截止（R41-06）：同上（损坏恢复也不在截止后使用）。
+                if deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .is_zero()
+                {
+                    return None;
+                }
+                return Some(poisoned.into_inner());
+            }
+        }
+    }
+}
+
+/// 同上，但**直接接收绝对截止**（R38-09）：进程内互斥与文件锁的两层等待
+/// 都按同一截止轮询（睡眠按剩余时长截断，不再以固定步长越过截止）；调用
+/// 方取得锁后仍须紧邻读操作复查同一截止（锁内成功不延长截止）。
+fn acquire_handshake_lock_deadline(
+    _session: &str,
+    deadline: std::time::Instant,
+) -> Option<HandshakeLock<'static>> {
+    // 进程内先串行（R26-01）：同一进程的两个 FD 对同一 inode 都能拿到 F_SETLK，
+    // 且关闭任一 FD 会释放该进程全部锁——必须在宿主内也互斥。两层等待共用
+    // **同一**截止（R33-07）：文件锁不再重新计时，预算不会被叠吃。
+    let process = loop {
+        match HANDSHAKE_PROCESS_LOCK.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10).min(remaining));
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                break poisoned.into_inner();
+            }
+        }
+    };
+    let path = handshake_lock_path()?;
+    // 进程锁拿到后先复查截止（R36-07）：过期不再打开/创建锁文件。
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .ok()?;
+    loop {
+        // 先查截止再尝试（R35-08/R38-09）：过期后即使锁恰好可用也不领取；
+        // 等待睡眠按剩余时长截断。
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        if try_lock_handshake(&file) {
+            return Some(HandshakeLock {
+                _file: file,
+                _process: process,
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20).min(remaining));
+    }
+}
+
+/// 同目录临时文件写完再原子替换（R25-02）：进程中途退出不会留下半截状态。
+fn write_state_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    write_state_atomic_with_deadline(
+        path,
+        text,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+}
+
+/// 同上，但写入与替换之间复查**绝对截止**（R35-08）：过期不替换（原子性
+/// 保持：正式文件未被触碰；临时文件顺手清掉，下一轮幂等重写）。
+fn write_state_atomic_with_deadline(
+    path: &std::path::Path,
+    text: &str,
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    // 入口先查截止（R36-07）：过期不开始写入。
+    if deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .is_zero()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "截止已过，未写入",
+        ));
+    }
+    let tmp = path.with_extension("state.tmp");
+    std::fs::write(&tmp, text)?;
+    if deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .is_zero()
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "写入后截止已过，未替换正式文件",
+        ));
+    }
+    std::fs::rename(&tmp, path)
+}
+
+/// 准备一次握手（R24-01）：失败必须上抛，调用方**不得**继续拉起 Activity。
+fn prepare_web_login_handshake(session: &str) -> anyhow::Result<()> {
+    let lock = acquire_handshake_lock(session)
+        .ok_or_else(|| anyhow::anyhow!("登录握手锁不可用，请重试"))?;
+    let handshake = handshake_path(session).ok_or_else(|| anyhow::anyhow!("宿主目录不可用"))?;
+    // 旧取消标记清不掉就**不能**开始新一轮（R27-01）：残留标记会在
+    // read_handshake_state 的 prepared+标记 分支把本次登录误判成已取消。
+    if let Some(path) = abort_marker_path(session) {
+        if path.exists() {
+            std::fs::remove_file(path)
+                .map_err(|error| anyhow::anyhow!("清理旧取消标记失败: {error}"))?;
+        }
+    }
+    write_state_atomic(&handshake, &format!("{HANDSHAKE_PREPARED}\n"))
+        .map_err(|error| anyhow::anyhow!("写入登录握手失败: {error}"))?;
+    drop(lock);
+    Ok(())
+}
+
+#[allow(dead_code)]
+/// 取消尚未完成领取的启动（R24-01/R25-02）：取消标记先写（不依赖锁）；锁内
+/// 只有状态仍是 `prepared`（未领取）才改成 `aborted`——已领取的会话必须等
+/// 真实进程退出，绝不能被取消方改写。本次取锁失败时，后续退出探测的锁内
+/// 重试会按 abort 标记补做撤销。
+fn cancel_web_login_handshake(session: &str) {
+    cancel_web_login_handshake_with_deadline(
+        session,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+}
+
+/// 同上，但标记写入、握手锁与 prepared 替换共用**绝对截止**（R37-10）：
+/// 过期不再开始/继续撤销（下次调用重试）。
+fn cancel_web_login_handshake_with_deadline(session: &str, deadline: std::time::Instant) {
+    let expired = || {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+    };
+    if expired() {
+        return;
+    }
+    if let Some(path) = abort_marker_path(session) {
+        let _ = std::fs::write(path, "abort=1\n");
+    }
+    if expired() {
+        return;
+    }
+    let Some(lock) = acquire_handshake_lock_deadline(session, deadline) else {
+        return;
+    };
+    if expired() {
+        return;
+    }
+    if let Some(path) = handshake_path(session) {
+        // 只有**完整单帧 prepared** 才允许转 aborted（R26-01/R31-02）：混合
+        // 内容/半截/读失败保持待确认，由后续锁内重试处理，绝不能覆盖已领取
+        // 的 PID。
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if matches!(parse_handshake_frame(&text), HandshakeFrame::Prepared) {
+                let _ = write_state_atomic_with_deadline(
+                    &path,
+                    &format!("{HANDSHAKE_ABORTED}\n"),
+                    deadline,
+                );
+            }
+        }
+    }
+    drop(lock);
+}
+
+/// 无帧时的握手状态（R24-01）：读取在跨进程锁内完成，与 Activity 的领取串行。
+#[cfg(target_os = "android")]
+enum HandshakeState {
+    Claimed(i32),
+    Aborted,
+    Pending,
+}
+
+#[cfg(target_os = "android")]
+fn read_handshake_state_with_deadline(
+    session: &str,
+    deadline: std::time::Instant,
+) -> HandshakeState {
+    let Some(lock) = acquire_handshake_lock_deadline(session, deadline) else {
+        // 取不到锁 = 正在领取/撤销：不能证明退出，保持占用。
+        return HandshakeState::Pending;
+    };
+    let state = read_handshake_state_locked(session, deadline);
+    drop(lock);
+    state
+}
+
+/// 锁内读取握手状态（调用方必须已持握手锁；R28-02）：清扫与状态判定共用，
+/// 握手内容**单帧**解析（R31-02）：只接受完整单帧——`prepared`、`aborted`、
+/// 或单条 `pid=<正 i32>`（兼容尾换行）；混合内容/多行/半截/非法 PID 一律
+/// Unknown，绝不猜。清扫与现行会话的读取/取消按同一格式判定。
+enum HandshakeFrame {
+    Prepared,
+    Aborted,
+    // pid 只在 Android 目标被读取（判活/登记）；非 Android 只匹配 Prepared。
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Claimed(i32),
+    Unknown,
+}
+
+fn parse_handshake_frame(text: &str) -> HandshakeFrame {
+    // 只剥**协议允许的帧尾换行**（R32-02）：前导空白/其他空白 = 非法帧；
+    // PID 字段必须是非空 ASCII 十进制数字（正值、i32 范围），跨行/带空白
+    // 的 PID 一律 Unknown——与 Kotlin 端的全文字面比较语义对齐。
+    let trimmed = text.trim_end_matches(['\n', '\r']);
+    if trimmed == HANDSHAKE_PREPARED {
+        return HandshakeFrame::Prepared;
+    }
+    if trimmed == HANDSHAKE_ABORTED {
+        return HandshakeFrame::Aborted;
+    }
+    if let Some(value) = trimmed.strip_prefix("pid=") {
+        if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(pid) = value.parse::<i32>() {
+                if pid > 0 {
+                    return HandshakeFrame::Claimed(pid);
+                }
+            }
+        }
+    }
+    HandshakeFrame::Unknown
+}
+
+/// 避免同进程内重复取锁（POSIX 记录锁按进程归属，嵌套取锁会互相干扰）。
+/// 调用方必须已持锁且已复查截止（R38-10）：锁内 Prepared 补写收同一截止。
+#[cfg(target_os = "android")]
+fn read_handshake_state_locked(session: &str, deadline: std::time::Instant) -> HandshakeState {
+    let state = match handshake_path(session) {
+        Some(path) => match std::fs::read_to_string(&path) {
+            Ok(text) => match parse_handshake_frame(&text) {
+                HandshakeFrame::Claimed(pid) => HandshakeState::Claimed(pid),
+                HandshakeFrame::Aborted => HandshakeState::Aborted,
+                HandshakeFrame::Prepared => {
+                    if abort_marker_path(session)
+                        .map(|abort| abort.exists())
+                        .unwrap_or(false)
+                        && write_state_atomic_with_deadline(
+                            &path,
+                            &format!("{HANDSHAKE_ABORTED}\n"),
+                            deadline,
+                        )
+                        .is_ok()
+                    {
+                        // 补写**成功**才算已安全撤销（R27-01）：写失败保持
+                        // Pending，等下一轮锁内重试，绝不提前提供退出见证。
+                        HandshakeState::Aborted
+                    } else {
+                        HandshakeState::Pending
+                    }
+                }
+                // 空/半截/混合状态（R31-02）：保持待确认，不据此放槽。
+                HandshakeFrame::Unknown => HandshakeState::Pending,
+            },
+            // 文件**确实不存在**且取消标记存在：取消赢在准备完成之前，清理
+            // 幂等（R27-01）。其它读取错误一律 Pending——读错误不能当作
+            // 「已安全撤销」的退出见证，否则已领取且活着的进程会被误判退净。
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if abort_marker_path(session)
+                    .map(|abort| abort.exists())
+                    .unwrap_or(false)
+                {
+                    HandshakeState::Aborted
+                } else {
+                    HandshakeState::Pending
+                }
+            }
+            Err(_) => HandshakeState::Pending,
+        },
+        None => HandshakeState::Pending,
+    };
+    state
+}
+
+#[allow(dead_code)]
+/// 删除握手产物（状态文件、abort 标记与临时文件）。清理也走同一握手协议
+/// （R26-01）：持锁期间领取/撤销不能插进来；**全局锁文件保留**，避免等待者
+/// 锁住旧 inode 而新持有者锁住另一个 inode。
+fn remove_handshake_files(session: &str) {
+    let Some(_lock) = acquire_handshake_lock(session) else {
+        // 取不到锁：不删（宁可残留状态文件，也不能在临界区外删除）。
+        return;
+    };
+    remove_handshake_files_locked(session);
+}
+
+#[allow(dead_code)]
+/// 锁内删除握手产物（调用方必须已持握手锁；R28-02）。
+fn remove_handshake_files_locked(session: &str) {
+    remove_handshake_files_locked_with_deadline(
+        session,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    );
+}
+
+/// 同上，但各批删除之间复查**绝对截止**（R35-08）：返回 false = 未全部删完
+/// （调用方按「未清净」处理，下一轮幂等重试；已删部分不回滚）。
+fn remove_handshake_files_locked_with_deadline(
+    session: &str,
+    deadline: std::time::Instant,
+) -> bool {
+    // 删除顺序（R36-08）：关联产物（结果/取消标记/ack）**先**删，终态
+    // 握手**最后**删——中断后握手帧仍在，下一次重判读到同一状态就会续
+    // 清；握手先没而产物残留会被 Missing 分支误消费。每次删除都核对成
+    // 败（Ok 或 NotFound = 已消失；其它错误 = 未清净）。
+    let gone = |path: &std::path::Path| match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
+    let expired = || {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+    };
+    // 入口先查截止（R38-09）：过期不开始任何删除。
+    if expired() {
+        return false;
+    }
+    let handshake = handshake_path(session);
+    let tmps: Vec<std::path::PathBuf> = handshake
+        .as_ref()
+        .map(|path| {
+            vec![
+                path.with_extension("state.tmp"),
+                path.with_extension("handshake.tmp"),
+            ]
+        })
+        .unwrap_or_default();
+    // ① 结果密文与临时副本（R38-09：逐项删除之间复查截止，一项晚返回
+    // 后下一项不再自动开始）。
+    let mut all_gone = true;
+    if let Some(path) = result_file_path(session) {
+        if expired() {
+            return false;
+        }
+        all_gone &= gone(&path);
+        if !all_gone || expired() {
+            return false;
+        }
+        all_gone &= gone(&path.with_extension("result.tmp"));
+        if !all_gone || expired() {
+            return false;
+        }
+    }
+    // ② 取消标记
+    if let Some(path) = abort_marker_path(session) {
+        if expired() {
+            return false;
+        }
+        all_gone &= gone(&path);
+        if !all_gone || expired() {
+            return false;
+        }
+    }
+    // ③ 交接确认
+    if let Some(path) = ack_file_path(session) {
+        if expired() {
+            return false;
+        }
+        all_gone &= gone(&path);
+        if !all_gone || expired() {
+            return false;
+        }
+    }
+    // ④ 临时文件（Rust/Kotlin 两套，R27-02）
+    for tmp in tmps {
+        if expired() {
+            return false;
+        }
+        all_gone &= gone(&tmp);
+        if !all_gone || expired() {
+            return false;
+        }
+    }
+    // ⑤ 终态握手**最后**删（R36-08）。
+    if let Some(path) = handshake.as_ref() {
+        if expired() {
+            return false;
+        }
+        all_gone &= gone(path);
+    }
+    // 声明清净前复查截止（R38-09）：最后一项的删除晚返回后不再越过截止。
+    if expired() {
+        return false;
+    }
+    all_gone
+}
+
+/// 「已证明取消」退净见证的哨兵 pid（R39-07）：与有效 PID 区分——判活
+/// 路径见到哨兵跳过 kill(pid,0)，按目录清净与否续清。
+const WEB_LOGIN_ABORT_SENTINEL: i32 = -1;
+
+/// 有界登记一次结束帧（session → pid）。超出上限淘汰最旧（同时只有一个登录槽，
+/// 正常不会触发）。
+#[cfg(target_os = "android")]
+fn record_web_login_finished(session: &str, pid: i32) {
+    if let Ok(mut guard) = web_login_finished().lock() {
+        if let Some(entry) = guard.iter_mut().find(|item| item.0 == session) {
+            entry.1 = pid;
+            entry.2 = false;
+            return;
+        }
+        guard.push_back((session.to_string(), pid, false));
+        while guard.len() > 32 {
+            guard.pop_front();
+        }
+    }
+}
+
+/// 登记「已证明取消」的退净见证（R39-07，无 PID 帧的登录会话）：pid 用
+/// 哨兵与有效 PID 区分；cleaned 标志随后由判活路径更新。已有**有效 pid**
+/// 证据的条目不动（更强的证据优先）。
+#[cfg(target_os = "android")]
+fn record_web_login_finished_aborted(session: &str) {
+    if let Ok(mut guard) = web_login_finished().lock() {
+        if let Some(entry) = guard.iter_mut().find(|item| item.0 == session) {
+            if entry.1 > 0 {
+                return;
+            }
+            entry.1 = WEB_LOGIN_ABORT_SENTINEL;
+            return;
+        }
+        guard.push_back((session.to_string(), WEB_LOGIN_ABORT_SENTINEL, false));
+        while guard.len() > 32 {
+            guard.pop_front();
+        }
+    }
+}
+
+/// 该会话的独立进程是否已确认退出且宿主清理完目录（调用方可据此释放启动槽）。
+pub fn web_login_process_exited(session: &str) -> bool {
+    web_login_process_exited_with_deadline(
+        session,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+}
+
+/// 同上，但目录清理/握手读锁/递归判定共用**绝对截止**（R36-09）：过期
+/// 返回 false（未清净，调用方可重试），绝不越过预算开始新的清理。
+pub fn web_login_process_exited_with_deadline(session: &str, deadline: std::time::Instant) -> bool {
+    let expired = || {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+    };
+    if expired() {
+        return false;
+    }
+    let Ok(mut guard) = web_login_finished().lock() else {
+        return false;
+    };
+    if expired() {
+        return false;
+    }
+    let Some(index) = guard.iter().position(|item| item.0 == session) else {
+        drop(guard);
+        // 没有帧记录：按跨进程握手协议判定（R24-01）。锁内读到 pid = Activity
+        // 已领取（迟到帧也走正常判活）；读到 aborted = 取消赢在领取之前，迟到
+        // Activity 会拒绝初始化，目录可清；其余一律不能证明退出，保持占用。
+        #[cfg(target_os = "android")]
+        {
+            // R38-10：读取收**同一绝对截止**（不再用独立预算重新计时）。
+            match read_handshake_state_with_deadline(session, deadline) {
+                HandshakeState::Claimed(pid) => {
+                    if expired() {
+                        return false;
+                    }
+                    record_web_login_finished(session, pid);
+                    return web_login_process_exited_with_deadline(session, deadline);
+                }
+                HandshakeState::Aborted => {
+                    // R39-07：取消已证明（无 PID 帧）：把取消证明写进退净见
+                    // 证（哨兵 pid）——后续重试凭此续清，不再依赖磁盘上的
+                    // abort 标记（最后一项删除晚返回不再丢退出依据）。
+                    record_web_login_finished_aborted(session);
+                    return cleanup_web_login_dirs_with_deadline(session, deadline);
+                }
+                HandshakeState::Pending => return false,
+            }
+        }
+        // 非 Android 没有独立进程：保持原语义（桌面由关闭标志判定）。
+        #[cfg(not(target_os = "android"))]
+        return false;
+    };
+    let pid = guard[index].1;
+    if pid == WEB_LOGIN_ABORT_SENTINEL {
+        // R39-07：取消证明（无 PID 帧）：跳过判活，按目录清净与否续清。
+        if guard[index].2 {
+            return true;
+        }
+        if expired() {
+            return false;
+        }
+        let cleaned = cleanup_web_login_dirs_with_deadline(session, deadline);
+        if let Some(entry) = guard.get_mut(index) {
+            entry.2 = cleaned;
+        }
+        return cleaned;
+    }
+    if pid <= 0 || process_alive(pid) {
+        return false;
+    }
+    if guard[index].2 {
+        return true;
+    }
+    // 进程已退出：宿主清理本会话目录（幂等；Activity 自己的清理失败也不残留）。
+    if expired() {
+        return false;
+    }
+    let cleaned = cleanup_web_login_dirs_with_deadline(session, deadline);
+    if let Some(entry) = guard.get_mut(index) {
+        entry.2 = cleaned;
+    }
+    cleaned
+}
+
+/// 消费退净记录（启动槽释放后调用，避免长期增长）。
+pub fn clear_web_login_exited(session: &str) {
+    clear_web_login_exited_with_deadline(
+        session,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+}
+
+/// 同上，但锁获取与产物清理收**绝对截止**（R37-10/R38-11）：统一走消费
+/// 语义——清理**成功才**撤退净见证（失败/超时保留见证与可重试条目，下
+/// 一轮续清）。
+pub fn clear_web_login_exited_with_deadline(session: &str, deadline: std::time::Instant) {
+    let _ = consume_web_login_exit_witness_with_deadline(session, deadline);
+}
+
+/// 消费退净见证（R38-11）：返回**清理是否完成**——true = 见证已撤下且提
+/// 手产物清净（调用方可同时撤下登记并放槽）；false = 预算耗尽或清理失败
+///（见证与可重试条目保留，下一轮续清）。已发布的终态仍可重读（不受影响）。
+pub fn consume_web_login_exit_witness_with_deadline(
+    session: &str,
+    deadline: std::time::Instant,
+) -> bool {
+    let expired = || {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+    };
+    if expired() {
+        return false;
+    }
+    // R43-05：产物清理与领取收尾串行（收尾可能正要写 ack——不能一边删一边
+    // 重建）；清理锁只包产物阶段。
+    let Some(_cleanup) = bounded_lock(web_login_cleanup(), deadline) else {
+        return false;
+    };
+    // 先试清理产物（锁与删除收截止）；**成功才**撤内存见证——失败保留
+    //（调用方不得据此放槽，下一轮续清）。
+    let Some(_lock) = acquire_handshake_lock_deadline(session, deadline) else {
+        return false;
+    };
+    if expired() {
+        return false;
+    }
+    if !remove_handshake_files_locked_with_deadline(session, deadline) {
+        return false;
+    }
+    let Some(mut guard) = bounded_lock(web_login_finished(), deadline) else {
+        // 取锁超时（R41-06）：见证保留，**不报成功**（调用方不得据此放槽）。
+        return false;
+    };
+    // 取得锁后复查截止（R40-06）：过期不消费见证（保留，下一轮续清）。
+    if expired() {
+        return false;
+    }
+    guard.retain(|item| item.0 != session);
+    true
+}
+
+#[cfg(target_os = "android")]
+fn process_alive(pid: i32) -> bool {
+    // kill(pid, 0)：0=存在（同 UID 可投递），EPERM=存在但无权限，ESRCH=不存在。
+    let result = unsafe { libc::kill(pid, 0) };
+    if result == 0 {
+        return true;
+    }
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    errno != libc::ESRCH
+}
+
+#[cfg(not(target_os = "android"))]
+fn process_alive(_pid: i32) -> bool {
+    false
+}
+
+/// 删除本会话的 WebView 数据目录（与 Activity 的候选列表一致；幂等）。
+/// 受**绝对截止**约束（R33-07）：固定睡眠按剩余时长截断，截止已过不再开启
+/// 下一轮清理。
+fn cleanup_web_login_dirs_with_deadline(session: &str, deadline: std::time::Instant) -> bool {
+    let Some(context) = host_context() else {
+        return false;
+    };
+    let Some(base) = context.files_dir.parent() else {
+        return false;
+    };
+    let candidates = [
+        base.join(format!("app_webview_weblogin-{session}")),
+        base.join("app_webview").join(format!("weblogin-{session}")),
+    ];
+    for _ in 0..3 {
+        // 每轮开始前复查截止（R34-08）：过期不开新一轮删除。
+        if deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+        {
+            return false;
+        }
+        for dir in &candidates {
+            // 逐候选复查截止（R35-08）：第一条删除晚返回后，第二条不再启动。
+            if deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
+                return false;
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // 只认 metadata 的 NotFound = 目录确认消失（R30-04）：`exists()` 把
+        // 权限/IO 错误也当「不存在」，会让清扫误报清净。逐项验证前复查截止
+        //（R37-09）：第一项晚返回 NotFound 后，第二项不再自动开始。
+        let mut all_gone = true;
+        for dir in &candidates {
+            if deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
+                return false;
+            }
+            let gone = match std::fs::metadata(dir) {
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                Ok(_) => false,
+            };
+            if !gone {
+                all_gone = false;
+            }
+        }
+        if all_gone {
+            // 声明清净前复查截止（R38-09）：最后一项 metadata 晚返回
+            // NotFound 后不再越过截止报清净。
+            if deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
+                return false;
+            }
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120).min(remaining));
+    }
+    false
+}
+
+/// 无预算调用方的便捷形态（同步路径）：给一个短的自然预算。当前无调用
+/// 方（判活与重判都收截止），保留为协议便捷入口。
+#[allow(dead_code)]
+fn cleanup_web_login_dirs(session: &str) -> bool {
+    cleanup_web_login_dirs_with_deadline(
+        session,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+}
+
+fn web_login_claimed() -> &'static Mutex<std::collections::HashSet<String>> {
+    WEB_LOGIN_CLAIMED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn web_login_active() -> &'static Mutex<std::collections::HashSet<String>> {
+    WEB_LOGIN_ACTIVE.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// 登记一个可接收结果的登录会话（启动成功后调用）。
+pub fn register_web_login_session(session: &str) -> anyhow::Result<()> {
+    // 握手先于 Activity 启动写入（R24-01）：准备失败必须上抛，不能继续拉起
+    // Activity（否则 Activity 只会看到缺失登记并静默退出）。
+    prepare_web_login_handshake(session)?;
+    if let Ok(mut guard) = web_login_active().lock() {
+        guard.insert(session.to_string());
+    }
+    Ok(())
+}
+
+/// 取消会话：撤销接收资格并丢弃已收到的结果（迟到回调不再生效）。
+pub fn revoke_web_login_session(session: &str) {
+    revoke_web_login_session_with_deadline(
+        session,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+}
+
+/// 同上，但撤销动作收**绝对截止**（R37-10/R38-10）：锁等待有界（try 轮
+/// 询按剩余时长截断），结果文件删除与窗口广播在**提交前**复查截止——过
+/// 期只完成已开始的内存表撤销，磁盘与广播留待下一轮。
+#[cfg_attr(not(target_os = "android"), allow(clippy::needless_return))]
+pub fn revoke_web_login_session_with_deadline(session: &str, deadline: std::time::Instant) {
+    let expired = || {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+    };
+    // 撤销尚未完成领取的启动（R24-01）：跨进程锁内写 abort；已领取的会话
+    // 保持 pid 状态，等真实进程退出。
+    cancel_web_login_handshake_with_deadline(session, deadline);
+    // 撤销只影响「接收结果」的资格；退净记录必须保留（R19-05：已结束的进程
+    // 无法补发结束帧，擦掉会让槽位等待永远失败）。锁等待有界（R38-10）。
+    if let Some(mut guard) = bounded_lock(web_login_active(), deadline) {
+        guard.remove(session);
+    }
+    if let Some(mut guard) = bounded_lock(web_login_claimed(), deadline) {
+        guard.remove(session);
+    }
+    if let Some(mut guard) = bounded_lock(web_login_results(), deadline) {
+        guard.remove(session);
+    }
+    // 暂存一并撤下（R39-05）：取消后迟到的暂存终态不再可恢复。
+    if let Some(mut guard) = bounded_lock(web_login_staged(), deadline) {
+        guard.remove(session);
+    }
+    // R44-02：接收资格已撤销——**立即**关闭原生窗口（不依赖文件清理锁：
+    // 锁等待失败/截止过期都不能吞掉用户可见的取消广播）。已完成初始化的
+    // Activity 依赖按 session 路由的广播响应取消。
+    #[cfg(target_os = "android")]
+    cancel_web_login_window(session);
+    if expired() {
+        return;
+    }
+    // R43-05：文件阶段与领取收尾串行（表锁已释放；清理锁只包文件阶段）。
+    let Some(_cleanup) = bounded_lock(web_login_cleanup(), deadline) else {
+        return;
+    };
+    if expired() {
+        return;
+    }
+    if let Some(path) = result_file_path(session) {
+        // 成对删除逐项过截止门（R39-09）。
+        if expired() {
+            return;
+        }
+        let _ = std::fs::remove_file(&path);
+        if expired() {
+            return;
+        }
+        let _ = std::fs::remove_file(path.with_extension("result.tmp"));
+    }
+    // ack 不在这里删（R29-04）：领取方刚写下的确认可能被生产方的轮询观察
+    // 到之前就被收口清掉，交接循环会白等满预算。ack 随退净清理
+    //（clear_web_login_exited → remove_handshake_files）或下一次清扫删除。
+}
+
+fn web_login_results() -> &'static Mutex<std::collections::HashMap<String, String>> {
+    WEB_LOGIN_RESULTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 宿主暂存（R39-05/R40-04）：领取的终态在破坏性收尾（claimed 标记、来
+/// 源清理、ack）**之前**先落到这里——外层限时丢弃接收端时，结果仍可由
+/// 下一轮领取经暂存**副本**恢复，不会被判成「无结果」。取消/收口时撤下；
+/// 恢复交付不撤——由宿主确认消费（`confirm_web_login_staged_consumed`）
+/// 后才撤下。
+fn web_login_staged() -> &'static Mutex<std::collections::HashMap<String, String>> {
+    static WEB_LOGIN_STAGED: std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    WEB_LOGIN_STAGED.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 领取收尾与撤销/收口的**文件阶段**串行锁（R43-05）：内存表锁只负责状态
+/// 变化；结果/临时文件删除与 ack 写入必须在这两者之间串行——否则收尾可能
+/// 越过撤销把 ack 写回，或撤销删完产物后收尾又重建。
+fn web_login_cleanup() -> &'static Mutex<()> {
+    static WEB_LOGIN_CLEANUP: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    WEB_LOGIN_CLEANUP.get_or_init(|| Mutex::new(()))
+}
+
+/// 宿主确认消费暂存终态（R40-04）：登录存入 pending_result / 验证码完成
+/// 终态迁移 / 明确取消后调用——撤下暂存条目（下次领取回到正常来源）。
+pub fn confirm_web_login_staged_consumed(session: &str) {
+    confirm_web_login_staged_consumed_with_deadline(
+        session,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+}
+
+/// 同上，但撤下收**绝对截止**（R41-06）：超时保留暂存（已保存终态的收口
+/// 路径稍后续清——finish/revoke 会再撤）。
+pub fn confirm_web_login_staged_consumed_with_deadline(
+    session: &str,
+    deadline: std::time::Instant,
+) {
+    if let Some(mut guard) = bounded_lock(web_login_staged(), deadline) {
+        if deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+        {
+            return;
+        }
+        guard.remove(session);
+    }
+}
+
+/// 主进程广播接收器调用：登记一次登录结果（迟到/未知 session 只丢弃）。
+#[cfg(target_os = "android")]
+pub fn submit_web_login_result(json: &str) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return;
+    };
+    let Some(session) = value.get("session").and_then(|item| item.as_str()) else {
+        return;
+    };
+    let state = value.get("state").and_then(|state| state.as_str());
+    // 启动帧先登记 pid（R20-04）：没有结束帧的崩溃/回收也能被宿主观测并清理。
+    if matches!(state, Some("started") | Some("exited")) {
+        let pid = value
+            .get("pid")
+            .and_then(|item| item.as_i64())
+            .unwrap_or(0)
+            .clamp(0, i32::MAX as i64) as i32;
+        record_web_login_finished(session, pid);
+        return;
+    }
+    // 校验与写入同序持有两把锁（active → results）：取消（results 删除 + active 撤销）
+    // 与迟到结果不会交错（§24.2）。
+    if let Ok(active) = web_login_active().lock() {
+        if !active.contains(session) {
+            return; // 未登记/已取消：丢弃
+        }
+        if let Ok(claimed) = web_login_claimed().lock() {
+            if claimed.contains(session) {
+                return; // 已领取终态：第二个终态不进入结果表
+            }
+        }
+        if let Ok(mut results) = web_login_results().lock() {
+            results
+                .entry(session.to_string())
+                .or_insert_with(|| json.to_string());
+        }
+    }
+}
+
+/// 结果领取的三态（R27-05）：`Result` = 已领取；`Empty` = 确认无结果；
+/// `Unavailable` = 暂时读失败（保留登记与结果文件，等下次重试，绝不能据此
+/// 判死或撤销会话）。
+pub enum WebLoginTake {
+    Result(String),
+    Empty,
+    Unavailable,
+}
+
+/// 解密三态（R28-08）：`Plain` = 有效明文；`Invalid` = 确认无效（格式/认证/
+/// 会话绑定不符，可销毁）；`Unavailable` = 暂时不可用（JNI/Keystore 本次
+/// 失败，必须保留密文与登记等重试）。
+enum DecryptOutcome {
+    // Plain/Unavailable 只在 Android 目标被构造（:weblogin 专属通道）。
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Plain(String),
+    Invalid,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Unavailable,
+}
+
+/// 解密 :weblogin 进程落盘的终态（R27-02/R28-08）：Keystore AES-GCM 密文
+/// （Base64(iv||ct)，SecureStore 同款），解密后核对会话绑定。
+#[cfg(target_os = "android")]
+fn decrypt_web_login_result(session: &str, cipher: &str) -> DecryptOutcome {
+    match jni_bridge::secure_decrypt_strict(cipher) {
+        // JNI/Keystore 调用本身失败：暂时不可用，保留密文。
+        Err(_) => DecryptOutcome::Unavailable,
+        // Java 侧确认解密失败（密文损坏/密钥失效）：无效，可销毁。
+        Ok(None) => DecryptOutcome::Invalid,
+        Ok(Some(plain)) => {
+            if plain.is_empty() {
+                return DecryptOutcome::Invalid;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&plain) else {
+                return DecryptOutcome::Invalid;
+            };
+            if value.get("session").and_then(|item| item.as_str()) != Some(session) {
+                return DecryptOutcome::Invalid;
+            }
+            DecryptOutcome::Plain(plain)
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn decrypt_web_login_result(session: &str, cipher: &str) -> DecryptOutcome {
+    // 非 Android 没有 :weblogin 落盘通道；占位使文件兜底分支可编译。
+    let _ = (session, cipher);
+    DecryptOutcome::Invalid
+}
+
+/// 取走某 session 的结果（一次；**保留保存资格**，由宿主核验提交后收口）。
+///
+/// 普通入口给短自然预算（2s），与有界入口共用同一提交/收尾实现（R43-03：
+/// 删除原先持锁期间自等待的第二份实现——暂存回放不再重入 claimed 锁）。
+pub fn take_web_login_result(session: &str) -> WebLoginTake {
+    take_web_login_result_impl(
+        session,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+        true,
+    )
+}
+
+/// 同上，但锁等待与破坏性领取收**绝对截止**（R38-10）：过期不做 claimed
+/// 标记 / 结果文件删除 / ack 写入，已取到的内容放回内存表（可重读，下一
+/// 轮再领取）；「已取消」分支的清理与「确认无效」分支的销毁同样过截止门。
+pub fn take_web_login_result_with_deadline(
+    session: &str,
+    deadline: std::time::Instant,
+) -> WebLoginTake {
+    take_web_login_result_impl(session, deadline, true)
+}
+
+/// 验证码专用（R43-06）：只发布「暂存 + 已领取」并交付副本，**不做**结果
+/// 文件删除与 ack——调用方须先在同一会话闸门内提交原 prompt，再经
+/// `finish_web_login_claim_cleanup` 补收尾。超时/丢弃时暂存仍在，下一轮
+/// 领取按副本回放并补收尾。
+pub fn take_web_login_result_staged_only(session: &str) -> WebLoginTake {
+    take_web_login_result_impl(
+        session,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+        false,
+    )
+}
+
+/// 同上，收**绝对截止**（验证码回收路径）。
+pub fn take_web_login_result_staged_only_with_deadline(
+    session: &str,
+    deadline: std::time::Instant,
+) -> WebLoginTake {
+    take_web_login_result_impl(session, deadline, false)
+}
+
+/// 领取实现（R43-03/04/05）：`cleanup` 为 true 时返回前完成收尾（登录凭据
+/// 无有效期窗口）；false 时只发布状态（验证码先提交原 prompt）。
+///
+/// 提交临界区（R43-05）：暂存与 claimed 在同一临界区发布——广播接收看到
+/// claimed 即丢弃重发，撤销/收口不会与「只写了一半」的领取交错。
+fn take_web_login_result_impl(
+    session: &str,
+    deadline: std::time::Instant,
+    cleanup: bool,
+) -> WebLoginTake {
+    let expired = || {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+    };
+    if expired() {
+        return WebLoginTake::Unavailable;
+    }
+    // 领取临界区（R27-12/R41-03）：**active → claimed → staged** 锁序与
+    // 广播接收/普通领取一致（不存在反向等待）；暂存写入与副本交付在持
+    // active 的短临界区内复核资格（与撤销互斥）；文件读取与 JNI 解密在
+    // 锁外完成，重取锁后复核资格并重读暂存/claimed 再决定提交。
+    let mut active_guard = match bounded_lock(web_login_active(), deadline) {
+        Some(guard) => guard,
+        None => return WebLoginTake::Unavailable,
+    };
+    if !active_guard.contains(session) {
+        // 已取消：迟到结果不再接受，暂存撤下（内存）；**产物删除交给撤销/
+        // 退净路径**（R44-04：领取只观察与交付，不在早退分支删文件）。
+        if expired() {
+            return WebLoginTake::Unavailable;
+        }
+        drop(active_guard);
+        if let Some(mut guard) = bounded_lock(web_login_staged(), deadline) {
+            guard.remove(session);
+        }
+        return WebLoginTake::Empty;
+    }
+    let mut claimed = match bounded_lock(web_login_claimed(), deadline) {
+        Some(guard) => guard,
+        None => return WebLoginTake::Unavailable,
+    };
+    // 暂存优先（R39-05/R40-04）：上次「已暂存但接收端超时丢弃」的终态从
+    // 这里以**副本**恢复——claimed 已置位也不能判 Empty（否则正确结果会
+    // 被误判成无结果）；普通轮询与有界领取共用同一恢复逻辑。暂存条目由
+    // 宿主确认消费后才撤下（恢复交付不撤）。
+    let staged_peek = match bounded_lock(web_login_staged(), deadline) {
+        Some(guard) => guard.get(session).cloned(),
+        None => return WebLoginTake::Unavailable,
+    };
+    if let Some(staged) = staged_peek {
+        // 回放同样走**幂等收尾**（R42-04/R43-03）：claimed 已在提交临界区
+        // 发布，这里只可能在清理文件/ack（锁外执行，不再自等待表锁）。
+        drop(claimed);
+        drop(active_guard);
+        if cleanup {
+            finish_claim_tail(session, deadline);
+        }
+        return WebLoginTake::Result(staged);
+    }
+    if claimed.contains(session) {
+        return WebLoginTake::Empty;
+    }
+    if expired() {
+        return WebLoginTake::Unavailable;
+    }
+    // 来源读取（R40-04）：暂存写成之前**保留原来源**——内存表只窥视不摘
+    // 除（暂存锁超时/截止越过时来源仍在，下一轮可重读）。
+    let taken = match bounded_lock(web_login_results(), deadline) {
+        Some(guard) => guard.get(session).cloned(),
+        None => return WebLoginTake::Unavailable,
+    };
+    let prepared = match taken {
+        Some(plain) => Some(plain),
+        None => {
+            // 文件读取与 JNI 解密在**锁外**完成（R41-03）：释放 active/
+            // claimed 后重取，复核资格并重读暂存/claimed 再决定提交。
+            drop(claimed);
+            drop(active_guard);
+            if expired() {
+                return WebLoginTake::Unavailable;
+            }
+            // 锁外观察结果（R42-03/R43-04/R44-04）：命中 / 明确无效（版本
+            // 复核也在**锁外**完成；领取路径不销毁产物）/ 缺失；读失败上抛。
+            enum Observed {
+                Plain(String),
+                Invalid,
+                Missing,
+            }
+            let observed = match result_file_path(session) {
+                Some(path) => match std::fs::read_to_string(&path) {
+                    Ok(cipher) => {
+                        // 读到密文后先过截止门（R39-09）：到期不再进入 JNI
+                        // 解密（保留密文，下一轮重试）。
+                        if expired() {
+                            return WebLoginTake::Unavailable;
+                        }
+                        match decrypt_web_login_result(session, &cipher) {
+                            // 解密成功：接管内容（标记与清理放提交段）。
+                            DecryptOutcome::Plain(plain) => Observed::Plain(plain),
+                            // 确认无效（格式/认证/会话不符）：锁外复核版本
+                            //（R44-04）；慢解密可能已耗尽预算——二次读取前
+                            // 复查截止（R45-02），到期不再发起文件 I/O。
+                            DecryptOutcome::Invalid => {
+                                if expired() {
+                                    return WebLoginTake::Unavailable;
+                                }
+                                match std::fs::read_to_string(&path) {
+                                    Ok(current) if current == cipher => Observed::Invalid,
+                                    Ok(_) => return WebLoginTake::Unavailable,
+                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                        Observed::Missing
+                                    }
+                                    Err(_) => return WebLoginTake::Unavailable,
+                                }
+                            }
+                            // 暂时不可用（R28-08）：保留密文与登记，等下一轮。
+                            DecryptOutcome::Unavailable => {
+                                return WebLoginTake::Unavailable;
+                            }
+                        }
+                    }
+                    // 文件确实不存在：正常空轮询。
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Observed::Missing,
+                    // 暂时读失败（R27-05）：保留结果文件，等下一轮重试领取。
+                    Err(_) => return WebLoginTake::Unavailable,
+                },
+                None => Observed::Missing,
+            };
+            // 重取锁（同一锁序），复核资格与暂存/claimed（R41-03）。
+            active_guard = match bounded_lock(web_login_active(), deadline) {
+                Some(guard) => guard,
+                None => return WebLoginTake::Unavailable,
+            };
+            if !active_guard.contains(session) {
+                // 锁外期间被撤销：只撤内存暂存；产物删除交给撤销/退净路径
+                //（R44-04：领取只观察与交付）。
+                if expired() {
+                    return WebLoginTake::Unavailable;
+                }
+                drop(active_guard);
+                if let Some(mut guard) = bounded_lock(web_login_staged(), deadline) {
+                    guard.remove(session);
+                }
+                return WebLoginTake::Empty;
+            }
+            claimed = match bounded_lock(web_login_claimed(), deadline) {
+                Some(guard) => guard,
+                None => return WebLoginTake::Unavailable,
+            };
+            let staged_now = match bounded_lock(web_login_staged(), deadline) {
+                Some(guard) => guard.get(session).cloned(),
+                None => return WebLoginTake::Unavailable,
+            };
+            if staged_now.is_some() {
+                // 锁外期间另一领取者已提交但**尚未确认消费**（R44-01）：
+                // 本轮不能判 Empty——启动回收会据此发布「无结果」并撤销暂
+                // 存；按 Unavailable 保留登记，下一轮经首查回放暂存。
+                return WebLoginTake::Unavailable;
+            }
+            if claimed.contains(session) {
+                // 另一领取者已提交并确认消费（暂存已撤，R44-01）：重复领取。
+                return WebLoginTake::Empty;
+            }
+            // R42-03：**重读内存来源**——锁外读取期间到达的广播终态优先交付
+            //（文件缺失/无效不能盖过刚到达的结果）。
+            let memory = match bounded_lock(web_login_results(), deadline) {
+                Some(guard) => guard.get(session).cloned(),
+                None => return WebLoginTake::Unavailable,
+            };
+            if expired() {
+                return WebLoginTake::Unavailable;
+            }
+            match memory {
+                Some(plain) => Some(plain),
+                None => match observed {
+                    Observed::Plain(plain) => Some(plain),
+                    // 明确无效（R44-04）：领取不销毁产物（版本已在锁外复核）；
+                    // 无效产物由撤销/已证实退出的退净路径清理。
+                    Observed::Invalid => return WebLoginTake::Empty,
+                    Observed::Missing => {
+                        return WebLoginTake::Empty;
+                    }
+                },
+            }
+        }
+    };
+    let Some(result) = prepared else {
+        return WebLoginTake::Empty;
+    };
+    // 破坏性领取前复查截止（R38-10/R40-08）：过期不暂存、不摘来源（可重
+    // 读，下一轮重试）。
+    if expired() {
+        return WebLoginTake::Unavailable;
+    }
+    // 提交临界区（R39-05/R40-04/R43-05）：终态写入宿主暂存**与** claimed
+    // 标记在同一临界区发布——广播接收据此立刻丢弃重发，撤销/收口也不会
+    // 与半成品领取交错。暂存锁超时返回 Unavailable（来源未动）。
+    match bounded_lock(web_login_staged(), deadline) {
+        Some(mut guard) => guard.insert(session.to_string(), result.clone()),
+        None => return WebLoginTake::Unavailable,
+    };
+    claimed.insert(session.to_string());
+    drop(claimed);
+    drop(active_guard);
+    // 收尾在**锁外**执行（R43-03：慢 I/O 不再阻塞广播与普通领取；收尾与
+    // 回放共用同一段，逐项过截止门，越过截止保留暂存，下一轮续做）。
+    if cleanup {
+        finish_claim_tail(session, deadline);
+    }
+    WebLoginTake::Result(result)
+}
+
+/// 暂存回放与首次提交共用的**幂等收尾**（R42-04/R43-03/R43-05）：摘内存
+/// 来源 → ack →（与撤销/收口串行的）结果文件删除。逐项过截止门；越过截
+/// 止保留暂存，下一轮回放续做。
+///
+/// 文件阶段先取清理串行锁，再复核会话仍是「活动且已领取」——撤销/收口
+/// 已把会话撤下时直接跳过，绝不重建 claimed/ack（R43-05）；表锁只包住
+/// 内存状态变化，文件 I/O 不占全局表锁。
+fn finish_claim_tail(session: &str, deadline: std::time::Instant) {
+    let expired = || {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+    };
+    if let Some(mut guard) = bounded_lock(web_login_results(), deadline) {
+        guard.remove(session);
+    }
+    if expired() {
+        return;
+    }
+    // 文件阶段与撤销/收口串行（R43-05）：撤销先取同一把锁再删产物；收尾
+    // 取到锁后复核会话仍活动且已领取——已撤销/已收口时不再写 ack。
+    let Some(_cleanup) = bounded_lock(web_login_cleanup(), deadline) else {
+        return;
+    };
+    if expired() {
+        return;
+    }
+    let active = match bounded_lock(web_login_active(), deadline) {
+        Some(guard) => guard.contains(session),
+        None => return,
+    };
+    if !active {
+        return;
+    }
+    let claimed = match bounded_lock(web_login_claimed(), deadline) {
+        Some(guard) => guard.contains(session),
+        None => return,
+    };
+    if !claimed {
+        return;
+    }
+    if expired() {
+        return;
+    }
+    // 交接确认（R28-03/R44-06）：暂存已发布，宿主已纳管终态——**先写 ack**
+    // 让隔离进程立即结束等待（文件删除可能较慢；剩余步骤下一轮幂等续做）。
+    if let Some(path) = ack_file_path(session) {
+        let _ = std::fs::write(path, "ack\n");
+    }
+    if expired() {
+        return;
+    }
+    if let Some(path) = result_file_path(session) {
+        if expired() {
+            return;
+        }
+        let _ = std::fs::remove_file(&path);
+        if expired() {
+            return;
+        }
+        let _ = std::fs::remove_file(path.with_extension("result.tmp"));
+    }
+}
+
+/// 验证码路径的领取收尾（R43-06）：原 prompt 提交成功后调用，补做结果
+/// 文件删除与 ack（幂等；会话已撤销/收口时自动跳过）。
+pub fn finish_web_login_claim_cleanup(session: &str) {
+    finish_claim_tail(
+        session,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+}
+
+/// 同上，收**绝对截止**。
+pub fn finish_web_login_claim_cleanup_with_deadline(session: &str, deadline: std::time::Instant) {
+    finish_claim_tail(session, deadline);
+}
+
+/// 宿主已消费终态（成功保存或明确失败）：撤销接收资格并丢弃残留结果。
+/// **保留** exited 标记（R18-04）：槽位释放命令在终态之后才等退净见证，
+/// 提前擦掉会让等待永远失败、槽位泄漏。
+pub fn finish_web_login_session(session: &str) {
+    finish_web_login_session_with_deadline(
+        session,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+}
+
+/// 同上，但锁等待与结果文件清理收**绝对截止**（R38-10）：过期只完成内存
+/// 表撤销，文件删除留待下一轮（幂等）。
+pub fn finish_web_login_session_with_deadline(session: &str, deadline: std::time::Instant) {
+    let expired = || {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+    };
+    if let Some(mut guard) = bounded_lock(web_login_active(), deadline) {
+        guard.remove(session);
+    }
+    if let Some(mut guard) = bounded_lock(web_login_claimed(), deadline) {
+        guard.remove(session);
+    }
+    if let Some(mut guard) = bounded_lock(web_login_results(), deadline) {
+        guard.remove(session);
+    }
+    // 暂存一并撤下（R39-05）：宿主已消费终态。
+    if let Some(mut guard) = bounded_lock(web_login_staged(), deadline) {
+        guard.remove(session);
+    }
+    if expired() {
+        return;
+    }
+    // R43-05：文件阶段与领取收尾串行（表锁已释放；清理锁只包文件阶段）。
+    let Some(_cleanup) = bounded_lock(web_login_cleanup(), deadline) else {
+        return;
+    };
+    if expired() {
+        return;
+    }
+    if let Some(path) = result_file_path(session) {
+        // 成对删除逐项过截止门（R39-09）。
+        if expired() {
+            return;
+        }
+        let _ = std::fs::remove_file(&path);
+        if expired() {
+            return;
+        }
+        let _ = std::fs::remove_file(path.with_extension("result.tmp"));
+    }
+    // ack 同 R29-04：留待退净清理/清扫删除。
+}
+
+/// 启动失败/放弃：撤销接收资格并清掉握手产物（R23-02）。
+#[cfg(target_os = "android")]
+fn abandon_web_login_session(session: &str) {
+    revoke_web_login_session(session);
+    remove_handshake_files(session);
+}
+
+/// 冷启动清扫已执行的进程级标记（R28-02）：主 Activity 每次重建都会再次
+/// 调用 nativeInit——活动会话的产物绝不能被重复清扫。
+static WEB_LOGIN_SWEEP_DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// 冷启动清扫（R27-02/R28-02）：**进程内一次**。每个会话在握手锁内按状态
+/// 判定：旧隔离进程仍活着 → 保留全部产物与退净见证（新宿主的回收流程在
+/// 其退净后接管）；已领取且进程已退出 → 清目录与产物；已取消/未领取 →
+/// 撤销并清理；握手锁不可用 → 跳过该会话（宁残留，不误删）。全局锁文件
+/// 保留。只认本功能命名，避免误伤。
+/// 首次清扫的**进程内串行锁**（R32-01）：复查/枚举/发布/置位在同一临界区
+/// 完成——两个启动入口并发补扫时，后到者看到完成标记即直接返回，不可能
+/// 在前一个补扫的枚举间隙发布「新启动的会话」进外来清单。
+fn first_sweep_lock() -> &'static Mutex<()> {
+    static FIRST_SWEEP_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    FIRST_SWEEP_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub fn sweep_web_login_artifacts() -> anyhow::Result<()> {
+    sweep_web_login_artifacts_with_deadline(
+        std::time::Instant::now() + std::time::Duration::from_secs(4),
+    )
+}
+
+/// 同上，但串行锁等待、枚举与发布共用**绝对截止**（R34-08）：命令触发的
+/// 补扫把入口截止传下来——排队/迟启动的任务不再重新计时；截止后不发布
+/// 不置位（状态留待下一轮）。
+pub fn sweep_web_login_artifacts_with_deadline(deadline: std::time::Instant) -> anyhow::Result<()> {
+    // 串行锁等待按剩余时间截断（R34-08）；损坏按可重试失败（状态未知）。
+    let _sweep = loop {
+        match first_sweep_lock().try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .is_zero()
+                {
+                    return Err(anyhow::anyhow!("登录窗口状态扫描锁不可用，请稍后重试"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                break poisoned.into_inner();
+            }
+        }
+    };
+    if WEB_LOGIN_SWEEP_DONE.get().is_some() {
+        return Ok(());
+    }
+    // 拿到串行锁后先复查截止（R35-08）：过期不进入目录扫描。
+    if deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .is_zero()
+    {
+        return Err(anyhow::anyhow!("登录窗口状态扫描截止已过，请稍后重试"));
+    }
+    // 无宿主上下文 = 状态完全未知（R31-01）：返回可重试错误，不置完成标记。
+    let Some(context) = host_context() else {
+        return Err(anyhow::anyhow!("宿主目录不可用，登录窗口状态未知"));
+    };
+    // 扫描失败**不置**完成标记（R30-03/R31-01）：启动入口会在占槽前重试；
+    // 重试仍失败则以可重试错误拒绝开窗（无法证明没有旧进程时 fail-closed）。
+    let entries = std::fs::read_dir(&context.files_dir)
+        .map_err(|error| anyhow::anyhow!("登录目录扫描失败: {error}"))?;
+    // 先收集**完整**清单（R31-01）：迭代中途的 I/O 错误一并传播，绝不静默
+    // 跳过。
+    let mut sessions: Vec<String> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| anyhow::anyhow!("登录目录枚举失败: {error}"))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("weblogin-") else {
+            continue;
+        };
+        // 全局锁文件永不删除；无点号的杂项不碰。
+        if rest == "handshake.lock" || !rest.contains('.') {
+            continue;
+        }
+        let suffix = rest.rsplit('.').next().unwrap_or_default();
+        if !matches!(suffix, "handshake" | "abort" | "result" | "tmp" | "ack") {
+            continue;
+        }
+        // 会话名不含点（lg-<millis>-<u32> / captcha-<pid>-<stamp>）。
+        let session = rest.split('.').next().unwrap_or_default().to_string();
+        if session.is_empty() || sessions.contains(&session) {
+            continue;
+        }
+        sessions.push(session);
+    }
+    // 发布前复查截止（R34-08）：过期不发布不置位（状态留待下一轮）。
+    if deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .is_zero()
+    {
+        return Err(anyhow::anyhow!("登录窗口状态扫描截止已过，请稍后重试"));
+    }
+    // 发布到外来清单（R32-01/R33-10/R35-08/R38-08）：清单锁等待受截止约束
+    //（try 轮询，睡眠按剩余时长截断）——锁不可用（含损坏/等待过期）一律
+    // 返回可重试错误、不置完成标记；合并结果先落局部、**提交前**复查截止，
+    // 提交与完成位在同一临界区发布（合并越过截止 = 清单不变、完成位不置位，
+    // 不再有「清单已变而完成位未设置」的中间态）。
+    let published = loop {
+        // 每次尝试前复查截止（R36-07）：过期不再参与锁竞争。
+        if deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+        {
+            break false;
+        }
+        match foreign_pending().try_lock() {
+            Ok(mut guard) => {
+                // 拿到锁后复查截止（R36-07/R37-08）：过期放弃整批发布。
+                if deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .is_zero()
+                {
+                    break false;
+                }
+                // 合并结果先落到局部（R38-08）：合并期间越过截止就不动共
+                // 享清单——提交前复查同一截止。
+                let mut merged = guard.clone();
+                for session in &sessions {
+                    if !merged.contains(session) {
+                        merged.push(session.clone());
+                    }
+                }
+                if deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .is_zero()
+                {
+                    break false;
+                }
+                // 提交与完成位在同一临界区发布（R38-08）。
+                *guard = merged;
+                let _ = WEB_LOGIN_SWEEP_DONE.set(());
+                break true;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10).min(remaining));
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => break false,
+        }
+    };
+    if !published {
+        return Err(anyhow::anyhow!("登录窗口状态清单不可用，请稍后重试"));
+    }
+    // 判定不在初扫做（R31-07）：初扫只枚举+登记；重判由启动路径在预算内
+    // 进行（文件操作不占主 Activity 线程）。
+    Ok(())
+}
+
+/// 冷启动发现的旧会话登记表（R30-03）：清扫把磁盘上的旧会话放进来，启动
+/// 入口的阻塞等待就地重判，清净/无需阻塞才移除。
+fn foreign_pending() -> &'static Mutex<Vec<String>> {
+    static FOREIGN_PENDING: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    FOREIGN_PENDING.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 外来旧会话的就地重判（R30-03/R30-04）：持握手锁读**一次**内容并分类处置。
+/// 返回 true = 仍阻塞（存活进程/不可判定/清理失败）；false = 已清净或无需
+/// 阻塞（登记可移除）。取锁与各分支的磁盘操作共用**绝对截止**（R31-07/
+/// R33-07）：过期后不再开启新一轮清理/写入/消费登记。
+#[cfg(target_os = "android")]
+fn judge_foreign_session_with_deadline(session: &str, deadline: std::time::Instant) -> bool {
+    let Some(_lock) = acquire_handshake_lock_deadline(session, deadline) else {
+        // 取锁超时/领取撤销在途：保守阻塞（可能有活的 Activity）。
+        return true;
+    };
+    // 取锁成功后、读取前复查截止（R37-09）。
+    if deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .is_zero()
+    {
+        return true;
+    }
+    let Some(path) = handshake_path(session) else {
+        return true; // 宿主目录不可用：保守阻塞
+    };
+    // 只读一次，按**单帧**分类（R31-02）：与现行领取/判活/取消同一格式；
+    // 混合内容/半截/非法 PID（含 0 与负值）一律 Unknown，绝不覆盖、不查杀。
+    enum Content {
+        Claimed(i32),
+        Aborted,
+        Prepared,
+        Missing,
+        Unknown,
+    }
+    let content = match std::fs::read_to_string(&path) {
+        Ok(text) => match parse_handshake_frame(&text) {
+            HandshakeFrame::Claimed(pid) => Content::Claimed(pid),
+            HandshakeFrame::Aborted => Content::Aborted,
+            HandshakeFrame::Prepared => Content::Prepared,
+            // 混合/半截/非法 PID（含 0 与负值，R31-02）：不可判定。
+            HandshakeFrame::Unknown => Content::Unknown,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Content::Missing,
+        Err(_) => Content::Unknown,
+    };
+    match content {
+        // 活进程：保留产物，登记 pid 供判活，阻塞。截止已过不再消费登记
+        //（R33-07：退净见证写入也算登记消费）。
+        Content::Claimed(pid) if process_alive(pid) => {
+            if deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
+                return true;
+            }
+            record_web_login_finished(session, pid);
+            true
+        }
+        // 已退出：目录清理**成功**才删产物；失败继续阻塞（重试）。截止已过
+        // 不再开启新一轮清理（R32-07/R33-07）。
+        Content::Claimed(_) => {
+            if deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
+                return true;
+            }
+            if !cleanup_web_login_dirs_with_deadline(session, deadline) {
+                return true;
+            }
+            // 清理成功后复查截止（R34-08）：过期不再删握手产物（可重试）。
+            if deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
+                return true;
+            }
+            // 握手产物删除也受截止约束（R35-08）：未全部删完 = 未清净。
+            if !remove_handshake_files_locked_with_deadline(session, deadline) {
+                return true;
+            }
+            false
+        }
+        // 已取消：产物可清（截止已过不再动磁盘，R33-07/R35-08）。
+        Content::Aborted => {
+            if deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
+                return true;
+            }
+            if !remove_handshake_files_locked_with_deadline(session, deadline) {
+                return true;
+            }
+            false
+        }
+        // 确认 prepared（无 pid/aborted 混入）：锁内补做撤销（R30-04），写
+        // **成功**才清产物；本进程尚未开始任何登录，不存在误杀活动会话。
+        // 截止已过不再动磁盘（R33-07）。
+        Content::Prepared => {
+            if deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
+                return true;
+            }
+            // 原子写也收截止（R35-08）：写入后过期不替换（保持原子性）。
+            if write_state_atomic_with_deadline(&path, &format!("{HANDSHAKE_ABORTED}\n"), deadline)
+                .is_ok()
+            {
+                if !remove_handshake_files_locked_with_deadline(session, deadline) {
+                    return true;
+                }
+                false
+            } else {
+                true
+            }
+        }
+        // 缺失握手（R36-08/R37-01）：可能是上次清理中断留下的残余（
+        // .abort/.result/.ack 还在）——锁内按同一协议**续清**；清理函数
+        // 返回「已清净」，阻塞判定取**反**（清净 → 可移除；删不净/过期
+        // → 继续阻塞）。
+        Content::Missing => {
+            if deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
+                return true;
+            }
+            let cleaned = remove_handshake_files_locked_with_deadline(session, deadline);
+            !cleaned
+        }
+        // 混合/半截/读取错误：不可判定，保留全部产物并阻塞（R30-04）。
+        Content::Unknown => true,
+    }
+}
+
+/// 新宿主侧的「外来旧会话」阻塞清单（R29-02）：清扫发现仍存活的旧
+/// `:weblogin` 进程时把它登记进进程级 witness 表；启动入口在占槽前必须等
+/// 这些会话退净——旧 singleTask 实例会把新 Intent 投递给旧实例（领取只在
+/// onCreate），新握手永远等不到 PID。只统计**存活 pid** 的登记。
+pub fn foreign_web_login_blockers() -> anyhow::Result<Vec<String>> {
+    foreign_web_login_blockers_with_budget(std::time::Duration::from_secs(4))
+}
+
+/// 同上，但整体受**截止预算**约束（R31-07/R33-07）：每条的锁等待按剩余时间
+/// 截断，预算耗尽时未判定的条目保留在清单里并计入返回值（调用方按可重试
+/// 处理）。清单读取失败**显式传播**（R33-10）：吞掉会变「没有外来阻塞」，
+/// 启动入口会放行本不该放行的窗口。
+pub fn foreign_web_login_blockers_with_budget(
+    budget: std::time::Duration,
+) -> anyhow::Result<Vec<String>> {
+    foreign_web_login_blockers_with_deadline(std::time::Instant::now() + budget)
+}
+
+/// 整体受**绝对截止**约束（R33-07）：排队/迟启动的阻塞任务统一按调用方入口
+/// 的截止判定，不再各自重新计时。
+pub fn foreign_web_login_blockers_with_deadline(
+    deadline: std::time::Instant,
+) -> anyhow::Result<Vec<String>> {
+    #[cfg(target_os = "android")]
+    {
+        // 清单克隆受**入口**截止约束（R37-08）：每次尝试前与取得后复查；
+        // 过期/损坏返回可重试错误（绝不静默当「没有外来阻塞」）。
+        let pending: Vec<String> = loop {
+            if deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
+                return Err(anyhow::anyhow!("登录窗口状态清单不可用，请稍后重试"));
+            }
+            match foreign_pending().try_lock() {
+                Ok(guard) => {
+                    if deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .is_zero()
+                    {
+                        return Err(anyhow::anyhow!("登录窗口状态清单不可用，请稍后重试"));
+                    }
+                    break guard.clone();
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(anyhow::anyhow!("登录窗口状态清单不可用，请稍后重试"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5).min(remaining));
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(anyhow::anyhow!("登录窗口状态清单不可用，请稍后重试"));
+                }
+            }
+        };
+        let mut blocked = Vec::new();
+        for session in pending {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                blocked.push(session);
+                continue;
+            }
+            if judge_foreign_session_with_deadline(&session, deadline) {
+                blocked.push(session);
+            } else {
+                // 消费登记同样传播取锁失败（R34-09）：吞掉会变「没有外来阻
+                // 塞」，命令可能在截止前放行。拿到锁后按同一截止复查，过期
+                // 不消费（计入阻塞，可重试）。
+                // 消费登记同样受截止约束（R36-07）：try 轮询。
+                let mut guard = loop {
+                    match foreign_pending().try_lock() {
+                        Ok(guard) => break guard,
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            let remaining =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            if remaining.is_zero() {
+                                return Err(anyhow::anyhow!("登录窗口状态清单不可用，请稍后重试"));
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5).min(remaining));
+                        }
+                        Err(std::sync::TryLockError::Poisoned(_)) => {
+                            return Err(anyhow::anyhow!("登录窗口状态清单不可用，请稍后重试"));
+                        }
+                    }
+                };
+                if deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .is_zero()
+                {
+                    blocked.push(session);
+                    continue;
+                }
+                guard.retain(|item| item != &session);
+            }
+        }
+        Ok(blocked)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = deadline;
+        Ok(Vec::new())
+    }
+}
+
+/// 会话是否仍有资格保存结果（取消后为 false）。
+pub fn session_still_active(session: &str) -> bool {
+    web_login_active()
+        .lock()
+        .map(|guard| guard.contains(session))
+        .unwrap_or(false)
+}
+
+/// 通知原生窗口关闭（取消/撤销时）。
+#[cfg(target_os = "android")]
+pub fn cancel_web_login_window(session: &str) {
+    if let Some(vm) = jni_bridge::JAVA_VM.get() {
+        if let Ok(mut env) = vm.attach_current_thread() {
+            if let Ok(class) = jni_bridge::native_bridge_class(&mut env) {
+                if let Ok(j_session) = env.new_string(session) {
+                    let _ = env.call_static_method(
+                        class,
+                        "cancelWebLogin",
+                        "(Ljava/lang/String;)V",
+                        &[jni::objects::JValue::Object(&jni::objects::JObject::from(
+                            j_session,
+                        ))],
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 启动阶段的放弃守卫（R23-02）：提前注册的会话在任一失败 `?` 上都要撤销，
+/// 不能把「未领取」的登记留给别人清理。
+#[cfg(target_os = "android")]
+struct LoginStartGuard<'a> {
+    session: &'a str,
+    armed: bool,
+}
+
+#[cfg(target_os = "android")]
+impl Drop for LoginStartGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            abandon_web_login_session(self.session);
+        }
+    }
+}
+
+/// 启动 `:weblogin` 独立进程登录窗口；返回 session id。
+#[cfg(target_os = "android")]
+pub fn start_web_login(
+    vendor: &str,
+    url: &str,
+    complete_js: &str,
+    extract_js: &str,
+    cookies: &[&str],
+    cookie_urls: &[&str],
+    cookies_all: bool,
+) -> anyhow::Result<String> {
+    use jni::objects::{JObject, JValue};
+    let session = format!(
+        "wl-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    );
+    // 登记与握手必须先于 startActivity（R23-02/R24-01）：先装放弃守卫再准备，
+    // 任一后续失败都会撤销登记并清掉握手产物；准备失败时**不拉起** Activity。
+    let mut start_guard = LoginStartGuard {
+        session: &session,
+        armed: true,
+    };
+    register_web_login_session(&session)?;
+    let vm = jni_bridge::JAVA_VM
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("JavaVM 尚未初始化"))?;
+    let mut env = vm
+        .attach_current_thread()
+        .context("附加登录线程到 JavaVM 失败")?;
+    let class = jni_bridge::native_bridge_class(&mut env)
+        .map_err(|error| anyhow!("获取 NativeBridge 类失败: {error}"))?;
+    let j_session = env.new_string(&session)?;
+    let j_vendor = env.new_string(vendor)?;
+    let j_url = env.new_string(url)?;
+    let j_complete = env.new_string(complete_js)?;
+    let j_extract = env.new_string(extract_js)?;
+    // 只有 LoginSpec 声明的 cookie 名允许回传（A07）。
+    let j_cookies = env.new_string(cookies.join(","))?;
+    // 逐端点 cookie URL：Activity 只读这些端点会携带的 cookie（A07）。
+    let j_cookie_urls = env.new_string(cookie_urls.join(","))?;
+    // Cookie 型厂商：Activity 不按名单过滤（capture 该端点全部 cookie）。
+    let j_cookies_all = env.new_string(if cookies_all { "1" } else { "" })?;
+    let value = env
+        .call_static_method(
+            class,
+            "startWebLogin",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            &[
+                JValue::Object(&JObject::from(j_session)),
+                JValue::Object(&JObject::from(j_vendor)),
+                JValue::Object(&JObject::from(j_url)),
+                JValue::Object(&JObject::from(j_complete)),
+                JValue::Object(&JObject::from(j_extract)),
+                JValue::Object(&JObject::from(j_cookies)),
+                JValue::Object(&JObject::from(j_cookie_urls)),
+                JValue::Object(&JObject::from(j_cookies_all)),
+            ],
+        )
+        .map_err(|error| {
+            let _ = env.exception_clear();
+            anyhow!("调用 startWebLogin 失败: {error}")
+        })?;
+    let object = value.l()?;
+    let text = jni_bridge::jstring_to_string(&mut env, object)?;
+    if text.starts_with("ok") {
+        start_guard.armed = false;
+        drop(start_guard);
+        Ok(session)
+    } else {
+        Err(anyhow!("启动登录窗口失败: {text}"))
+    }
+}
+
+/// 启动 `:weblogin` 独立进程的 Z.ai 运行时验证窗口；返回 session id。
+#[cfg(target_os = "android")]
+pub fn start_web_captcha(prompt_id: &str, page: &str) -> anyhow::Result<String> {
+    use jni::objects::{JObject, JValue};
+    let session = format!(
+        "cap-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    );
+    // 同登录：登记/握手先于 startActivity（R23-02/R24-01）。
+    let mut start_guard = LoginStartGuard {
+        session: &session,
+        armed: true,
+    };
+    register_web_login_session(&session)?;
+    let vm = jni_bridge::JAVA_VM
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("JavaVM 尚未初始化"))?;
+    let mut env = vm
+        .attach_current_thread()
+        .context("附加验证线程到 JavaVM 失败")?;
+    let class = jni_bridge::native_bridge_class(&mut env)
+        .map_err(|error| anyhow!("获取 NativeBridge 类失败: {error}"))?;
+    let j_session = env.new_string(&session)?;
+    let j_prompt = env.new_string(prompt_id)?;
+    let j_page = env.new_string(page)?;
+    let value = env
+        .call_static_method(
+            class,
+            "startWebCaptcha",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            &[
+                JValue::Object(&JObject::from(j_session)),
+                JValue::Object(&JObject::from(j_prompt)),
+                JValue::Object(&JObject::from(j_page)),
+            ],
+        )
+        .map_err(|error| {
+            let _ = env.exception_clear();
+            anyhow!("调用 startWebCaptcha 失败: {error}")
+        })?;
+    let object = value.l()?;
+    let text = jni_bridge::jstring_to_string(&mut env, object)?;
+    if text.starts_with("ok") {
+        start_guard.armed = false;
+        drop(start_guard);
+        Ok(session)
+    } else {
+        Err(anyhow!("启动验证窗口失败: {text}"))
+    }
+}
+
+/// Android Keystore 支持的凭据加密（`CredentialCipher` 实现，注入 rclaw-llm）。
+#[cfg(target_os = "android")]
+pub struct KeystoreCipher;
+
+#[cfg(target_os = "android")]
+impl rclaw_llm::web::store::CredentialCipher for KeystoreCipher {
+    fn encrypt(&self, plaintext: &[u8]) -> rclaw_llm::Result<Vec<u8>> {
+        let text = std::str::from_utf8(plaintext)
+            .map_err(|_| rclaw_llm::LlmError::Config("凭据不是 UTF-8".to_string()))?;
+        let encoded = jni_bridge::secure_encrypt(text)
+            .map_err(|error| rclaw_llm::LlmError::Config(format!("Keystore 加密失败: {error}")))?;
+        if encoded.is_empty() {
+            return Err(rclaw_llm::LlmError::Config(
+                "Keystore 加密失败（密钥不可用）".to_string(),
+            ));
+        }
+        Ok(encoded.into_bytes())
+    }
+
+    fn decrypt(&self, ciphertext: &[u8]) -> rclaw_llm::Result<Vec<u8>> {
+        let text = std::str::from_utf8(ciphertext)
+            .map_err(|_| rclaw_llm::LlmError::Config("凭据密文损坏".to_string()))?;
+        let plain = jni_bridge::secure_decrypt(text)
+            .map_err(|error| rclaw_llm::LlmError::Config(format!("Keystore 解密失败: {error}")))?;
+        if plain.is_empty() {
+            return Err(rclaw_llm::LlmError::Config(
+                "凭据无法解密（密钥已失效，请重新登录）".to_string(),
+            ));
+        }
+        Ok(plain.into_bytes())
+    }
+}
+
+/// 在 nativeInit/nativeStart 早期调用：让 `platform_store` 用 Keystore 落盘。
+#[cfg(target_os = "android")]
+pub fn install_web_credential_cipher() {
+    // 装配时做一次加解密往返探测：Keystore 不可用（密钥损坏/设备策略）时不注入，
+    // 让 platform_store 报 unavailable，UI 在登录前就知道不可用（§21.3）。
+    use rclaw_llm::web::store::CredentialCipher as _;
+    let cipher = KeystoreCipher;
+    let Ok(encrypted) = cipher.encrypt(b"rclaw-probe") else {
+        return;
+    };
+    match cipher.decrypt(&encrypted) {
+        Ok(plain) if plain == b"rclaw-probe" => {
+            rclaw_llm::web::store::install_platform_cipher(std::sync::Arc::new(cipher));
+        }
+        _ => {}
+    }
+}
+
 pub fn record_host_context(files_dir: PathBuf, config_json: String) {
     *HOST_CONTEXT
         .get_or_init(|| Mutex::new(None))
@@ -914,13 +2997,42 @@ pub fn resolve_android_config(launch: AndroidConfig) -> Result<ResolvedAndroidCo
     // 根（未显式改 base_dir）且旧树存在、新树缺失时整体搬移（会话/审批表/
     // bot 定义/uploads），否则升级后老数据"消失"。显式配置指向旧路径的
     // 用户不受影响。
-    if base_dir == default_base && legacy_base.is_dir() && !default_base.exists() {
-        if let Err(error) = std::fs::rename(&legacy_base, &default_base) {
-            tracing::warn!(
-                error = %error,
-                "旧工作区目录迁移失败（保留原位，配置可显式指向）"
-            );
+    if base_dir == default_base && legacy_base.is_dir() && default_base_known_only(&default_base) {
+        // R17/R18 的安装见证曾提前把 agent/ 建出来（甚至只留下一个见证文件）：
+        // 确认没有库/会话等用户状态后清掉空壳，再整体搬旧树（R19 P1-03）。
+        if default_base.exists() {
+            // 只有半写/损坏的见证（例如 .tmp 未完成）不能把默认根当空壳：继续
+            // 启动会在旧树旁初始化第二套状态（R22 P1-03），fail closed。真正的
+            // 空目录没有需要举证的暂存内容，可安全移除后搬移（R23 P1-03）。
+            if !default_base_has_valid_witness(&default_base)
+                && !default_base_is_empty(&default_base)
+            {
+                anyhow::bail!(
+                    "默认数据根只有未完成的安装见证（{}）；为避免与旧工作区并存两套 \
+                     状态，已阻止启动。请确认该目录内容后重试",
+                    default_base.display()
+                );
+            }
+            // 只删**已核实的安装见证文件**，再 remove_dir 确认已空（R20 P1-03）：
+            // 用户自己的同名目录/文件不能跟着 remove_dir_all 一起被删掉。
+            // 清空失败 = 不能安全搬移：阻止启动，避免在默认根初始化第二套状态
+            //（R21 P1-03）。
+            clear_default_base_shell(&default_base).map_err(|error| {
+                anyhow::anyhow!(
+                    "默认数据根只含安装见证但仍无法清空（{error}）；为避免初始化第二套 \
+                     状态，已阻止启动。请确认 {} 的内容后重试",
+                    default_base.display()
+                )
+            })?;
         }
+        std::fs::rename(&legacy_base, &default_base).map_err(|error| {
+            anyhow::anyhow!(
+                "旧工作区目录迁移失败（{error}）；已阻止在默认根初始化新状态。请确认 \
+                 {} 与 {} 后重试，或显式配置 agent.base_dir",
+                legacy_base.display(),
+                default_base.display()
+            )
+        })?;
     }
 
     let default_logs = base_dir.join("logs");
@@ -987,6 +3099,9 @@ pub fn resolve_android_config(launch: AndroidConfig) -> Result<ResolvedAndroidCo
         log_boot("未收到内置 skill 版本号，按旧语义等待 marker（可能与解包并发）");
     }
 
+    // C2 首迁：把 launch JSON 里的 PackageManager 事实写进进程私有环境变量，
+    // 供 rclaw-cli 的首迁门禁核对（R19 P1-03）。缺失时清掉，避免沿用旧值。
+    publish_launch_apk_install_facts(&launch);
     Ok(ResolvedAndroidConfig {
         files_dir,
         workspace_dir,
@@ -997,6 +3112,38 @@ pub fn resolve_android_config(launch: AndroidConfig) -> Result<ResolvedAndroidCo
         approved_skill_scripts: launch.approved_skill_scripts,
         config,
     })
+}
+
+/// 发布 APK 安装代际（C2 §8.15）：只设本进程私有环境变量，来源是 Java 启动
+/// JSON（PackageManager），不是用户可写文件。
+fn publish_launch_apk_install_facts(launch: &AndroidConfig) {
+    let pairs = [
+        (
+            "RCLAW_APK_FACTS_VERSION",
+            launch.apk_facts_version.map(|value| value.to_string()),
+        ),
+        ("RCLAW_APK_PACKAGE", launch.apk_package.clone()),
+        ("RCLAW_APK_FILES_DIR", launch.apk_files_dir.clone()),
+        ("RCLAW_APK_SOURCE_DIR", launch.apk_source_dir.clone()),
+        (
+            "RCLAW_APK_INSTALL_LAST_UPDATE_MS",
+            launch
+                .apk_last_update_time_ms
+                .map(|value| value.to_string()),
+        ),
+        (
+            "RCLAW_APK_INSTALL_FIRST_INSTALL_MS",
+            launch
+                .apk_first_install_time_ms
+                .map(|value| value.to_string()),
+        ),
+    ];
+    for (key, value) in pairs {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
 }
 
 fn validate_skill_configs(configs: &HashMap<String, String>) -> Result<()> {
@@ -1651,7 +3798,7 @@ pub mod jni_bridge {
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
 
-    static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
+    pub(super) static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
     static PYTHON_BRIDGE: OnceLock<Mutex<Option<GlobalRef>>> = OnceLock::new();
     /// NativeBridge 类的全局引用：attached 原生线程上 FindClass 走系统类加载器，
     /// 找不到应用类（真机 FATAL：ClassNotFoundException → 进程被杀）。类引用
@@ -2341,10 +4488,75 @@ pub mod jni_bridge {
     // ------------------------------------------------------------------
 
     /// JObject(JString) → Rust String（get_string 的借用期只在本函数内结束）。
-    fn jstring_to_string(env: &mut JNIEnv, object: JObject) -> Result<String> {
+    pub(super) fn jstring_to_string(env: &mut JNIEnv, object: JObject) -> Result<String> {
         let string = JString::from(object);
         let java_str = env.get_string(&string)?;
         Ok(java_str.into())
+    }
+
+    /// 单参数 String→String 的静态调用（SecureStore 加密/解密）。
+    fn call_static_string1(name: &str, arg: &str) -> Result<String> {
+        let vm = JAVA_VM.get().ok_or_else(|| anyhow!("JavaVM 尚未初始化"))?;
+        let mut env = vm
+            .attach_current_thread()
+            .with_context(|| format!("附加 {name} 线程到 JavaVM 失败"))?;
+        let class =
+            native_bridge_class(&mut env).map_err(|e| anyhow!("获取 NativeBridge 类失败: {e}"))?;
+        let jarg = env.new_string(arg)?;
+        let value = env
+            .call_static_method(
+                class,
+                name,
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&JObject::from(jarg))],
+            )
+            .map_err(|error| {
+                let _ = env.exception_clear();
+                anyhow!("调用 NativeBridge.{name} 失败: {error}")
+            })?;
+        let object = value
+            .l()
+            .with_context(|| format!("NativeBridge.{name} 返回值转换失败"))?;
+        jstring_to_string(&mut env, object)
+    }
+
+    pub(super) fn secure_encrypt(plain: &str) -> Result<String> {
+        call_static_string1("secureEncrypt", plain)
+    }
+
+    pub(super) fn secure_decrypt(data: &str) -> Result<String> {
+        call_static_string1("secureDecrypt", data)
+    }
+
+    /// 严格解密（R28-08）：Java 侧解密失败返回 null（经 JNI 为 None）；
+    /// 调用本身失败（JNI/类不可达）仍是 Err——结果文件领取据此区分
+    /// 「确认无效」与「暂时不可用」。
+    pub(super) fn secure_decrypt_strict(data: &str) -> Result<Option<String>> {
+        let vm = JAVA_VM.get().ok_or_else(|| anyhow!("JavaVM 尚未初始化"))?;
+        let mut env = vm
+            .attach_current_thread()
+            .context("附加 secureDecryptStrict 线程到 JavaVM 失败")?;
+        let class =
+            native_bridge_class(&mut env).map_err(|e| anyhow!("获取 NativeBridge 类失败: {e}"))?;
+        let jarg = env.new_string(data)?;
+        let value = env
+            .call_static_method(
+                class,
+                "secureDecryptStrict",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&JObject::from(jarg))],
+            )
+            .map_err(|error| {
+                let _ = env.exception_clear();
+                anyhow!("调用 NativeBridge.secureDecryptStrict 失败: {error}")
+            })?;
+        let object = value
+            .l()
+            .with_context(|| "NativeBridge.secureDecryptStrict 返回值转换失败")?;
+        if object.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(jstring_to_string(&mut env, object)?))
     }
 
     fn call_static_string(name: &str, sig: &str, args: &[JValue]) -> Result<String> {
@@ -3062,4 +5274,112 @@ file_name = "agent.log"
             serde_json::from_str(r#"{"files_dir":"/data","bundled_skills_version":"42"}"#).unwrap();
         assert_eq!(launch.bundled_skills_version.as_deref(), Some("42"));
     }
+}
+
+/// 默认数据根是否可被旧树整体替换：不存在，或只含 R17/R18 遗留的安装见证
+/// （没有 state.sqlite、没有会话/记忆/技能等用户状态）。两棵有效树时不动。
+/// 安装见证的严格形态：本程序只写这四个字段（`deny_unknown_fields` 拒绝用户
+/// 追加内容的自制同名 JSON，R21 P1-03）。
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApkInstallWitness {
+    last_update_time_ms: i64,
+    first_install_time_ms: i64,
+    source_dir: String,
+    package: String,
+}
+
+/// 见证文件是否可证实为本程序的安装记录（普通文件 + 小文件 + 四字段自洽）。
+fn apk_install_witness_ok(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(witness) = serde_json::from_str::<ApkInstallWitness>(&raw) else {
+        return false;
+    };
+    witness.package == "ai.rclaw.app"
+        && witness.last_update_time_ms > 0
+        && witness.first_install_time_ms > 0
+        && witness.last_update_time_ms >= witness.first_install_time_ms
+        && !witness.source_dir.is_empty()
+        && witness.source_dir.contains("ai.rclaw.app")
+}
+
+/// 默认根是否只含**已知的安装见证文件名**（普通文件；不校验内容）。
+///
+/// 内容校验拆到 [`default_base_has_valid_witness`]：只有半写 `.tmp` 时不能让
+/// 调用方误以为「不可搬移 = 用户内容」而继续初始化第二套状态（R22 P1-03）。
+fn default_base_known_only(path: &std::path::Path) -> bool {
+    if !path.exists() {
+        return true;
+    }
+    if path.join("state.sqlite").exists() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        // 符号链接不做跟随/删除判断：保留原状（fail closed）。
+        if !file_type.is_file() {
+            return false;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name != "state.apk_install.json" && name != "state.apk_install.json.tmp" {
+            return false;
+        }
+        // 名称已是已知见证名；内容在 default_base_has_valid_witness 统一校验。
+    }
+    true
+}
+
+/// 默认根里是否有**可证实的最终安装见证**（`state.apk_install.json`）。
+///
+/// 只有 `.tmp`（半写/未替换）或内容不合法时返回 false：调用方必须 fail closed，
+/// 不能继续在默认根装配（R22 P1-03）。
+fn default_base_has_valid_witness(path: &std::path::Path) -> bool {
+    apk_install_witness_ok(&path.join("state.apk_install.json"))
+}
+
+/// 默认根是否是真正空目录（无任何条目）。
+fn default_base_is_empty(path: &std::path::Path) -> bool {
+    std::fs::read_dir(path)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(false)
+}
+
+/// 清掉已验证的安装见证空壳：只删已知见证名（最终见证要求内容可证实，`.tmp`
+/// 允许半写），再 `remove_dir` 确认已空。
+fn clear_default_base_shell(path: &std::path::Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !entry.file_type()?.is_file() {
+            return Err(std::io::Error::other("默认根包含非普通文件"));
+        }
+        if name == "state.apk_install.json" {
+            if !apk_install_witness_ok(&entry.path()) {
+                return Err(std::io::Error::other("最终安装见证内容不可证实"));
+            }
+        } else if name != "state.apk_install.json.tmp" {
+            return Err(std::io::Error::other("默认根包含未知内容"));
+        }
+        std::fs::remove_file(entry.path())?;
+    }
+    // remove_dir 只在目录确已为空时成功；失败 = 期间出现新内容 → 保留原状。
+    std::fs::remove_dir(path)
 }

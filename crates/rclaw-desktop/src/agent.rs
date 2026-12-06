@@ -232,6 +232,8 @@ async fn start_agent_inner(app: &tauri::AppHandle, home: PathBuf) -> Result<(), 
     let web_search_for_state = core.web_search_control.clone();
     // 斜杠命令注册表克隆给状态层（思考强度选择器与 /llmodel 共用同一把锁）。
     let slash_for_state = core.slash.clone();
+    // 网页模型事件转发（目录更新/凭据变化）。
+    install_web_event_sink(app, &slash_for_state);
     let agent = AgentLoop::new(
         core.provider.clone(),
         core.review_provider.clone(),
@@ -313,7 +315,426 @@ async fn start_agent_inner(app: &tauri::AppHandle, home: PathBuf) -> Result<(), 
         .write()
         .expect("AppState.agent 锁未被毒化") = Some(running);
     tracing::info!("RClaw 桌面版 agent 已就绪");
+    // 总线已就绪：把启动前落库但未投递的发送按原 send_id 重投（A02）。
+    replay_recovered_pending(app).await;
     Ok(())
+}
+
+/// 重投可用的最小载荷：正文从数据库行取回、附件取自同一行。
+struct RecoveredPayload {
+    chat_id: String,
+    send_id: String,
+    text: String,
+    attachments: Vec<rclaw_core::ContentBlock>,
+    /// 从持久票面合法厂商 + canonical 生成的提交路由标签（`web:<vendor>:<model>`）。
+    /// 没有它，replayed 消息在运行时会被 A1 的「不可升级」守卫误拒（R15 P0-01）。
+    route_tag: String,
+}
+
+/// 桌面与 APK **共用**的重投校验（A02）：只放行「跨重启见证全部吻合」的票据。
+///
+/// 校验项（任一失败即返回拒绝原因，调用方按 `send_id` 收尾）：
+/// 1. 桌面通道；
+/// 2. 账号指纹非空且等于当前账号；
+/// 3. 附件摘要等于消息行重算值（`None` = 旧票，拒绝）；
+/// 4. 正文摘要等于消息行重算值（`None` = 旧票，拒绝）；
+/// 5. 凭据发布身份等于当前凭据（轮换/换号即拒绝）；
+/// 6. 正文或附件至少其一非空。
+fn validate_recovered_pending(
+    session: &rclaw_store::SessionStore,
+    web: Option<&std::sync::Arc<rclaw_runtime::web_models::WebModels>>,
+    item: &rclaw_store::web_store::RecoveredPendingTurn,
+) -> Result<RecoveredPayload, String> {
+    if item.channel != CHANNEL_DESKTOP {
+        return Err("非桌面通道票据".to_string());
+    }
+    let Some(vendor) =
+        rclaw_llm::web::catalog::parse_canonical(&item.model_id).map(|(vendor, _)| vendor)
+    else {
+        return Err("模型 id 无法解析".to_string());
+    };
+    // 账号指纹：非空且等于当前账号。
+    let live_fingerprint = web.as_ref().and_then(|web| web.account_fingerprint(vendor));
+    if item.account_fingerprint.is_empty()
+        || live_fingerprint.as_deref() != Some(item.account_fingerprint.as_str())
+    {
+        return Err("账号身份无法证明".to_string());
+    }
+    // 凭据发布身份：当前凭据的确定性哈希（轮换/换号即不同）。
+    let live_publish_id = web
+        .as_ref()
+        .and_then(|web| web.credential_snapshot(vendor))
+        .map(|(credential, _)| {
+            rclaw_runtime::web_models::credential_publish_id(vendor, &credential)
+        });
+    if item.credential_publish_id.is_none()
+        || live_publish_id.as_deref() != item.credential_publish_id.as_deref()
+    {
+        return Err("登录凭据已轮换或身份未知".to_string());
+    }
+    let message = session
+        .message_by_id(&item.channel, &item.chat_id, item.message_row_id)
+        .map_err(|error| format!("读取发送消息失败: {error}"))?
+        .ok_or_else(|| "发送消息行已不存在".to_string())?;
+    if message.role != rclaw_core::Role::User {
+        return Err("票据未绑定到用户消息".to_string());
+    }
+    // 附件 / 正文见证都要与消息行重算值一致（None = 旧票）。
+    let live_attachments = rclaw_runtime::web_models::attachments_digest(&message.content);
+    if item.attachments_digest.as_deref() != Some(live_attachments.as_str()) {
+        return Err("附件身份已变化或未记录".to_string());
+    }
+    let live_content = rclaw_runtime::web_models::content_digest(&message);
+    if item.content_digest.as_deref() != Some(live_content.as_str()) {
+        return Err("正文身份已变化或未记录".to_string());
+    }
+    let text: String = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            rclaw_core::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let attachments: Vec<rclaw_core::ContentBlock> = message
+        .content
+        .iter()
+        .filter(|block| matches!(block, rclaw_core::ContentBlock::AttachmentRef { .. }))
+        .cloned()
+        .collect();
+    if text.trim().is_empty() && attachments.is_empty() {
+        return Err("发送内容为空".to_string());
+    }
+    // C2（设计 v20 §4.2；R2 P1-05，R8 P1-02）：Ordinary 可直接重投；`/goal Set`
+    // 只有在**同票执行结果**可验证时才允许恢复（目标值与旧票正文一致、带版本
+    // 令牌），恢复后仍走原有 claim CAS。本地控制命令不需要票；`/compact` 走来源
+    // 准入；带参 `/workflow` 在 Web 上禁止；正文含配对码的旧票一律拒绝。
+    let class = rclaw_runtime::turn::classify_command(&text);
+    if !matches!(
+        class,
+        rclaw_runtime::turn::CommandClass::Ordinary | rclaw_runtime::turn::CommandClass::StartsTurn
+    ) {
+        return Err("控制命令票据不重投".to_string());
+    }
+    if class == rclaw_runtime::turn::CommandClass::StartsTurn {
+        let Some(objective) = rclaw_runtime::turn::goal_set_objective(&text) else {
+            return Err("控制命令票据不重投".to_string());
+        };
+        if objective.is_empty() {
+            return Err("同票目标为空".to_string());
+        }
+        let stored = session
+            .journal()
+            .kv_get(&format!("web_goal_result/{}", item.send_id))
+            .map_err(|error| format!("读取同票执行结果失败: {error}"))?
+            .ok_or_else(|| "同票执行结果缺失".to_string())?;
+        if stored.get("objective").and_then(serde_json::Value::as_str) != Some(objective.as_str()) {
+            return Err("同票执行结果与旧票正文不一致".to_string());
+        }
+        if stored
+            .get("created_at")
+            .and_then(serde_json::Value::as_i64)
+            .is_none()
+        {
+            return Err("同票执行结果缺少版本令牌".to_string());
+        }
+    }
+    if rclaw_store::redact::contains_pairing_code_in_chat_text(&text) {
+        return Err("旧票正文含配对码".to_string());
+    }
+    // 附件名同样按专用规则检查（R16–R19 P0）：正文干净但名称带码的旧票不能重投。
+    for block in &attachments {
+        if let rclaw_core::ContentBlock::AttachmentRef { name, .. } = block {
+            if rclaw_store::redact::contains_pairing_code_in_filename(name) {
+                return Err("旧票附件名含配对码".to_string());
+            }
+        }
+    }
+    Ok(RecoveredPayload {
+        chat_id: item.chat_id.clone(),
+        send_id: item.send_id.clone(),
+        text,
+        attachments,
+        route_tag: format!("web:{}:{}", vendor.id(), item.model_id),
+    })
+}
+
+fn reject_recovered(
+    session: &rclaw_store::SessionStore,
+    item: &rclaw_store::web_store::RecoveredPendingTurn,
+    reason: &str,
+) {
+    tracing::warn!(
+        chat_id = %item.chat_id,
+        send_id = %item.send_id,
+        %reason,
+        "启动重投：按拒绝收尾"
+    );
+    // 会话绑定的 pending-only CAS：重投候选还没领取，不能凭 send_id 改到别的
+    // 会话或已被他人 claimed 的票（R3 P1-04）。
+    if let Err(error) =
+        session.reject_pending_turn_if_pending_in(&item.send_id, &item.channel, &item.chat_id)
+    {
+        tracing::warn!(
+            chat_id = %item.chat_id,
+            send_id = %item.send_id,
+            %error,
+            "启动重投：票据收口失败"
+        );
+    }
+}
+/// APK 启动重投：三态握手（§8.16）。
+///
+/// - 当前代就绪 → 校验并背压投递；
+/// - GUI 预期存在但未就绪 → 保留候选轮询等待（Activity 重建/页面加载中）；
+/// - GUI 预期消失（真正无头/平台关闭）→ 按会话 CAS 拒绝。
+///
+/// 拿到总线容量后、入队前复核当前代次；运行时的领取前/首次 provider 前还会再复核。
+#[cfg(all(target_os = "android", feature = "apk-host"))]
+fn dispatch_recovered_web_sends(
+    session: rclaw_store::SessionStore,
+    slash: std::sync::Arc<rclaw_runtime::SlashRegistry>,
+    inbound: tokio::sync::mpsc::Sender<rclaw_core::BusMessage>,
+    items: Vec<rclaw_store::web_store::RecoveredPendingTurn>,
+) {
+    tauri::async_runtime::spawn(async move {
+        // 单票期限：等待/背压都不能超过票龄上限（否则过期票会一直挂在等待里）。
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum WaitOutcome {
+            Ready(u64),
+            Closed,
+            Expired,
+        }
+        async fn wait_for_entry(deadline: i64) -> WaitOutcome {
+            loop {
+                match crate::c2_entry::entry_admission() {
+                    crate::c2_entry::HostAdmission::Ready(generation) => {
+                        return WaitOutcome::Ready(generation)
+                    }
+                    crate::c2_entry::HostAdmission::Waiting => {
+                        if chrono::Utc::now().timestamp() >= deadline {
+                            return WaitOutcome::Expired;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                    crate::c2_entry::HostAdmission::Closed => return WaitOutcome::Closed,
+                }
+            }
+        }
+        let web = slash.web_models();
+        for item in items {
+            // 每票独立期限：**逐票**等准入，最老一张过期不再连坐整批
+            //（R18 P1-02）。
+            let deadline = item.created_at + 15 * 60;
+            let mut admit_generation = match wait_for_entry(deadline).await {
+                WaitOutcome::Ready(generation) => generation,
+                WaitOutcome::Closed => {
+                    reject_recovered(&session, &item, "免费网页入口未开放");
+                    continue;
+                }
+                WaitOutcome::Expired => {
+                    reject_recovered(&session, &item, "票据已过期");
+                    continue;
+                }
+            };
+            if chrono::Utc::now().timestamp() >= deadline {
+                reject_recovered(&session, &item, "票据已过期");
+                continue;
+            }
+            let payload = match validate_recovered_pending(&session, web.as_ref(), &item) {
+                Ok(payload) => payload,
+                Err(reason) => {
+                    reject_recovered(&session, &item, &reason);
+                    continue;
+                }
+            };
+            // 每次投递尝试都重建消息：等待容量期间换代导致 permit 作废时重试。
+            loop {
+                tracing::info!(
+                    chat_id = %item.chat_id,
+                    send_id = %item.send_id,
+                    "APK 重投启动前的未完成发送"
+                );
+                let msg = rclaw_core::BusMessage::new(
+                    CHANNEL_DESKTOP.to_string(),
+                    payload.chat_id.clone(),
+                    payload.text.clone(),
+                )
+                .with_web_send_id(Some(payload.send_id.clone()))
+                .with_attachment_refs(payload.attachments.clone())
+                .with_route_tag(Some(payload.route_tag.clone()))
+                .with_replayed(true)
+                .with_entry_generation(Some(admit_generation));
+                // 容量预约也受本票期限约束：拿不到容量不能无限挂着（R18 P1-02）。
+                let remaining = (deadline - chrono::Utc::now().timestamp()).max(0) as u64;
+                if remaining == 0 {
+                    reject_recovered(&session, &item, "票据已过期");
+                    break;
+                }
+                let permit = match tokio::time::timeout(
+                    std::time::Duration::from_secs(remaining),
+                    inbound.reserve(),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => {
+                        tracing::warn!(send_id = %item.send_id, "APK 重投：总线已关闭，按拒绝收尾");
+                        reject_recovered(&session, &item, "总线已关闭");
+                        break;
+                    }
+                    Err(_) => {
+                        reject_recovered(&session, &item, "票据已过期");
+                        break;
+                    }
+                };
+                // 背压等待期间可能超过票龄（R17 P1-02）：拿到 permit 后必须复核。
+                if chrono::Utc::now().timestamp() >= deadline {
+                    drop(permit);
+                    reject_recovered(&session, &item, "票据已过期");
+                    break;
+                }
+                // 背压等待期间可能销毁/重建 Activity 或关闭入口：必须仍是**准入时的
+                // 同一代**才入队；换代后重新准入（新代需要重新走等待）。
+                match crate::c2_entry::entry_admission() {
+                    crate::c2_entry::HostAdmission::Ready(current)
+                        if current == admit_generation =>
+                    {
+                        permit.send(msg);
+                        break;
+                    }
+                    crate::c2_entry::HostAdmission::Ready(_)
+                    | crate::c2_entry::HostAdmission::Waiting => {
+                        drop(permit);
+                        match wait_for_entry(deadline).await {
+                            WaitOutcome::Ready(generation) => {
+                                admit_generation = generation;
+                                continue;
+                            }
+                            WaitOutcome::Closed => {
+                                reject_recovered(&session, &item, "免费网页入口已关闭");
+                                break;
+                            }
+                            WaitOutcome::Expired => {
+                                reject_recovered(&session, &item, "票据已过期");
+                                break;
+                            }
+                        }
+                    }
+                    crate::c2_entry::HostAdmission::Closed => {
+                        drop(permit);
+                        reject_recovered(&session, &item, "免费网页入口已关闭");
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// 启动重投：只处理桌面通道、且用户消息行仍可读的票据；其余按 `send_id` 拒绝。
+///
+/// 重投仍走原领取 CAS 与运行时门禁（账号/选择/授权/附件都会重新复核），
+/// 因此过期或换号的票据会在运行时被拒绝，不会发出错误内容。
+/// 只在桌面宿主使用；APK 宿主在 `assemble_apk_agent` 里走三态握手投递。
+#[cfg(not(all(target_os = "android", feature = "apk-host")))]
+async fn replay_recovered_pending(app: &tauri::AppHandle) {
+    let candidates = rclaw_cli::bootstrap::take_recovered_pending();
+    if candidates.is_empty() {
+        return;
+    }
+    let Some(session) = app.state::<AppState>().session() else {
+        return;
+    };
+    // C2：阶段/平台关闭、debug 或宿主未就绪时绝不把旧票投给 runtime；按 send_id
+    // 收口，避免无入口时外发。Windows 建窗后还要等内嵌前端文档握手（`Waiting`）：
+    // 期间**保留候选**，最多等 120 秒；永久关闭才 CAS 拒绝。准入必须给出**当前
+    // 代次**，随消息传给 runtime 复核。
+    let mut entry_generation: Option<u64> = None;
+    for _ in 0..600 {
+        match crate::c2_entry::entry_admission() {
+            crate::c2_entry::HostAdmission::Ready(generation) => {
+                entry_generation = Some(generation);
+                break;
+            }
+            crate::c2_entry::HostAdmission::Waiting => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            crate::c2_entry::HostAdmission::Closed => break,
+        }
+    }
+    let Some(entry_generation) = entry_generation else {
+        for item in &candidates {
+            reject_recovered(&session, item, "免费网页入口未开放");
+        }
+        return;
+    };
+    let web = app
+        .state::<AppState>()
+        .slash()
+        .and_then(|slash| slash.web_models());
+    for item in candidates {
+        // 共享校验入口（A02）：桌面与 APK 用同一组跨重启见证。
+        let payload = match validate_recovered_pending(&session, web.as_ref(), &item) {
+            Ok(payload) => payload,
+            Err(reason) => {
+                reject_recovered(&session, &item, &reason);
+                continue;
+            }
+        };
+        if chrono::Utc::now().timestamp() - item.created_at > 15 * 60 {
+            reject_recovered(&session, &item, "票据已过期");
+            continue;
+        }
+        tracing::info!(chat_id = %item.chat_id, send_id = %item.send_id, "重投启动前的未完成发送");
+        // 重投带 replayed 标记：运行时跳过进程本地的代际/版本比较，改核持久化见证；
+        // 提交身份不传旧进程的数字（此前误把消息行 ID 当会话记录 ID 传下去）。
+        // 容量预约之后、入队之前再复核票龄与宿主代次（R17 P1-02）：等待总线容量
+        // 的这段时间里入口可能已经换代/关闭。
+        let replay_deadline = item.created_at + 15 * 60;
+        let replay_generation = entry_generation;
+        let replay_commit: Box<dyn FnOnce() -> Result<(), String> + Send> = Box::new(move || {
+            if chrono::Utc::now().timestamp() >= replay_deadline {
+                return Err("票据已过期".to_string());
+            }
+            match crate::c2_entry::entry_admission() {
+                crate::c2_entry::HostAdmission::Ready(current) if current == replay_generation => {
+                    Ok(())
+                }
+                _ => Err("免费网页入口已变化，重投已取消".to_string()),
+            }
+        });
+        if send_with_web_send_id(
+            app,
+            payload.chat_id,
+            payload.text,
+            Some(payload.send_id.clone()),
+            payload.attachments,
+            Some(payload.route_tag.clone()),
+            None,
+            None,
+            Some(replay_commit),
+            None,
+            true,
+            false,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                crate::c2_entry::global_entry_supported(),
+            )),
+            Some(entry_generation),
+            Some(replay_deadline),
+        )
+        .await
+        .is_err()
+        {
+            // 投递失败 = 未被 runtime 领取：会话绑定的 pending-only 收口。
+            let _ = session.reject_pending_turn_if_pending_in(
+                &item.send_id,
+                &item.channel,
+                &item.chat_id,
+            );
+        }
+    }
 }
 
 /// outbound 总线消费端：把每条回复 / 状态消息推给 Webview。工具调用事件的控制消息
@@ -353,6 +774,23 @@ fn install_permission_hook(app: tauri::AppHandle) {
     if !rclaw_tools::access::set_path_confirm_hook(hook) {
         tracing::debug!("工具权限确认钩子已注册过，跳过");
     }
+}
+
+/// 网页模型运行时事件 → 前端 `web-event`（目录更新/凭据变化，r1-P2）。
+/// 选择器据此在登录/目录刷新完成时即时重读列表，不再等窗口重聚焦。
+fn install_web_event_sink(
+    app: &tauri::AppHandle,
+    slash: &std::sync::Arc<rclaw_runtime::SlashRegistry>,
+) {
+    let Some(web) = slash.web_models() else {
+        return;
+    };
+    let handle = app.clone();
+    web.install_event_sink(Arc::new(move |event| {
+        if let Err(error) = handle.emit("web-event", &event) {
+            tracing::debug!(%error, "web-event 转发失败");
+        }
+    }));
 }
 
 static COMMAND_CONFIRM_WAITERS: OnceLock<
@@ -439,6 +877,60 @@ fn install_command_confirm_hook(app: tauri::AppHandle) {
 
 /// 向 inbound 总线投递一条用户消息 / 斜杠命令（chat_id 决定所属会话）。
 pub async fn send(app: &tauri::AppHandle, chat_id: String, content: String) -> Result<(), String> {
+    send_with_web_send_id(
+        app,
+        chat_id,
+        content,
+        None,
+        Vec::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        None,
+        None,
+    )
+    .await
+}
+
+/// 入队一条桌面消息；`web_send_id` 绑定**在提交闸门内**落库的 Web 发送票据
+/// （付费消息为 None），`attachment_refs` 是已落为不可变副本的结构化附件。
+///
+/// 提交顺序（A01）：先可取消地预约总线容量，再在 `commit` 里做「提交点推进 +
+/// 身份复核 + 持久签票」，全部成功后**同步**入队（中间没有 await）。因此：
+/// - 用户「停止」要么在预约期间/提交点之前赢（不写票、不投递），要么输给入队；
+/// - `pending_turns` 里一张 `pending` 票据必然对应「已拿到容量且已过提交点」的发送，
+///   不存在「先落库、后才发现投不出去」的中间态，也就不需要事后补写拒绝。
+///
+/// 「提交被取消」的错误标识：调用方据此把它当作用户停止而不是投递故障（A01）。
+pub const CANCELLED_SEND: &str = "发送已取消（消息未发送）";
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_with_web_send_id(
+    app: &tauri::AppHandle,
+    chat_id: String,
+    content: String,
+    web_send_id: Option<String>,
+    attachment_refs: Vec<rclaw_core::ContentBlock>,
+    route_tag: Option<String>,
+    submit_revision: Option<u64>,
+    submit_record: Option<i64>,
+    commit: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
+    cancel_wait: Option<tokio_util::sync::CancellationToken>,
+    replayed: bool,
+    submit_record_absent: bool,
+    // 提交时 C2 入口门禁是否成立（§4.3 CompactAdmission 的 entry_ok 事实）。
+    // 由提交闭包在**实际提交边界**写入（R16 P1-04），消费方在入队前读取。
+    entry_ok: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // 重投的宿主准入代次（§8.16）；普通发送为 None。
+    entry_generation: Option<u64>,
+    // 重投的票龄截止（Unix 秒）；容量预约也受它约束，普通发送为 None。
+    reserve_deadline: Option<i64>,
+) -> Result<(), String> {
     if !is_valid_chat_id(&chat_id) {
         return Err(format!("非法会话 id: {chat_id}"));
     }
@@ -446,17 +938,60 @@ pub async fn send(app: &tauri::AppHandle, chat_id: String, content: String) -> R
         .state::<AppState>()
         .inbound()
         .map_err(|e| format!("send: {e}"))?;
-    let mut msg = BusMessage::new(CHANNEL_DESKTOP.to_string(), chat_id.clone(), content);
-    // 完全访问模式：工具沙箱对桌面通道消息放开（任意路径免确认）。
-    if read_permission_mode(&app.state::<AppState>().home) == PERMISSION_MODE_FULL {
-        msg = msg.with_tool_access(ToolAccess::Unrestricted);
-    }
+    // 消息在提交闭包之后构造：entry_ok 取提交边界上的事实（R16 P1-04）。
+    let unrestricted = read_permission_mode(&app.state::<AppState>().home) == PERMISSION_MODE_FULL;
     // 安卓前台通知的忙碌 / 完成状态不在这里登记：运行时在真正启动 turn 时经
     // `TurnObserver`（android_status::TurnStatusObserver）权威上报，斜杠命令 /
     // 插队补充消息天然不会被误计为新 turn。
-    if let Err(e) = sender.send(msg).await {
-        return Err(format!("投递消息失败: {e}"));
+    // 先预约容量再入队：队满时在这里等待，而不是「已经决定投递、却在 send 上阻塞」
+    // 留下无法回退的中间态（A01）。
+    let reserve = async {
+        match cancel_wait.as_ref().map(|token| token.cancelled()) {
+            Some(cancelled) => tokio::select! {
+                biased;
+                _ = cancelled => Err(CANCELLED_SEND.to_string()),
+                permit = sender.reserve() => permit.map_err(|e| format!("投递消息失败: {e}")),
+            },
+            None => sender
+                .reserve()
+                .await
+                .map_err(|e| format!("投递消息失败: {e}")),
+        }
+    };
+    // 重投的容量预约受票龄截止约束（R18 P1-02）：拿不到容量不能无限挂着，
+    // 超时按「票据已过期」收口（调用方据此做 pending-only CAS）。
+    let permit = match reserve_deadline {
+        Some(deadline) => {
+            let remaining = (deadline - chrono::Utc::now().timestamp()).max(0) as u64;
+            if remaining == 0 {
+                return Err("票据已过期".to_string());
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(remaining), reserve).await {
+                Ok(result) => result?,
+                Err(_) => return Err("票据已过期".to_string()),
+            }
+        }
+        None => reserve.await?,
+    };
+    // 预约成功后才进入提交闸门：`commit` 内完成「提交点推进 + 身份复核 + 持久签票」，
+    // 返回 Err 则丢弃许可、不投递（此时没有任何持久票据）。成功后同步入队——
+    // 中间没有 await，用户的「停止」要么在提交点之前赢，要么输给这次入队（A01）。
+    if let Some(commit) = commit {
+        commit()?;
     }
+    let mut msg = BusMessage::new(CHANNEL_DESKTOP.to_string(), chat_id, content)
+        .with_web_send_id(web_send_id)
+        .with_route_tag(route_tag)
+        .with_submit_identity(submit_revision, submit_record)
+        .with_submit_record_absent(submit_record_absent)
+        .with_attachment_refs(attachment_refs)
+        .with_replayed(replayed)
+        .with_entry_ok(entry_ok.load(std::sync::atomic::Ordering::SeqCst))
+        .with_entry_generation(entry_generation);
+    if unrestricted {
+        msg = msg.with_tool_access(ToolAccess::Unrestricted);
+    }
+    permit.send(msg);
     Ok(())
 }
 
@@ -822,16 +1357,24 @@ async fn start_agent_inner(app: &tauri::AppHandle, _home: PathBuf) -> Result<(),
     let pending_outbound = match slot.as_mut() {
         Some(runtime) => runtime.pending_outbound.take(),
         None => {
-            // GUI 可能早于服务装配：启动 JSON 只是 nativeInit 的最小上下文，
-            // toml 由 resolve_android_config 从 filesDir/rclaw.toml 回读。
-            let launch =
-                rclaw_android::AndroidConfig::minimal(&context.files_dir.to_string_lossy());
+            // GUI 可能早于服务装配：nativeInit 已保存本次全量启动 JSON
+            //（含 PackageManager 安装事实，R20/R21 P1-03），优先原样使用；只有
+            // 旧宿主（最小 JSON / files_dir 不一致）才回退到 minimal + 回读 toml。
+            let launch = serde_json::from_str::<rclaw_android::AndroidConfig>(&context.config_json)
+                .ok()
+                .filter(|launch| {
+                    std::path::Path::new(launch.files_dir.trim()) == context.files_dir.as_path()
+                })
+                .unwrap_or_else(|| {
+                    rclaw_android::AndroidConfig::minimal(&context.files_dir.to_string_lossy())
+                });
             let config_json = serde_json::to_string(&launch).map_err(|e| e.to_string())?;
             let (running, _gui_attached) = match assemble_apk_agent(&config_json, Some(app)).await {
                 Ok(result) => result,
                 Err(error) => {
                     #[cfg(all(target_os = "android", feature = "apk-host"))]
                     crate::android_boot_log(&format!("GUI 装配失败: {error}"));
+                    crate::c2_entry::mark_gui_assembly_failed();
                     return Err(error);
                 }
             };
@@ -849,11 +1392,16 @@ async fn start_agent_inner(app: &tauri::AppHandle, _home: PathBuf) -> Result<(),
     if let Some(rx) = pending_outbound {
         tauri::async_runtime::spawn(outbound_bridge(app.clone(), rx));
     }
+    // 网页模型事件转发（r2-P2）：无头服务先装配时 assemble_apk_agent 收到的是
+    // None（当时无窗口可转发），GUI 接管共享 runtime 在这里补装。
+    install_web_event_sink(app, &runtime.agent.slash);
     crate::tool_events::attach_app();
     *app.state::<AppState>()
         .agent
         .write()
         .expect("AppState.agent 锁未被毒化") = Some(clone_running_agent(&runtime.agent));
+    // C2 宿主握手第三项：GUI 已采用共享 runtime（此前 WebView 回调/建窗两项可能已先到）。
+    crate::c2_entry::host_gui_adopted();
     tracing::info!("APK agent 已就绪（GUI 采用共享运行时）");
     Ok(())
 }
@@ -1072,6 +1620,14 @@ pub(crate) async fn assemble_apk_agent(
     let web_search_for_state = core.web_search_control.clone();
     // 斜杠命令注册表克隆给状态层（思考强度选择器与 /llmodel 共用同一把锁）。
     let slash_for_state = core.slash.clone();
+    // 网页模型事件转发（r1-P2）：APK 路径同样接 `web-event`；无窗口上下文
+    // （后台服务装配）时没有可转发对象，跳过。
+    if let Some(app) = app {
+        install_web_event_sink(app, &slash_for_state);
+    }
+    let session_for_replay = core.session.clone();
+    let slash_for_replay = core.slash.clone();
+    let inbound_for_replay = inbound_tx.clone();
     let agent = AgentLoop::new(
         core.provider.clone(),
         core.review_provider.clone(),
@@ -1089,6 +1645,22 @@ pub(crate) async fn assemble_apk_agent(
     );
     let session_lifecycle = agent.session_lifecycle();
     let fork_handle = agent.fork_handle();
+    // APK 与桌面共用同一重投校验入口（A02）。启动重投分三态（§8.16）：
+    // - 入口/宿主已就绪 → 立即校验并投递；
+    // - GUI 正在握手（Activity 代次已登记但页面/建窗/采用未齐）→ **保留候选**
+    //   等待当前代就绪，不按 CAS 拒绝；
+    // - 真正无头/平台或阶段关闭 → 按会话 CAS 拒绝。
+    // 投递使用背压 reserve（R18-06），拿到容量后、入队前复核当前代次。
+    let recovered = rclaw_cli::bootstrap::take_recovered_pending();
+    if !recovered.is_empty() {
+        dispatch_recovered_web_sends(
+            session_for_replay.clone(),
+            slash_for_replay.clone(),
+            inbound_for_replay.clone(),
+            recovered,
+        );
+    }
+
     // 前台通知状态机接运行时的 turn 生命周期（begun / terminal / ended）：用户 turn、
     // cron、workflow 唤醒、bot 交接、/compact 都由 TurnManager 在权威点上报——不再
     // 依赖 GUI send 预置忙碌、cron 投递钩子或 outbound 文本分类。完成提醒对全部通道

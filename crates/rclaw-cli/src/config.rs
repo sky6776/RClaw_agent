@@ -59,6 +59,25 @@ pub struct Config {
     /// 空间的密钥不在这里，存于 `<rclaw.toml 所在目录>/sync/secrets.json`。
     #[serde(default)]
     pub sync: rclaw_sync::SyncConfig,
+    /// `[web_models]` 段：免费网页模型总开关（设计稿 §12 回滚开关）。
+    /// 缺省 enabled=true；写 false 后模型选择器不展示免费分组，已保存的 web 会话
+    /// 选择加载时明确报错（不静默回落付费）。
+    #[serde(default)]
+    pub web_models: WebModelsSection,
+}
+
+/// `[web_models]`：免费网页模型开关。
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebModelsSection {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for WebModelsSection {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

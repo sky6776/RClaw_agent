@@ -79,3 +79,13 @@ docs/multi-device-sync.md
 
 # UI 侧栏/设置改造方案（本地方案文档，不入库）
 docs/ui-sidebar-settings-redesign.md
+
+# 免费网页模型接入设计（含厂商私有协议/凭据获取细节，本地方案文档，不入库）
+docs/free-web-models-design.md
+agent/HEARTBEAT.md
+agent/config/USER.md
+agent/logs/
+agent/memory/MEMORY.md
+agent/cron.json
+agent/skills/
+docs/free-web-models-c2-design.md

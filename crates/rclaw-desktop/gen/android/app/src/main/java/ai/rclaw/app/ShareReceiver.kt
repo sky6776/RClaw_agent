@@ -48,12 +48,32 @@ object ShareReceiver {
             else -> return
         }
 
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: ""
+        // C2：独立分享文本先于本批暂存与写收件箱检查（R4 P0-03）；命中整批丢弃，
+        // 不把任何明文写进 uploads/ 或 share_inbox/。
+        if (text.isNotBlank() && pairingCodeInText(context, text)) {
+            AppConfig.trace(context, "share-text-pairing-code-blocked")
+            return
+        }
+
         val saved = ArrayList<String>()
         val dir = File(context.getFilesDir(), "agent/uploads")
         dir.mkdirs()
         for (uri in streams) {
             try {
-                val target = File(dir, "${System.currentTimeMillis()}-${sanitize(displayName(context, uri))}")
+                // C2：落盘前按配对码规则检查原始名与最终叶名（Rust 同一实现；
+                // 库不可用时 fail-closed，不把可能带密钥的文件写进工作区）。
+                val display = displayName(context, uri)
+                if (pairingCodeInFilename(context, display)) {
+                    AppConfig.trace(context, "share-file-pairing-code-blocked")
+                    continue
+                }
+                val leaf = "${System.currentTimeMillis()}-${sanitize(display)}"
+                if (pairingCodeInFilename(context, leaf)) {
+                    AppConfig.trace(context, "share-file-pairing-code-blocked")
+                    continue
+                }
+                val target = File(dir, leaf)
                 var oversized = false
                 var copied = 0L
                 context.contentResolver.openInputStream(uri)?.use { input ->
@@ -84,8 +104,6 @@ object ShareReceiver {
                 AppConfig.trace(context, "share-file-error ${e.javaClass.simpleName}: ${e.message}")
             }
         }
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: ""
-
         if (saved.isEmpty() && text.isBlank()) return
         writePending(context, saved, text)
         AppConfig.trace(context, "share-received files=${saved.size} hasText=${text.isNotBlank()}")
@@ -112,6 +130,21 @@ object ShareReceiver {
         } catch (e: Exception) {
             AppConfig.trace(context, "share-pending-write-error ${e.message}")
         }
+    }
+
+    /** Rust 侧同一实现的配对码检查；JNI 不可用时按命中处理（fail-closed）。 */
+    private fun pairingCodeInText(context: Context, text: String): Boolean = try {
+        NativeBridge.containsPairingCode(text)
+    } catch (t: Throwable) {
+        AppConfig.trace(context, "share-pairing-code-check-failed ${t.javaClass.simpleName}")
+        true
+    }
+
+    private fun pairingCodeInFilename(context: Context, name: String): Boolean = try {
+        NativeBridge.containsPairingCodeInFilename(name)
+    } catch (t: Throwable) {
+        AppConfig.trace(context, "share-pairing-code-check-failed ${t.javaClass.simpleName}")
+        true
     }
 
     private fun displayName(context: Context, uri: Uri): String {

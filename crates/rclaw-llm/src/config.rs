@@ -218,6 +218,31 @@ pub struct ProviderConfig {
     pub max_tool_calls: usize,
 }
 
+impl ProviderConfig {
+    /// 冻结的路由身份（不含密钥）：名字/模型/协议/方言/base URL 的稳定摘要。
+    /// 同名同模型但换了端点的配置必须得到不同键（§15.1/§16.1）。
+    pub fn route_key(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let material = format!(
+            "{}\n{}\n{:?}\n{:?}\n{}",
+            self.name, self.default_model, self.protocol, self.dialect, self.base_url
+        );
+        let digest = Sha256::digest(material.as_bytes());
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        hex.chars().take(16).collect()
+    }
+
+    /// 付费路由的完整标签（与桌面提交的 route_tag 同算法）。
+    pub fn paid_route_tag(&self) -> String {
+        format!(
+            "paid:{}:{}:{}",
+            self.name,
+            self.default_model,
+            self.route_key()
+        )
+    }
+}
+
 /// 构造前的最终配置预检：保存/热切换前就拒绝「启动时也会拒绝」的配置。
 ///
 /// 校验对象必须是**最终**生效值（profile 覆盖之后），否则会出现「保存成功、

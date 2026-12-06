@@ -55,6 +55,9 @@ pub enum MessageSource {
     /// 若目标 turn 正在进行则延迟为下一轮（不插话）；不触发自进化评审与 curator。
     /// 仅由 [`BusMessage::new_agent`]（BotRouter）构造，外部通道无法伪造。
     Agent,
+    /// 宿主发往某会话的内部控制帧（当前只有 `/cancel`）：只由 BotRouter 的
+    /// `cancel_chat` 构造；路由层不把它当正文，也不回执。
+    Control,
 }
 
 /// 工具文件沙箱权限——决定 read/write/edit/list/grep/shell 是否被限制在 agent 目录内。
@@ -123,12 +126,41 @@ pub struct BusMessage {
     /// 与 `source` 同为私有字段：仅可信通道层通过 [`BusMessage::with_tool_access`] 设置；
     /// 用户消息恒为 `Sandboxed`，除非通道层根据配置（如 napcat `max_from`）显式提升。
     tool_access: ToolAccess,
+    /// 桌面发送的结构化附件引用（不可变副本）；非桌面/无附件为空。
+    attachment_refs: Vec<crate::model::ContentBlock>,
+    /// 桌面 Web 发送票据 id（`pending_turns.send_id`）。普通消息与内部消息为 None。
+    ///
+    /// 私有字段 + 构造：只有桌面发送入口能在落库/入队时绑定票据，正文无法伪造。
+    web_send_id: Option<String>,
+    /// 提交时的路由快照（"web"/"paid"）；运行时不按实时路由改投。
+    route_tag: Option<String>,
+    /// 提交时的会话选择版本（付费路由的身份之一，R7）。
+    submit_revision: Option<u64>,
+    /// 提交时的会话记录主键（会话被删除/重建后该值变化，R7）。
+    submit_record: Option<i64>,
+    /// 提交时要求「会话还不存在」（首条消息）：与 `submit_record=None`（未提供身份）
+    /// 是两种不同语义，写入时必须区分（R7/B8）。
+    submit_record_absent: bool,
+    /// 启动重投消息：运行时跳过进程本地的代际/选择版本比较（重启后数字必然不同），
+    /// 改核持久化见证（账号指纹 / 正文摘要 / 凭据发布身份）（A02）。
+    replayed: bool,
     /// 中间过程消息标志：工具调用轮的 text / reasoning 流等「turn 未结束」的可见输出。
     ///
     /// 通道据此区分最终回复与过程输出——例如桌面端只在收到【非 intermediate】的
     /// 普通消息时解除会话忙碌态；工具轮之间的过程文本不会误判为 turn 收尾。
     /// 私有字段 + [`BusMessage::with_intermediate`] 构造，默认 false。
     intermediate: bool,
+    /// 必须可靠交付的中间态回执（R6 P2-02）：UI 侧仍按中间态处理（不结算忙碌态），
+    /// 但分发器不得把它当作可丢的进度增量（route 队列满时进滞留车道而不是
+    /// dead-letter）。私有字段 + [`BusMessage::with_must_deliver`]，默认 false。
+    must_deliver: bool,
+    /// 提交时 C2 入口门禁是否成立（桌面 GUI 的受守卫 IPC 提交为 true，CLI/无头为
+    /// false）。`/compact` 的 CompactAdmission 用它决定「含 Web 来源会话能否外部
+    /// 摘要」：`has_web_origin=1` 时仅 `entry_ok && !from_replay` 允许（§4.3）。
+    entry_ok: bool,
+    /// 启动重投的宿主代次 token（§8.16）：投递时准入的那一代。领取与首次外发前
+    /// 必须仍是同一代；跨过已完成的换代不能用两个 true 放行。
+    entry_generation: Option<u64>,
 }
 
 impl BusMessage {
@@ -152,8 +184,41 @@ impl BusMessage {
             agent_chain: Vec::new(),
             handoff_id: None,
             tool_access: ToolAccess::Sandboxed,
+            attachment_refs: Vec::new(),
+            web_send_id: None,
+            route_tag: None,
+            submit_revision: None,
+            submit_record: None,
+            submit_record_absent: false,
+            replayed: false,
             intermediate: false,
+            must_deliver: false,
+            entry_ok: false,
+            entry_generation: None,
         }
+    }
+
+    /// 构造内部控制帧（`source = Control`）：仅宿主的取消路径使用。
+    pub fn new_control(
+        channel: impl Into<String>,
+        chat_id: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        let mut msg = BusMessage::new(channel, chat_id, content);
+        msg.source = MessageSource::Control;
+        msg
+    }
+
+    /// 携带交接身份的取消控制帧：只取消这一次已派发的交接，不波及会话里的下一轮。
+    pub fn new_control_handoff(
+        channel: impl Into<String>,
+        chat_id: impl Into<String>,
+        content: impl Into<String>,
+        handoff_id: u64,
+    ) -> Self {
+        let mut msg = Self::new_control(channel, chat_id, content);
+        msg.handoff_id = Some(handoff_id);
+        msg
     }
 
     /// 构造【cron 调度器】定时任务消息（`source = Cron`）。
@@ -177,7 +242,17 @@ impl BusMessage {
             agent_chain: Vec::new(),
             handoff_id: None,
             tool_access: ToolAccess::Sandboxed,
+            attachment_refs: Vec::new(),
+            web_send_id: None,
+            route_tag: None,
+            submit_revision: None,
+            submit_record: None,
+            submit_record_absent: false,
+            replayed: false,
             intermediate: false,
+            must_deliver: false,
+            entry_ok: false,
+            entry_generation: None,
         }
     }
 
@@ -204,7 +279,17 @@ impl BusMessage {
             agent_chain: Vec::new(),
             handoff_id: None,
             tool_access: ToolAccess::Sandboxed,
+            attachment_refs: Vec::new(),
+            web_send_id: None,
+            route_tag: None,
+            submit_revision: None,
+            submit_record: None,
+            submit_record_absent: false,
+            replayed: false,
             intermediate: false,
+            must_deliver: false,
+            entry_ok: false,
+            entry_generation: None,
         }
     }
 
@@ -228,7 +313,17 @@ impl BusMessage {
             agent_chain: Vec::new(),
             handoff_id: None,
             tool_access: ToolAccess::Sandboxed,
+            attachment_refs: Vec::new(),
+            web_send_id: None,
+            route_tag: None,
+            submit_revision: None,
+            submit_record: None,
+            submit_record_absent: false,
+            replayed: false,
             intermediate: false,
+            must_deliver: false,
+            entry_ok: false,
+            entry_generation: None,
         }
     }
 
@@ -257,7 +352,17 @@ impl BusMessage {
             agent_chain,
             handoff_id: Some(handoff_id),
             tool_access: ToolAccess::Sandboxed,
+            attachment_refs: Vec::new(),
+            web_send_id: None,
+            route_tag: None,
+            submit_revision: None,
+            submit_record: None,
+            submit_record_absent: false,
+            replayed: false,
             intermediate: false,
+            must_deliver: false,
+            entry_ok: false,
+            entry_generation: None,
         }
     }
 
@@ -281,7 +386,17 @@ impl BusMessage {
             agent_chain: Vec::new(),
             handoff_id: None,
             tool_access: ToolAccess::Sandboxed,
+            attachment_refs: Vec::new(),
+            web_send_id: None,
+            route_tag: None,
+            submit_revision: None,
+            submit_record: None,
+            submit_record_absent: false,
+            replayed: false,
             intermediate: false,
+            must_deliver: false,
+            entry_ok: false,
+            entry_generation: None,
         }
     }
 
@@ -367,6 +482,72 @@ impl BusMessage {
     }
 
     /// 标记为中间过程消息（工具轮 text / reasoning 流等 turn 未结束的可见输出）。
+    /// 绑定结构化附件（仅桌面发送入口调用；内容已是不可变副本引用）。
+    pub fn with_attachment_refs(mut self, refs: Vec<crate::model::ContentBlock>) -> Self {
+        self.attachment_refs = refs;
+        self
+    }
+
+    /// 本轮携带的附件引用。
+    pub fn attachment_refs(&self) -> &[crate::model::ContentBlock] {
+        &self.attachment_refs
+    }
+
+    /// 绑定 Web 发送票据（仅桌面发送入口调用）。
+    pub fn with_web_send_id(mut self, send_id: Option<String>) -> Self {
+        self.web_send_id = send_id;
+        self
+    }
+
+    /// 本次发送的票据 id（无票据 = None）。
+    pub fn with_route_tag(mut self, tag: Option<String>) -> Self {
+        self.route_tag = tag;
+        self
+    }
+
+    pub fn route_tag(&self) -> Option<&str> {
+        self.route_tag.as_deref()
+    }
+
+    /// 绑定提交时的会话身份（选择版本 + 记录主键）：付费插队/延期入口据此核对。
+    pub fn with_submit_identity(mut self, revision: Option<u64>, record: Option<i64>) -> Self {
+        self.submit_revision = revision;
+        self.submit_record = record;
+        self
+    }
+
+    /// 首条消息：提交时要求会话**不存在**（与「未提供身份」区分，R7）。
+    pub fn with_submit_record_absent(mut self, absent: bool) -> Self {
+        self.submit_record_absent = absent;
+        self
+    }
+
+    /// 标记为启动重投（A02）。
+    pub fn with_replayed(mut self, replayed: bool) -> Self {
+        self.replayed = replayed;
+        self
+    }
+
+    pub fn submit_revision(&self) -> Option<u64> {
+        self.submit_revision
+    }
+
+    pub fn submit_record(&self) -> Option<i64> {
+        self.submit_record
+    }
+
+    pub fn submit_record_absent(&self) -> bool {
+        self.submit_record_absent
+    }
+
+    pub fn replayed(&self) -> bool {
+        self.replayed
+    }
+
+    pub fn web_send_id(&self) -> Option<&str> {
+        self.web_send_id.as_deref()
+    }
+
     pub fn with_intermediate(mut self) -> Self {
         self.intermediate = true;
         self
@@ -375,6 +556,37 @@ impl BusMessage {
     /// 是否中间过程消息（false = turn 的最终回复 / 收尾确认）。
     pub fn is_intermediate(&self) -> bool {
         self.intermediate
+    }
+
+    /// 标记「中间态但必须可靠交付」（R6 P2-02）：分发器按最终回复处理投递，
+    /// UI 仍按中间态处理（不结算忙碌态）。
+    pub fn with_must_deliver(mut self) -> Self {
+        self.must_deliver = true;
+        self
+    }
+
+    /// 是否要求可靠交付（不可按进度增量丢弃）。
+    pub fn must_deliver(&self) -> bool {
+        self.must_deliver
+    }
+
+    /// 提交时 C2 入口门禁是否成立（桌面受守卫 IPC 的提交才为 true）。
+    pub fn with_entry_ok(mut self, ok: bool) -> Self {
+        self.entry_ok = ok;
+        self
+    }
+
+    pub fn entry_ok(&self) -> bool {
+        self.entry_ok
+    }
+
+    pub fn with_entry_generation(mut self, generation: Option<u64>) -> Self {
+        self.entry_generation = generation;
+        self
+    }
+
+    pub fn entry_generation(&self) -> Option<u64> {
+        self.entry_generation
     }
 
     /// 是否为 cron 任务消息（仅 [`MessageSource::Cron`] 为真）。

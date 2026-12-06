@@ -14,7 +14,7 @@
 # apk-host 绝不进 default——否则 Termux 构建直接拉 tauri（D7，v1.7 review #3）。
 default = []
 # APK 宿主：tauri/android 表可选依赖 + rclaw-android(rlib) + jni。
-apk-host = ["dep:tauri", "dep:rclaw-android", "dep:jni"]
+apk-host = ["dep:tauri", "dep:rclaw-android", "dep:jni", "dep:wry", "dep:tauri-runtime"]
 [lib]
 name = "rclaw_desktop"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -28,22 +28,47 @@ rust-version.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.build-dependencies]
 tauri-build = { version = "2", features = [] }
+# C2 构建期门：用与 tauri-build 相同的解析器读出「生效配置」再断言。
+# c2_guard.rs 由 build.rs include! 引入，两侧共用同一份 CSP/配置事实。
+tauri-utils = "2"
+url = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { workspace = true }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+# custom-protocol 只在发布构建显式开启（`--features tauri/custom-protocol`）：
+# 设计 v20 §5.1——构建 feature 切换并入阶段 0。debug 保持默认（dev 口径），
+# 入口仍被 `cfg!(debug_assertions)` 关闭。
 tauri = { version = "2", features = ["tray-icon"] }
+tauri-utils = "2"
+url = "2"
 
 # APK 宿主（可选）：tauri 无托盘 feature；jni 供 android_host 导出符号。
 # （rclaw-channels 原在此表按 apk-host 可选；wxbot 联系人查询命令需要在所有
 # 目标直接引用它，而 rclaw-cli 本就无条件依赖同一 crate——移入 [dependencies] 零新增编译量。）
 [target.'cfg(target_os = "android")'.dependencies]
-tauri = { version = "2", features = [], optional = true }
+# custom-protocol：APK 宿主按发布口径编译（is_dev=false）；debug 构建入口仍被
+# debug_assertions 关闭。
+tauri = { version = "2", features = ["custom-protocol"], optional = true }
+tauri-utils = "2"
+url = "2"
 rclaw-android = { path = "../rclaw-android", optional = true }
 jni = { version = "0.21", optional = true }
+# wry 的 Android MainPipe 屏障（wry::prelude::dispatch，R17 P0-01）：
+# 与 tauri-runtime-wry 同版本，依赖统一不新增编译单元。
+wry = { version = "0.55", optional = true }
+# 运行时错误分类（is_visible 的「接收端消失」= 运行时无该 id）：与 tauri 同一
+# 依赖树，仅 apk-host 构建启用。
+tauri-runtime = { version = "2", optional = true }
 
 # build script 在 APK 构建（--features apk-host）时也要跑 tauri-build 生成
 # tauri context / mobile cfg；Termux 构建会多编译一个宿主工具，不影响 -e normal 依赖图。
 [target.'cfg(target_os = "android")'.build-dependencies]
 tauri-build = { version = "2", features = [] }
+tauri-utils = "2"
+url = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { workspace = true }
 # 进程内存读取（状态面板）：仅在 Windows 路径用到；版本对齐依赖树已有条目，不引新包。
 # 中间三个 feature 是状态条复制路径的 Win32 剪贴板 API（CF_UNICODETEXT 直写，
 # 规避 clip.exe 按控制台代码页解码导致非 ASCII 路径乱码）；Win32_Storage_FileSystem

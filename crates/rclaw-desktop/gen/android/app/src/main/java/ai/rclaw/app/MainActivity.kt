@@ -18,6 +18,20 @@ class MainActivity : TauriActivity() {
     // 服务负责安装内置 skill、组装启动配置并 nativeStart（含无头共享运行时）。
     NativeBridge.setContext(application)
     NativeBridge.init(filesDir)
+    // C2 §8.15 首迁见证：必须在任何装配（GUI setup / 服务 nativeStart）之前落盘，
+    // 门禁只在首次迁移时读它（R17 P1-09）。
+    AppConfig.recordApkInstallIdentity(this)
+    // C2 §5.2：APK 本体 debuggable 事实；入口门禁要求已确认非 debuggable。
+    NativeBridge.registerApkDebuggable(
+      (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+    // C2 宿主代次（设计 §4.2/§8.21）：必须在拉起服务与 super.onCreate（tauri setup）
+    // 之前登记，服务/装配才能区分「GUI 正在握手」与「真正无头」。
+    // 配置重建（旋转/字体变化）才允许复用已有 Rust 主窗；普通打开/重开一律
+    // 重建（R28/R29 P0：新实例的 isChangingConfigurations 恒为 false）。
+    // R30 P0：AndroidX 的 onRetainNonConfigurationInstance 是 final，必须走
+    // 开放的 onRetainCustomNonConfigurationInstance 并用同一 token 识别。
+    val configRebuild = lastCustomNonConfigurationInstance === CONFIG_REBUILD_TOKEN
+    hostGeneration = NativeBridge.beginHostActivity(configRebuild)
     // 版本握手：GUI 装配（tauri setup 的 start_agent）可能早于服务的解包完成，
     // Rust 侧需要期望版本才能区分「旧 marker（覆盖安装）」与「解包完成」——
     // 必须在拉起服务与 super.onCreate（tauri setup）之前推送。
@@ -41,6 +55,9 @@ class MainActivity : TauriActivity() {
         this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
     }
     super.onCreate(savedInstanceState)
+    // C2 同进程重开：super.onCreate 返回时 Tao/wry 已登记本代 Activity；post 到主线程
+    // 队尾保证旧 Activity 的 wry 清理先执行，再让 Rust 提交唯一建窗函数。
+    android.os.Handler(mainLooper).post { NativeBridge.hostActivityReady(hostGeneration) }
   }
 
   /** 返回键接管：后注册 = dispatcher 先调用，wry 内建的 canGoBack/goBack 回调
@@ -49,6 +66,8 @@ class MainActivity : TauriActivity() {
    *  → 呼出侧边栏 → 退出应用；前端未装载（向导/启动期）时按系统默认退出。 */
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
+    // C2：登记本代 WebView 的 JNI 身份；Rust 的页面完成回调只认同一实例。
+    NativeBridge.hostWebViewCreated(hostGeneration, webView)
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
         webView.evaluateJavascript(
@@ -87,7 +106,14 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private companion object {
+    /** 配置重建一次性标记（只在内存中传递，不跨进程）。 */
+    val CONFIG_REBUILD_TOKEN = Any()
+  }
+
   private var pendingOpenBrowser = false
+  /** C2 宿主代次（onCreate 登记，onDestroy 撤销；0 = 未登记）。 */
+  private var hostGeneration: Long = 0L
 
   /** 相机/录音权限结果：交给 CaptureBridge（录音授权后自动开录）。 */
   override fun onRequestPermissionsResult(
@@ -117,8 +143,17 @@ class MainActivity : TauriActivity() {
     super.onPause()
   }
 
+  /** R29/R30 P0：AndroidX 的 onRetainNonConfigurationInstance 是 final，必须用
+   *  开放的自定义回调；只有配置重建时被系统调用，新实例据此识别复用语义。 */
+  override fun onRetainCustomNonConfigurationInstance(): Any = CONFIG_REBUILD_TOKEN
+
   override fun onDestroy() {
     AppConfig.trace(this, "activity-onDestroy isFinishing=$isFinishing")
+    // C2：只撤销自己这一代（新代先登记、旧代后销毁是配置重建的固定时序）。
+    // 与 Tao/wry 的窗口移除条件一致：非配置重建的销毁都会移除 Rust 主窗
+    //（系统回收后台 Activity 时 isFinishing 可能为 false，但 isChangingConfigurations
+    // 同样为 false），因此重开必须重建 main。
+    NativeBridge.endHostActivity(hostGeneration, !isChangingConfigurations)
     // 配置变更重建的时序是「新实例 onCreate → 旧实例 onDestroy」：无条件清空会把
     // 新实例刚登记的引用抹掉，之后拍照/录音永远拿不到 Activity。只清自己的。
     if (CaptureBridge.activity === this) {
@@ -128,5 +163,9 @@ class MainActivity : TauriActivity() {
       BrowserOverlay.activity = null
     }
     super.onDestroy()
+    // R24 P0：super.onDestroy() 返回时 wry 已把旧 Activity 的 OnDestroy 清理
+    // 消息同步入 MainPipe；上报该事实，供新代的重建屏障等待（不能靠 Tao 主线程
+    // 往返——它与 Java Looper 是不同线程）。
+    NativeBridge.hostActivityDestroyed(hostGeneration)
   }
 }

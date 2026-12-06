@@ -1,5 +1,20 @@
 use super::*;
 
+/// 前台等待的附件作用域守卫（R21-06）：Drop 即撤销子代理的附件读取。
+///
+/// 等待 future 被整体丢弃（工具批被放弃/父轮取消）时，子任务可能仍在运行；
+/// 作用域令牌随守卫 Drop 立即撤销，不依赖 raced 分支或子任务自行结束。
+struct AttachmentRevokeOnDrop {
+    runtime: AgentToolRuntime,
+    agent_id: String,
+}
+
+impl Drop for AttachmentRevokeOnDrop {
+    fn drop(&mut self) {
+        self.runtime.revoke_attachment_scope(&self.agent_id);
+    }
+}
+
 pub struct TeamCreateTool {
     runtime: AgentToolRuntime,
 }
@@ -693,12 +708,25 @@ impl Tool for ClaudeAgentTool {
             Ok(output) => output,
             Err(error) => return ToolResult::err(error),
         };
+        // 附件作用域随前台等待生命周期（R21-06）：本 future 被丢弃时也撤销。
+        let _attachment_guard = launched
+            .get("agentId")
+            .and_then(Value::as_str)
+            .map(|agent_id| AttachmentRevokeOnDrop {
+                runtime: self.runtime.clone(),
+                agent_id: agent_id.to_string(),
+            });
         let mut raced = tokio::select! {
             biased;
             result = result_rx.recv() => Some(result),
             _ = tokio::time::sleep(auto_background) => None,
         };
         if raced.is_none() {
+            // detach：撤销子代理的附件读取作用域（R20-12）——此后它不再能读
+            // 用户附件（仍逐次查原会话的持久许可）。
+            if let Some(agent_id) = launched.get("agentId").and_then(Value::as_str) {
+                self.runtime.revoke_attachment_scope(agent_id);
+            }
             // detach：先关闭接收端（此后子任务的 send 必然失败，run_background_execution
             // 据此判定「未被前台消费」并入箱 + 合批唤醒），再把关闭前恰好送达的结果
             // 捞出来——否则这条结果既被子任务视为「父已拿到」又被父丢弃，凭空消失。

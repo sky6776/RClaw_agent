@@ -24,8 +24,8 @@ pub(crate) fn apk_runtime_slot() -> &'static tokio::sync::Mutex<Option<ApkRuntim
     APK_RUNTIME.get_or_init(|| tokio::sync::Mutex::new(None))
 }
 
-use jni::objects::{JClass, JString};
-use jni::sys::{jboolean, jstring, JNI_FALSE, JNI_TRUE};
+use jni::objects::{JClass, JObject, JString};
+use jni::sys::{jboolean, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
 fn result_string(env: JNIEnv<'_>, result: anyhow::Result<()>) -> jstring {
@@ -35,15 +35,85 @@ fn result_string(env: JNIEnv<'_>, result: anyhow::Result<()>) -> jstring {
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// C2 宿主代次登记（设计 §4.2/§8.21）：Activity.onCreate 在拉起服务与 `super.onCreate`
+/// 之前调用，返回本代 token；Rust 侧就绪按代次成立，旧代销毁只撤销自己。
+#[no_mangle]
+pub extern "system" fn Java_ai_rclaw_app_NativeBridge_beginHostActivity(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    is_changing_configurations: jboolean,
+) -> jlong {
+    crate::c2_entry::host_activity_begin(is_changing_configurations == JNI_TRUE) as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ai_rclaw_app_NativeBridge_endHostActivity(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    generation: jlong,
+    finishing: jboolean,
+) {
+    crate::c2_entry::host_activity_end(generation as u64, finishing == JNI_TRUE);
+}
+
+/// 新 Activity 完成 Tao/wry 登记（`super.onCreate` 返回后由 Kotlin 主线程 post）：
+/// 普通 finish() 后的同进程重开在这里提交唯一建窗函数。
+#[no_mangle]
+pub extern "system" fn Java_ai_rclaw_app_NativeBridge_hostActivityReady(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    generation: jlong,
+) {
+    crate::c2_entry::host_activity_ready(generation as u64);
+}
+
+/// 旧 Activity 的 `super.onDestroy()` 已返回（R24 P0）：wry 的旧实例清理消息
+/// 已同步入 MainPipe，新代重建屏障可据此等待后安全建窗。
+#[no_mangle]
+pub extern "system" fn Java_ai_rclaw_app_NativeBridge_hostActivityDestroyed(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    generation: jlong,
+) {
+    crate::c2_entry::host_activity_java_destroyed(generation as u64);
+}
+
+/// 登记 APK 实际 debuggable 标志（§5.2）：Rust 的 `debug_assertions` 与 Gradle 变体
+/// 由 CI 配对，入口门禁仍以 APK 本体事实为准；未登记按关闭处理。
+#[no_mangle]
+pub extern "system" fn Java_ai_rclaw_app_NativeBridge_registerApkDebuggable(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    debuggable: jboolean,
+) {
+    crate::c2_entry::register_apk_debuggable(debuggable == JNI_TRUE);
+}
+
+/// 登记当前 Activity 创建的主 WebView（JNI 全局引用）：页面加载完成回调必须与
+/// 这个实例相同才把该代标成就绪（旧实例晚到的回调/空白首帧都不放行）。
+#[no_mangle]
+pub extern "system" fn Java_ai_rclaw_app_NativeBridge_hostWebViewCreated(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    generation: jlong,
+    webview: JObject<'_>,
+) {
+    crate::c2_entry::android_webview_created(generation as u64, &mut env, &webview);
+}
+
 #[no_mangle]
 pub extern "system" fn Java_ai_rclaw_app_NativeBridge_nativeInit(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     files_dir: JString<'_>,
+    config_json: JString<'_>,
 ) -> jstring {
     let result = (|| -> anyhow::Result<()> {
         let vm = env.get_java_vm().map_err(anyhow::Error::from)?;
         rclaw_android::set_java_vm(vm);
+        // 凭据持久化必须在 GUI 装配（tauri setup 可能早于服务 nativeStart）之前就绪；
+        // 否则 platform_store 会固定选中 unavailable/内存后端，后续再装也不替换。
+        rclaw_android::install_web_credential_cipher();
         // 本导出同样跑在 Java 线程上：这里也缓存一次 NativeBridge 类引用。界面先于前台
         // 服务起来时（nativeStart 还没被调用），原生线程上的 JNI 查询（前后台、网络是否
         // 按流量计费）才拿得到应用类。缓存失败不挡启动：nativeStart 里还会再试并报错。
@@ -57,12 +127,28 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_nativeInit(
         if dir.trim().is_empty() {
             anyhow::bail!("filesDir 不能为空");
         }
-        // 最小启动上下文：全量配置由服务的 nativeStart 稍后覆盖（见 nativeStart）。
-        let minimal = serde_json::json!({
-            "files_dir": dir.trim(),
-        })
-        .to_string();
-        rclaw_android::record_host_context(std::path::PathBuf::from(dir.trim()), minimal);
+        // 宿主边界下发的全量启动 JSON（R20 P1-03）：GUI 抢到首次装配时，
+        // 首迁见证也能看到 PackageManager 事实，而不是退回落盘见证。未提供时
+        // 仍记最小上下文（服务 nativeStart 稍后会带全量配置覆盖）。
+        let provided = if config_json.is_null() {
+            None
+        } else {
+            env.get_string(&config_json)
+                .ok()
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        let context_json = match provided {
+            Some(json) if !json.trim().is_empty() => json,
+            _ => serde_json::json!({ "files_dir": dir.trim() }).to_string(),
+        };
+        rclaw_android::record_host_context(std::path::PathBuf::from(dir.trim()), context_json);
+        // 冷启动清扫（R27-02）：nativeInit 只在宿主进程跑一次，此刻内存活动表
+        // 必然为空——上一轮宿主/隔离进程残留的 weblogin-* 产物（含密文结果）
+        // 全部失效，可安全清除。
+        // 清扫失败不阻断启动（R30-03）：启动入口会在占槽前重试并 fail-closed。
+        if let Err(error) = rclaw_android::sweep_web_login_artifacts() {
+            rclaw_android::log_boot(&format!("冷启动清扫失败（占槽前将重试）: {error}"));
+        }
         Ok(())
     })();
     result_string(env, result)
@@ -78,6 +164,8 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_nativeStart(
     let config = (|| -> anyhow::Result<()> {
         let vm = env.get_java_vm().map_err(anyhow::Error::from)?;
         rclaw_android::set_java_vm(vm);
+        // 凭据持久化必须在任何装配/登录之前就绪（Keystore AES-GCM）。
+        rclaw_android::install_web_credential_cipher();
         rclaw_android::set_python_bridge(&env, python_bridge)?;
         // 本导出跑在 Java 线程上：此刻缓存 NativeBridge 类引用，attached 原生
         // 线程（tauri 命令）后续的 JNI 调用才能拿到应用类（否则 FATAL）。
@@ -175,6 +263,126 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_nativeIsHealthy(
     }
 }
 
+/// `:weblogin` 隔离进程内构造并验证登录材料（C1）。
+///
+/// 在**隔离进程**里完成 `build_credential` + 身份校验，成功后只回传最小类型化凭据；
+/// 失败/未完成只回状态。这样未经校验的原始 script/cookie 不再越过进程边界。
+///
+/// 返回：`"not_ready"` / `"error:<msg>"` / `{"vendor":..,"fields":{..}}`（已校验）。
+#[no_mangle]
+pub extern "system" fn Java_ai_rclaw_app_NativeBridge_verifyWebLogin(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    vendor: JString<'_>,
+    origin: JString<'_>,
+    script: JString<'_>,
+    cookies: JString<'_>,
+) -> jstring {
+    let read = |env: &mut JNIEnv<'_>, value: &JString<'_>| -> Result<String, String> {
+        env.get_string(value)
+            .map(|text| text.to_string_lossy().into_owned())
+            .map_err(|error| error.to_string())
+    };
+    let outcome = (|| -> Result<String, String> {
+        let vendor_id = read(&mut env, &vendor)?;
+        let origin = read(&mut env, &origin)?;
+        let script_raw = read(&mut env, &script)?;
+        let cookies_raw = read(&mut env, &cookies)?;
+        let vendor = rclaw_llm::web::WebVendor::from_id(&vendor_id)
+            .ok_or_else(|| format!("未知厂商 {vendor_id}"))?;
+        let script: serde_json::Value =
+            serde_json::from_str(&script_raw).unwrap_or(serde_json::Value::Null);
+        // 逐端点材料（R19-07）：新协议 `{all:{…},byUrl:{url:{…}}}`；
+        // 旧格式（纯合并表）按单用途厂商处理，多用途厂商会因缺路径材料被拒绝。
+        let cookies_value: serde_json::Value =
+            serde_json::from_str(&cookies_raw).unwrap_or(serde_json::Value::Null);
+        let per_url_present = cookies_value
+            .get("byUrl")
+            .map(|value| value.is_object())
+            .unwrap_or(false);
+        let ambiguous_by_url: std::collections::BTreeMap<String, Vec<String>> = cookies_value
+            .get("ambiguousByUrl")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        let (cookies, cookies_by_url) = if per_url_present {
+            let all = cookies_value
+                .get("all")
+                .and_then(|value| {
+                    serde_json::from_value::<std::collections::BTreeMap<String, String>>(
+                        value.clone(),
+                    )
+                    .ok()
+                })
+                .unwrap_or_default();
+            let by_url = cookies_value
+                .get("byUrl")
+                .and_then(|value| {
+                    serde_json::from_value::<
+                        std::collections::BTreeMap<
+                            String,
+                            std::collections::BTreeMap<String, String>,
+                        >,
+                    >(value.clone())
+                    .ok()
+                })
+                .unwrap_or_default();
+            (all, by_url)
+        } else {
+            (
+                serde_json::from_value::<std::collections::BTreeMap<String, String>>(cookies_value)
+                    .unwrap_or_default(),
+                std::collections::BTreeMap::new(),
+            )
+        };
+        let capture = rclaw_llm::web::login::LoginCapture {
+            origin: Some(origin),
+            script,
+            cookies,
+            cookies_by_url,
+            per_url: per_url_present,
+            ambiguous_by_url,
+            authorization: None,
+        };
+        // 「材料尚未齐备」（Config: 登录尚未完成）是**暂态**：继续轮询到 deadline，
+        // 不能当成终态错误结束登录窗口；格式/永久不支持才算错误（R15-02）。
+        let mut credential = match rclaw_llm::web::login::build_credential(vendor, &capture) {
+            Ok(credential) => credential,
+            Err(rclaw_llm::LlmError::Config(message)) if message.contains("登录尚未完成") => {
+                return Ok("not_ready".to_string());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let verified = runtime
+            .block_on(rclaw_llm::web::vendors::verify_for_login(
+                &mut credential,
+                None,
+            ))
+            .map_err(|error| error.to_string())?;
+        if !verified {
+            return Ok("not_ready".to_string());
+        }
+        // 完整最小凭据：字段 + 到期元数据一起回传（R15-02）。缺到期时间会让
+        // APK 后续无法按「已知到期」走准入续期；协议带版本号，宿主只认 v1。
+        Ok(serde_json::json!({
+            "state": "ready",
+            "protocol": 1,
+            "credential": credential,
+        })
+        .to_string())
+    })();
+    let text = match outcome {
+        Ok(text) => text,
+        Err(error) => format!("error:{error}"),
+    };
+    env.new_string(text)
+        .map(|value| value.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 /// 界面进入 / 离开前台（`NativeBridge.setForeground`，由 MainActivity 的 onResume /
 /// onPause 调用）：通知多端同步引擎——后台放宽轮询且只在非计费网络下进行，回到前台立即
 /// 同步。引擎还没装配或同步没开时什么都不做；只是往引擎线程投一条消息，不阻塞界面线程。
@@ -215,6 +423,18 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_nativeSetBundledSkillsVers
 }
 
 #[no_mangle]
+pub extern "system" fn Java_ai_rclaw_app_NativeBridge_nativeWebLoginResult(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    json: JString<'_>,
+) {
+    let Ok(value) = env.get_string(&json) else {
+        return;
+    };
+    rclaw_android::submit_web_login_result(&value.to_string_lossy());
+}
+
+#[no_mangle]
 pub extern "system" fn Java_ai_rclaw_app_NativeBridge_nativeResolveAgentRoot(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
@@ -232,4 +452,47 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_nativeResolveAgentRoot(
     env.new_string(payload.to_string())
         .map(|value| value.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+/// C2：系统分享正文的配对码检查（聊天正文口径：普通正文 + `[附件]`/`[引用媒体]`
+/// 行的文件名规则；与桌面分类/签票/提交、Android 消费侧同一实现）。
+///
+/// Kotlin 侧只调用这一份实现，不自己维护空白集合，避免两端口径分叉。
+#[no_mangle]
+pub extern "system" fn Java_ai_rclaw_app_NativeBridge_containsPairingCode(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    text: JString<'_>,
+) -> jboolean {
+    let hit = env
+        .get_string(&text)
+        .map(|value| {
+            rclaw_store::redact::contains_pairing_code_in_chat_text(&value.to_string_lossy())
+        })
+        .unwrap_or(false);
+    if hit {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+/// C2：文件名的配对码检查（去全部空白、无前置词边界；与 Rust 发送侧同一实现）。
+#[no_mangle]
+pub extern "system" fn Java_ai_rclaw_app_NativeBridge_containsPairingCodeInFilename(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    name: JString<'_>,
+) -> jboolean {
+    let hit = env
+        .get_string(&name)
+        .map(|value| {
+            rclaw_store::redact::contains_pairing_code_in_filename(&value.to_string_lossy())
+        })
+        .unwrap_or(false);
+    if hit {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
 }

@@ -17,7 +17,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use crate::Result;
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 14;
 
 /// v1 → v2：`file_checkpoint` 加 `anchor_message_id` 列（checkpoint 与同事务写入的
 /// tool_result 消息行的关联；「fork + 文件回滚到锚点」按它切回滚集。旧行 NULL =
@@ -461,6 +461,241 @@ pub fn register_scalar_functions(conn: &Connection) -> Result<()> {
 const SCHEMA_V5_MIGRATION: &str =
     "CREATE TABLE IF NOT EXISTS workflow_deleted (run_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);";
 
+/// v6：免费网页模型（消息来源元数据 / 发送票据 / 多模型对比）。
+///
+/// 全部是新表（`CREATE TABLE IF NOT EXISTS`），不迁移旧数据；消息来源用侧表而不是
+/// `message.meta`——后者已被 compaction boundary 占用，且非 NULL 会隐藏 UI 回放。
+const SCHEMA_V6: &str = r#"
+CREATE TABLE IF NOT EXISTS message_meta (
+  message_id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+  source     TEXT    NOT NULL,
+  turn_kind  TEXT    NOT NULL,
+  summary_provenance TEXT
+);
+CREATE INDEX IF NOT EXISTS message_meta_session_idx ON message_meta(session_id, message_id);
+
+CREATE TABLE IF NOT EXISTS pending_turns (
+  send_id               TEXT PRIMARY KEY,
+  record_id             INTEGER NOT NULL DEFAULT 0,
+  channel               TEXT    NOT NULL,
+  chat_id               TEXT    NOT NULL,
+  model_id              TEXT    NOT NULL,
+  selection_revision    INTEGER NOT NULL,
+  credential_generation INTEGER NOT NULL,
+  state                 TEXT    NOT NULL,
+  created_at            INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pending_turns_chat_idx ON pending_turns(channel, chat_id, created_at);
+
+CREATE TABLE IF NOT EXISTS free_multi_chats (
+  id TEXT PRIMARY KEY,
+  title TEXT,
+  created_ts INTEGER NOT NULL,
+  updated_ts INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS free_multi_participants (
+  id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL REFERENCES free_multi_chats(id) ON DELETE CASCADE,
+  vendor TEXT NOT NULL,
+  model TEXT NOT NULL,
+  label TEXT NOT NULL,
+  effort TEXT,
+  search INTEGER NOT NULL DEFAULT 0,
+  position INTEGER NOT NULL DEFAULT 0,
+  created_ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS free_multi_participants_chat_idx ON free_multi_participants(chat_id, position);
+
+CREATE TABLE IF NOT EXISTS free_multi_rounds (
+  id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL REFERENCES free_multi_chats(id) ON DELETE CASCADE,
+  user_text TEXT NOT NULL,
+  created_ts INTEGER NOT NULL,
+  state TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS free_multi_rounds_chat_idx ON free_multi_rounds(chat_id, created_ts);
+
+CREATE TABLE IF NOT EXISTS free_multi_attempts (
+  id TEXT PRIMARY KEY,
+  round_id TEXT NOT NULL REFERENCES free_multi_rounds(id) ON DELETE CASCADE,
+  participant_id TEXT NOT NULL,
+  attempt_no INTEGER NOT NULL,
+  vendor TEXT NOT NULL,
+  model TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  effort TEXT,
+  search INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL,
+  error_code TEXT,
+  started_ts INTEGER,
+  finished_ts INTEGER
+);
+CREATE INDEX IF NOT EXISTS free_multi_attempts_round_idx ON free_multi_attempts(round_id, participant_id);
+
+-- 外发预览票据（§26.1 / §26.3）：kind=send|retry|summary。
+-- send 票据首次绑定一个 round_id 后可复用于该轮的 retry；summary 票据一次性消费。
+CREATE TABLE IF NOT EXISTS free_multi_previews (
+  id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL REFERENCES free_multi_chats(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  round_id TEXT,
+  target TEXT NOT NULL DEFAULT '',
+  payload TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  created_ts INTEGER NOT NULL,
+  consumed_ts INTEGER
+);
+CREATE INDEX IF NOT EXISTS free_multi_previews_chat_idx ON free_multi_previews(chat_id, created_ts);
+
+CREATE TABLE IF NOT EXISTS free_multi_messages (
+  id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL REFERENCES free_multi_chats(id) ON DELETE CASCADE,
+  participant_id TEXT NOT NULL DEFAULT '',
+  round_id TEXT NOT NULL DEFAULT '',
+  attempt_id TEXT,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  status TEXT,
+  error_code TEXT,
+  ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS free_multi_messages_round_idx ON free_multi_messages(round_id, participant_id);
+
+CREATE TABLE IF NOT EXISTS free_multi_summaries (
+  id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL REFERENCES free_multi_chats(id) ON DELETE CASCADE,
+  round_id TEXT,
+  summarizer TEXT NOT NULL,
+  template TEXT NOT NULL,
+  content TEXT NOT NULL,
+  ts INTEGER NOT NULL
+);
+"#;
+
+/// v7：多模型对比的尝试冻结投影（确认时看到的实际历史，重试复用）。
+const SCHEMA_V7: &str = r#"
+ALTER TABLE free_multi_attempts ADD COLUMN projection_json TEXT;
+"#;
+
+/// v8：发送票据冻结**稳定账号身份**（凭据指纹）。跨进程重启后代际/版本都会重置，
+/// 只有账号指纹能证明「这次发送仍是同一账号」；旧行 NULL = 无法证明，启动恢复按拒绝处理。
+const SCHEMA_V8: &str = r#"
+ALTER TABLE pending_turns ADD COLUMN account_fingerprint TEXT;
+"#;
+
+/// v9：发送票据冻结**附件身份摘要**（按顺序的 path+sha256 摘要）。
+/// 重启重投时用它证明「这次要发的附件仍是用户确认过的那批」。
+const SCHEMA_V9: &str = r#"
+ALTER TABLE pending_turns ADD COLUMN attachments_digest TEXT;
+"#;
+
+/// v10：发送票据冻结**完整正文摘要**与**凭据发布身份**（凭据内容的确定性哈希，
+/// 同一份持久化凭据跨重启不变、轮换/换号即变化）。跨重启只有这组哈希 + 账号指纹
+/// 能证明「仍是同一次提交、同一个账号」；代际/选择版本数字在重启后会重置，
+/// 不能作为跨进程判据（A02）。
+const SCHEMA_V10: &str = r#"
+ALTER TABLE pending_turns ADD COLUMN content_digest TEXT;
+ALTER TABLE pending_turns ADD COLUMN credential_publish_id TEXT;
+"#;
+
+/// v11：发送票据冻结**完整选择身份**（canonical/effort/search JSON，R18-06）。
+/// 重投时用它辨识「同 canonical 但档位/搜索变了」的选择漂移。
+const SCHEMA_V11: &str = r#"
+ALTER TABLE pending_turns ADD COLUMN selection_json TEXT;
+"#;
+
+// v11：发送票据冻结**完整选择身份**（canonical/effort/search JSON，R18-06）。
+// 重投时用它辨识「同 canonical 但档位/搜索变了」的选择漂移。
+
+/// v12：附件副本的**会话实例所有权**（R20-01）。
+///
+/// 副本目录只按 `send_id/index` 命名，容易把「同一发送路径出现在别的会话」误当授权：
+/// 分叉会复制消息行、Web 拒收后用户行仍在。所有权按**会话行主键**记录，随用户行
+/// 同一事务写入；查找按（会话行, send_id, idx）精确命中，分叉/删除/重建都不会继承。
+const SCHEMA_V12: &str = r#"
+CREATE TABLE IF NOT EXISTS attachment_owner (
+  session_id INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+  send_id    TEXT    NOT NULL,
+  idx        INTEGER NOT NULL,
+  file_name  TEXT    NOT NULL,
+  sha256     TEXT    NOT NULL,
+  size       INTEGER NOT NULL,
+  PRIMARY KEY (session_id, send_id, idx)
+);
+"#;
+
+/// v12 → v13：会话来源标记（`/compact` 的外部摘要准入）。`NULL` = 未知/本地；
+/// `1` = 含 Web 来源（免费网页模型写入过本会话）；`0` 预留为「材料全可证的纯付费」。
+const SCHEMA_V13_MIGRATION: &str = "ALTER TABLE session ADD COLUMN has_web_origin INTEGER;";
+
+/// v13 → v14：来源版本（`/compact` 的来源 CAS）。每次 `has_web_origin` 写入
+/// （含保持 1 的 Web 追加与同步传播）都自增；只改标记、消息水位不变时，
+/// 落库事务靠它识别「摘要计划之后来源已变化」。旧库从 0 起算。
+const SCHEMA_V14_MIGRATION: &str =
+    "ALTER TABLE session ADD COLUMN source_version INTEGER NOT NULL DEFAULT 0;";
+
+/// 迁移提交前守卫（进程级，由宿主安装）：返回 false → 回滚本次迁移、启动失败。
+///
+/// Windows 首迁用它把「仍有旧 RClaw 进程」的复核放到**迁移事务内、提交之前**：
+/// 时间点扫描通过后旧 worker 仍可能被拉起，提交前复核失败就让整个迁移回滚
+///（R23 P0-01）。
+pub type MigrationPreCommitGuard = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+static MIGRATION_PRE_COMMIT_GUARD: std::sync::OnceLock<
+    std::sync::Mutex<Option<MigrationPreCommitGuard>>,
+> = std::sync::OnceLock::new();
+
+pub fn set_migration_pre_commit_guard(guard: Option<MigrationPreCommitGuard>) {
+    let slot = MIGRATION_PRE_COMMIT_GUARD.get_or_init(|| std::sync::Mutex::new(None));
+    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = guard;
+}
+
+fn migration_pre_commit_ok() -> bool {
+    MIGRATION_PRE_COMMIT_GUARD
+        .get()
+        .and_then(|slot| {
+            slot.lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|check| check()))
+        })
+        .unwrap_or(true)
+}
+
+/// 只读读取现库 `user_version`（不建库、不改库、不迁移）。
+///
+/// 首迁门禁用它判断「已有库真实处于哪个 schema」：`Ok(None)` = 文件不存在。
+/// 文件存在但不是可读 SQLite 库时返回错误（调用方按 fail closed 处理）。
+pub fn read_schema_version(path: &Path) -> Result<Option<i64>> {
+    // 不用 `Path::exists`：它把「无法查询状态」（权限 / IO 错误）折叠成缺席，
+    // 会让门禁把不可读的既有库当成全新目录（R18 P1-09）。
+    match std::fs::metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(crate::StoreError::Io(error)),
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok(Some(version))
+}
+
+/// 只读确认 schema v0 的库是「初始化事务从未提交」的空库：没有任何表。
+///
+/// v0 只可能由本程序创建文件后、建表事务提交前中断留下（没有任何正式版本写出
+/// v0）；非空 v0 不能按全新安装放行（R21 P1-09）。
+pub fn schema_zero_is_empty(path: &Path) -> Result<bool> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    let tables: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(tables == 0)
+}
+
 /// 读取 `user_version`，高于本程序支持的版本则拒绝。
 fn supported_schema_version(conn: &Connection) -> Result<i64> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -505,6 +740,40 @@ fn migrate(conn: &Connection, path: &Path) -> Result<()> {
         }
         if version < 5 {
             conn.execute_batch(SCHEMA_V5_MIGRATION)?;
+        }
+        if version < 6 {
+            conn.execute_batch(SCHEMA_V6)?;
+        }
+        if version < 7 {
+            conn.execute_batch(SCHEMA_V7)?;
+        }
+        if version < 8 {
+            conn.execute_batch(SCHEMA_V8)?;
+        }
+        if version < 9 {
+            conn.execute_batch(SCHEMA_V9)?;
+        }
+        if version < 10 {
+            conn.execute_batch(SCHEMA_V10)?;
+        }
+        if version < 11 {
+            conn.execute_batch(SCHEMA_V11)?;
+        }
+        if version < 12 {
+            conn.execute_batch(SCHEMA_V12)?;
+        }
+        if version < 13 {
+            conn.execute_batch(SCHEMA_V13_MIGRATION)?;
+        }
+        if version < 14 {
+            conn.execute_batch(SCHEMA_V14_MIGRATION)?;
+        }
+
+        // 提交前守卫：与最终提交只差 COMMIT 本身；失败即回滚整个迁移。
+        if !migration_pre_commit_ok() {
+            return Err(crate::StoreError::Other(
+                "迁移提交前复核失败：停旧条件不再成立（检测到旧 RClaw 进程）".into(),
+            ));
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(())

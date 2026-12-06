@@ -69,7 +69,22 @@
             android:name="android.support.FILE_PROVIDER_PATHS"
             android:resource="@xml/file_paths" />
         </provider>
-            <service
+            <activity
+            android:name=".WebLoginActivity"
+            android:process=":weblogin"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+
+        <receiver
+            android:name=".WebLoginReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="ai.rclaw.app.WEB_LOGIN_RESULT" />
+            </intent-filter>
+        </receiver>
+
+        <service
             android:name=".RClawService"
             android:exported="false"
             android:foregroundServiceType="specialUse">

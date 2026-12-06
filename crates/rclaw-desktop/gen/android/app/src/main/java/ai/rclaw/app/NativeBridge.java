@@ -12,7 +12,122 @@ public final class NativeBridge {
 
     private NativeBridge() {}
 
+    /** C2：配对码检查（正文）。实现在 Rust（与配对解析同口径：移除全部空白）。 */
+    static native boolean containsPairingCode(String text);
+
+    /** C2：文件名配对码检查（去全部空白、无前置词边界）。 */
+    static native boolean containsPairingCodeInFilename(String name);
+
     /** 用系统浏览器打开外部链接（Rust open_url 的 JNI 入口）。 */
+    /** 启动 `:weblogin` 进程的独立登录 WebView（每次会话独立数据目录）。 */
+    static String startWebLogin(
+            String session,
+            String vendor,
+            String url,
+            String completeJs,
+            String extractJs,
+            String cookies,
+            String cookieUrls,
+            String cookiesAll) {
+        android.content.Context context = appContext;
+        if (context == null) {
+            return "error:app context 未初始化";
+        }
+        try {
+            android.content.Intent intent =
+                    new android.content.Intent(context, WebLoginActivity.class);
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            intent.putExtra(WebLoginActivity.EXTRA_SESSION, session);
+            intent.putExtra(WebLoginActivity.EXTRA_VENDOR, vendor);
+            intent.putExtra(WebLoginActivity.EXTRA_URL, url);
+            intent.putExtra(WebLoginActivity.EXTRA_COMPLETE, completeJs);
+            intent.putExtra(WebLoginActivity.EXTRA_EXTRACT, extractJs);
+            intent.putExtra(WebLoginActivity.EXTRA_COOKIES, cookies);
+            intent.putExtra(WebLoginActivity.EXTRA_COOKIE_URLS, cookieUrls);
+            intent.putExtra(WebLoginActivity.EXTRA_COOKIES_ALL, cookiesAll);
+            context.startActivity(intent);
+            return "ok";
+        } catch (Throwable error) {
+            return "error:" + error.getMessage();
+        }
+    }
+
+    /** 启动 `:weblogin` 进程的 Z.ai 运行时验证窗口（独立数据目录）。 */
+    static String startWebCaptcha(String session, String promptId, String page) {
+        android.content.Context context = appContext;
+        if (context == null) {
+            return "error:app context 未初始化";
+        }
+        try {
+            android.content.Intent intent =
+                    new android.content.Intent(context, WebLoginActivity.class);
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            intent.putExtra(WebLoginActivity.EXTRA_SESSION, session);
+            intent.putExtra(WebLoginActivity.EXTRA_VENDOR, promptId);
+            intent.putExtra(WebLoginActivity.EXTRA_MODE, "captcha");
+            intent.putExtra(WebLoginActivity.EXTRA_PAGE, page);
+            context.startActivity(intent);
+            return "ok";
+        } catch (Throwable error) {
+            return "error:" + error.getMessage();
+        }
+    }
+
+    /** 通知 :weblogin 进程关闭指定会话（取消/宿主撤销）。 */
+    static void cancelWebLogin(String session) {
+        android.content.Context context = appContext;
+        if (context == null) {
+            return;
+        }
+        try {
+            context.sendBroadcast(
+                    new android.content.Intent(WebLoginActivity.ACTION_CANCEL)
+                            .setPackage(context.getPackageName())
+                            .putExtra(WebLoginActivity.EXTRA_SESSION, session));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static native void nativeWebLoginResult(String json);
+    /** 在 :weblogin 隔离进程内构造并校验登录材料；只回传已校验的最小凭据（C1）。 */
+    static native String verifyWebLogin(String vendor, String origin, String scriptJson, String cookiesJson);
+
+    static void webLoginResult(String json) {
+        nativeWebLoginResult(json == null ? "" : json);
+    }
+
+    /**
+     * 免费网页模型凭据加密（Android Keystore AES-GCM；设计稿 §20.3）。
+     * 明文/密文都只在宿主进程内流转，不写日志。
+     */
+    static String secureEncrypt(String plain) {
+        try {
+            return SecureStore.encrypt(plain == null ? "" : plain);
+        } catch (Throwable error) {
+            return "";
+        }
+    }
+
+    static String secureDecrypt(String data) {
+        try {
+            String value = SecureStore.decrypt(data == null ? "" : data);
+            return value == null ? "" : value;
+        } catch (Throwable error) {
+            return "";
+        }
+    }
+
+    /**
+     * 严格解密（R28-08）：解密失败返回 **null**（JNI 侧为 None），与成功解出
+     * 的空串区分——结果文件领取据此判断「确认无效」；JNI/Keystore 调用本身
+     * 失败由 Rust 侧以 Err 呈现（暂时不可用）。仅结果文件通道使用。
+     */
+    static String secureDecryptStrict(String data) {
+        // 不捕获异常（R29-09）：Keystore/Provider 瞬时不可用经 JNI 变成
+        // Rust 的 Err（Unavailable 保留密文重试）；null 只表示确认无效。
+        return SecureStore.decryptStrict(data == null ? "" : data);
+    }
+
     static boolean openUrl(String url) {
         android.content.Context context = appContext;
         if (context == null || url == null || url.isEmpty()) {
@@ -813,9 +928,32 @@ public final class NativeBridge {
         }
     }
 
-    /** MainActivity 生命周期最早期调用：同步记录 filesDir 宿主上下文
-     * （Rust 侧 home 解析与 GUI 装配依赖它；服务稍后的 nativeStart 会带全量配置覆盖）。 */
-    static native String nativeInit(String filesDir);
+    /** MainActivity 生命周期最早期调用：同步记录宿主上下文（Rust 侧 home 解析与
+     *  GUI 装配依赖它）。`configJson` 是本次启动的全量配置（与服务 nativeStart 同一份），
+     *  GUI 抢到首次装配时也能看到 PackageManager 安装事实（R20 P1-03）。 */
+    static native String nativeInit(String filesDir, String configJson);
+
+    /** C2 宿主代次（设计 §4.2/§8.21）：Activity.onCreate 在拉起服务/super.onCreate 前登记，
+     *  返回代次 token；onDestroy 只撤销自己。 */
+    static native long beginHostActivity(boolean isChangingConfigurations);
+
+    /** 撤销指定代次（新代已登记时旧代晚到的 onDestroy 被 Rust 侧忽略）。
+     *  finishing=true 表示普通 finish()：旧 Rust 主窗会销毁，需要同进程重开。 */
+    static native void endHostActivity(long generation, boolean finishing);
+
+    /** 新 Activity 完成 Tao/wry 登记（super.onCreate 返回后主线程 post 调用）：
+     *  普通 finish() 后的同进程重开在这里提交唯一建窗函数。 */
+    static native void hostActivityReady(long generation);
+
+    /** 旧 Activity 的 super.onDestroy() 已返回（wry 清理消息已入 MainPipe）：
+     *  重建屏障据此确认旧实例清理已排队（R24 P0）。 */
+    static native void hostActivityDestroyed(long generation);
+
+    /** 登记本代主 WebView 的 JNI 身份：页面加载完成回调必须与它同一实例才置就绪。 */
+    static native void hostWebViewCreated(long generation, android.webkit.WebView webView);
+
+    /** APK 实际 debuggable 标志（设计 §5.2）：未登记默认按关闭（不可用）处理。 */
+    static native void registerApkDebuggable(boolean debuggable);
 
     /** 持有 application context（见 appContext）。MainActivity.onCreate 最早期与
      *  RClawService.startNativeRuntime（无头路径，GUI 从未打开）都调用；两者取到的是
@@ -826,7 +964,25 @@ public final class NativeBridge {
 
     static void init(java.io.File filesDir) {
         try {
-            String error = nativeInit(filesDir.getAbsolutePath());
+            // 全量启动 JSON（R20 P1-03）：GUI 先于服务装配时不再退回落盘见证。
+            String configJson = null;
+            try {
+                android.content.Context context = appContext;
+                if (context != null) {
+                    configJson = AppConfig.toJson(context);
+                }
+            } catch (RuntimeException error) {
+                android.util.Log.e("NativeBridge", "nativeInit full config failed", error);
+                // 现代宿主取证/配置组装失败：带版本的最小 JSON，Rust 按 Invalid
+                // 处理，不回退落盘见证（R23 P2-04）。
+                try {
+                    if (appContext != null) {
+                        configJson = AppConfig.minimalJson(appContext, filesDir);
+                    }
+                } catch (RuntimeException ignored) {
+                }
+            }
+            String error = nativeInit(filesDir.getAbsolutePath(), configJson);
             if (!error.isEmpty()) {
                 android.util.Log.e("NativeBridge", "nativeInit failed: " + error);
             }

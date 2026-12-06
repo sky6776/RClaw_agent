@@ -388,6 +388,12 @@ pub fn copy_raw_prefix(
         "UPDATE session SET updated_at = max(updated_at, ?2) WHERE id = ?1",
         params![dst_session, not_in_future(last_ts.saturating_mul(1000))],
     )?;
+    // 来源标记随原始前缀传播（§4.3）：源为 1 则目标也必须是 1；源未知不降级目标
+    // （`0` 收到无可信来源的行本应转 NULL，当前没有写 0 的生产路径）。
+    conn.execute(
+        "UPDATE session SET has_web_origin = CASE            WHEN (SELECT has_web_origin FROM session WHERE id = ?1) = 1 OR has_web_origin = 1 THEN 1            ELSE NULL END,          source_version = IFNULL(source_version, 0) + 1          WHERE id = ?2",
+        params![src_session, dst_session],
+    )?;
     Ok(map)
 }
 
@@ -655,6 +661,34 @@ impl SessionStore {
                     session_pin_key(channel, chat_id),
                     session_pin_pending_key(channel, chat_id)
                 ],
+            )?;
+            // 未完成发送票据随会话一起收口：删除/重建后旧票据不得再写入。
+            tx.execute(
+                "UPDATE pending_turns SET state = 'rejected' \
+                 WHERE channel = ?1 AND chat_id = ?2 AND state IN ('pending', 'claimed')",
+                params![channel, chat_id],
+            )?;
+            // 外发确认/预览是会话级授权，删除即失效（同键重建不继承旧确认）。
+            let escape = |value: &str| {
+                value
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_")
+            };
+            // 前缀必须带 `/` 边界：删除 room-a 不能连带清掉 room-ab 的授权。
+            let prefix = format!("web_egress/{}/{}/", escape(channel), escape(chat_id));
+            tx.execute(
+                "DELETE FROM kv WHERE key LIKE ?1 ESCAPE '\\'",
+                params![format!("{prefix}%")],
+            )?;
+            let preview = format!("web_egress_preview/{}/{}", escape(channel), escape(chat_id));
+            // 预览键：会话本身一条精确键；群聊按 `{room}/{vendor}` 存储。
+            // 精确键不转义（LIKE 转义只用于前缀匹配）。
+            let preview_exact = format!("web_egress_preview/{}/{}", channel, chat_id);
+            tx.execute("DELETE FROM kv WHERE key = ?1", params![preview_exact])?;
+            tx.execute(
+                "DELETE FROM kv WHERE key LIKE ?1 ESCAPE '\\'",
+                params![format!("{preview}/%")],
             )?;
             if let Some(sid) = session_id(tx, channel, chat_id)? {
                 sync_db::on_session_delete(

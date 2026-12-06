@@ -98,6 +98,9 @@ public final class RClawService extends Service {
     public void onCreate() {
         super.onCreate();
         activeInstance = this;
+        // C2 §8.15 首迁见证：无头启动（开机广播/粘性重建）没有 MainActivity，
+        // 服务自己落一次安装代际，供 Rust 首迁门禁运行时核对（R17 P1-09）。
+        AppConfig.recordApkInstallIdentity(this);
         NotificationManager manager = getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(
                 CHANNEL_ID,

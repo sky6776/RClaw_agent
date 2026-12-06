@@ -3,7 +3,7 @@
 //! 前端经 command 只能拿到句柄的克隆（sender / cron 快照接口），永远拿不到
 //! 核心组件本身——「前端只经 command/event 说话」的边界由类型保证。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -69,74 +69,131 @@ pub struct RunningAgent {
 ///
 /// 用 `(chat_id, token)` 双键：同一会话可能连续发多条，取消只作用于登记时已在途的那些，
 /// 之后的新发送不受影响。
+/// 单条待投递发送的阶段。取消与提交在同一把锁里争用这一个状态：
+/// 取消先赢 → `try_commit` 返回 false；提交先赢 → 取消不再影响本次投递。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingPhase {
+    /// 正在准备（presend / 附件落盘 / 落库），可被取消。
+    Submitting,
+    /// 已决定投递给 runtime：不允许再取消（否则会出现「回执说取消、消息已发出」）。
+    Committed,
+    /// 已被取消：不会再投递。
+    Cancelled,
+}
+
+/// 一条待投递发送：阶段 + 取消信号（排队等总线容量时也要能被停止唤醒，A01）。
+struct PendingEntry {
+    phase: PendingPhase,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
 #[derive(Default)]
 pub struct PendingSends {
-    active: Mutex<HashSet<(String, u64)>>,
-    cancelled: Mutex<HashSet<(String, u64)>>,
+    entries: Mutex<HashMap<(String, u64), PendingEntry>>,
     next: AtomicU64,
 }
 
 impl PendingSends {
-    /// 登记一条待投递发送，返回 token。
-    pub fn begin(&self, chat_id: &str) -> u64 {
+    /// 登记一条待投递发送，返回 token 与取消令牌。
+    pub fn begin(&self, chat_id: &str) -> (u64, tokio_util::sync::CancellationToken) {
         let token = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        self.active
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.entries
             .lock()
-            .expect("PendingSends.active 锁未被毒化")
-            .insert((chat_id.to_string(), token));
-        token
+            .expect("PendingSends.entries 锁未被毒化")
+            .insert(
+                (chat_id.to_string(), token),
+                PendingEntry {
+                    phase: PendingPhase::Submitting,
+                    cancel: cancel.clone(),
+                },
+            );
+        (token, cancel)
     }
 
-    /// 取消该会话当前所有在途发送（之后 `begin` 的新发送不受影响）。
+    /// 取消该会话当前所有**尚未提交**的发送（已提交的不再可取消）。
     pub fn cancel(&self, chat_id: &str) {
-        let active = self.active.lock().expect("PendingSends.active 锁未被毒化");
-        let mut cancelled = self
-            .cancelled
+        let mut entries = self
+            .entries
             .lock()
-            .expect("PendingSends.cancelled 锁未被毒化");
-        for entry in active.iter().filter(|(chat, _)| chat == chat_id) {
-            cancelled.insert(entry.clone());
+            .expect("PendingSends.entries 锁未被毒化");
+        for ((chat, _), entry) in entries.iter_mut() {
+            if chat == chat_id && entry.phase == PendingPhase::Submitting {
+                entry.phase = PendingPhase::Cancelled;
+                entry.cancel.cancel();
+            }
         }
     }
 
-    /// 该 token 是否仍应投递（未被取消）。
+    /// 该 token 是否仍处于可投递阶段（未被取消）。
     pub fn still_wanted(&self, chat_id: &str, token: u64) -> bool {
-        !self
-            .cancelled
-            .lock()
-            .expect("PendingSends.cancelled 锁未被毒化")
-            .contains(&(chat_id.to_string(), token))
+        !matches!(
+            self.entries
+                .lock()
+                .expect("PendingSends.entries 锁未被毒化")
+                .get(&(chat_id.to_string(), token))
+                .map(|entry| entry.phase),
+            Some(PendingPhase::Cancelled)
+        )
     }
 
-    /// 测试用：两个登记集合都已清空（没有残留 token）。
+    /// 提交点：把 `Submitting` 原子地推进到 `Committed`。返回 false 表示取消已先赢，
+    /// 调用方必须放弃投递（A01 的提交/取消互斥）。
+    pub fn try_commit(&self, chat_id: &str, token: u64) -> bool {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("PendingSends.entries 锁未被毒化");
+        match entries.get_mut(&(chat_id.to_string(), token)) {
+            Some(entry) if entry.phase == PendingPhase::Submitting => {
+                entry.phase = PendingPhase::Committed;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 测试用：登记表为空（没有残留 token）。
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.active
+        self.entries
             .lock()
-            .expect("PendingSends.active 锁未被毒化")
+            .expect("PendingSends.entries 锁未被毒化")
             .is_empty()
-            && self
-                .cancelled
-                .lock()
-                .expect("PendingSends.cancelled 锁未被毒化")
-                .is_empty()
     }
 
-    /// 投递结束（成功 / 失败 / 取消）后清理登记，避免集合无限增长。
+    /// 投递结束（成功 / 失败 / 取消）后清理登记，避免无限增长。
     pub fn end(&self, chat_id: &str, token: u64) {
-        let key = (chat_id.to_string(), token);
-        self.active
+        self.entries
             .lock()
-            .expect("PendingSends.active 锁未被毒化")
-            .remove(&key);
-        self.cancelled
-            .lock()
-            .expect("PendingSends.cancelled 锁未被毒化")
-            .remove(&key);
+            .expect("PendingSends.entries 锁未被毒化")
+            .remove(&(chat_id.to_string(), token));
     }
 }
 
 /// Tauri managed state。
+/// 排队/即时发送在「点击时」签发的身份票据：出队只消费它，不再按当时状态重签。
+#[derive(Debug, Clone)]
+pub struct SendTicket {
+    pub chat_id: String,
+    pub record_id: Option<i64>,
+    pub provider: String,
+    pub model: String,
+    pub revision: u64,
+    /// Web 路由的凭据代际；付费为 None。
+    pub generation: Option<u64>,
+    /// 点击时冻结的完整路由标签（含付费端点摘要）：投递只认这一份。
+    pub route_tag: Option<String>,
+    /// 点击时冻结的稳定账号指纹（Web 路由）：跨进程重启后用它证明仍是同一账号。
+    pub account_fingerprint: Option<String>,
+    /// 点击时冻结的客户端 send_id（B06）：预览/确认/提交共用，独立改写即拒绝。
+    pub send_id: Option<String>,
+    /// 点击时冻结的有序媒体描述（§8.19，R15 P1-09）：path/name/MIME/size/sha256
+    /// 的规范 JSON。提交时按实际落盘副本重算并比较，任一项不符即拒绝。
+    pub media: Option<String>,
+    pub created_at: i64,
+}
+
 pub struct AppState {
     /// 用户数据目录（rclaw.toml + agent/ 都在这里）。
     pub home: PathBuf,
@@ -148,7 +205,17 @@ pub struct AppState {
     /// Bot Mode：进行中的群聊编排登记（group_id → 取消令牌）。
     pub group_runs: crate::groups::GroupRuns,
     /// 桌面发送命令的待投递登记（见 [`PendingSends`]）。
-    pub pending_sends: PendingSends,
+    pub pending_sends: std::sync::Arc<PendingSends>,
+    /// 全自动登录窗口（厂商 → 独立 CDP 会话）。
+    pub web_login: Arc<crate::web_login::WebLoginSessions>,
+    /// 多模型对比的进行中广播登记。
+    pub multi_runs: crate::multi_chat::MultiRuns,
+    /// Z.ai 人机验证窗口。
+    pub web_captcha: crate::web_login::WebCaptchaWindows,
+    /// 发送身份票据（点击时签发，出队/提交时消费）。
+    pub send_tickets: Mutex<std::collections::HashMap<String, SendTicket>>,
+    /// 登录/验证码共用的宿主启动槽（同一时刻只允许一个外部登录窗口）。
+    pub web_auth_owner: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -158,7 +225,33 @@ impl AppState {
             agent: RwLock::new(None),
             start_error: RwLock::new(None),
             group_runs: crate::groups::GroupRuns::new(),
-            pending_sends: PendingSends::default(),
+            pending_sends: std::sync::Arc::new(PendingSends::default()),
+            web_login: Arc::new(crate::web_login::WebLoginSessions::default()),
+            multi_runs: crate::multi_chat::MultiRuns::default(),
+            web_captcha: crate::web_login::WebCaptchaWindows::default(),
+            send_tickets: Mutex::new(std::collections::HashMap::new()),
+            web_auth_owner: Mutex::new(None),
+        }
+    }
+
+    /// 原子占用外部登录槽；已有主人时返回 false。
+    pub fn try_claim_web_auth(&self, owner: &str) -> bool {
+        let Ok(mut guard) = self.web_auth_owner.lock() else {
+            return false;
+        };
+        if guard.is_some() {
+            return false;
+        }
+        *guard = Some(owner.to_string());
+        true
+    }
+
+    /// 释放外部登录槽（只释放自己的占用）。
+    pub fn release_web_auth(&self, owner: &str) {
+        if let Ok(mut guard) = self.web_auth_owner.lock() {
+            if guard.as_deref() == Some(owner) {
+                *guard = None;
+            }
         }
     }
 
@@ -329,9 +422,9 @@ mod tests {
     #[test]
     fn pending_sends_cancel_is_per_chat_and_new_sends_survive() {
         let pending = PendingSends::default();
-        let a = pending.begin("c1");
-        let b = pending.begin("c1");
-        let other = pending.begin("c2");
+        let (a, _token_a) = pending.begin("c1");
+        let (b, _token_b) = pending.begin("c1");
+        let (other, _token_other) = pending.begin("c2");
         assert!(pending.still_wanted("c1", a));
         assert!(pending.still_wanted("c1", b));
 
@@ -341,7 +434,7 @@ mod tests {
         assert!(pending.still_wanted("c2", other), "其它会话不受影响");
 
         // 取消之后的新发送不受影响（token 单调，不复用旧条目）。
-        let c = pending.begin("c1");
+        let (c, _token_c) = pending.begin("c1");
         assert!(pending.still_wanted("c1", c));
 
         pending.end("c1", a);
@@ -350,7 +443,7 @@ mod tests {
         pending.end("c2", other);
         assert!(pending.is_empty(), "end 必须同时清 active 与 cancelled");
         // 清理后再登记同名会话：不会被旧取消状态误伤。
-        let d = pending.begin("c1");
+        let (d, _token_d) = pending.begin("c1");
         assert!(pending.still_wanted("c1", d));
         pending.end("c1", d);
         assert!(pending.is_empty());

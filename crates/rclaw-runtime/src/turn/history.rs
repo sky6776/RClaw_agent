@@ -460,26 +460,68 @@ impl HistoryLoader {
 
     /// 当前会话的完整活动视图（store 活动行经 [`fold_compaction_view`] 归一）：轮内压缩在
     /// 裁剪后缀视图上找被裁掉的前缀用。
-    pub(super) fn load_active_view(
+    /// 活动视图 + **同一读快照**的水位（轮内补前缀用，R21 P1-05）：前缀材料与
+    /// 落库 CAS 的底本必须来自同一次读取。
+    pub(super) fn load_active_view_with_watermark(
         &self,
         msg: &BusMessage,
-    ) -> std::result::Result<Vec<Message>, String> {
+    ) -> std::result::Result<(Vec<Message>, Option<rclaw_store::session::SessionWatermark>), String>
+    {
         self.session
-            .load_all(&msg.channel, &msg.chat_id)
-            .map(fold_compaction_view)
+            .load_active_with_watermark(&msg.channel, &msg.chat_id)
+            .map(|(view, watermark)| (fold_compaction_view(view), watermark))
             .map_err(|e| e.to_string())
     }
 
     /// 把完整活动视图裁成请求视图（`max_history` / `max_history_bytes`），并记录来源：
     /// 视图是否完整、裁掉的前缀有没有带走上一 boundary 的摘要（轮内压缩据此决定能否
     /// 保护头部、拿什么做 previous_summary）。
-    fn trim_full_view(&self, full: Vec<Message>) -> HistoryLoad {
-        HistoryLoad::Messages(trim_request_view(full, &self.opts))
+    fn trim_full_view(
+        &self,
+        full: Vec<Message>,
+        watermark: Option<rclaw_store::session::SessionWatermark>,
+    ) -> HistoryLoad {
+        // 裁剪仍是同一读快照的派生视图：把装载水位一起带上，轮内压缩才能核对
+        // 「材料之后有没有本进程外的写入」（R18 P1-04）。
+        let mut loaded = trim_request_view(full, &self.opts);
+        loaded.watermark = watermark;
+        HistoryLoad::Messages(loaded)
     }
 }
 
+/// 请求视图里的旧材料遮码（R4 P0-02）：正文用聊天正文口径，附件名用文件名口径。
+///
+/// 普通历史、压缩成功返回的历史都必须在交给模型前经过这里；持久历史保留原文。
+pub(crate) fn sanitize_pairing_materials(mut messages: Vec<Message>) -> Vec<Message> {
+    for message in &mut messages {
+        for block in &mut message.content {
+            match block {
+                // R6 P0-02：旧摘要的列表/编号/归因包装不在行首，且文件名式候选
+                // 不要求词边界——正文用摘要口径（聊天正文 + 嵌入候选）。
+                ContentBlock::Text { text }
+                    if rclaw_store::redact::contains_pairing_code_in_chat_text(text)
+                        || rclaw_store::redact::contains_pairing_code_in_filename(text) =>
+                {
+                    *text = rclaw_store::redact::redact_pairing_codes_in_summary(text).into_owned();
+                }
+                ContentBlock::AttachmentRef { name, .. }
+                    if rclaw_store::redact::contains_pairing_code_in_filename(name) =>
+                {
+                    *name = "[REDACTED]".to_string();
+                }
+                _ => {}
+            }
+        }
+    }
+    messages
+}
+
 /// 历史里的 `/workflow` 原文在请求视图里展开成模型 prompt（持久化与展示仍是原文）。
+///
+/// C2（R3 P0-01）：请求视图里的旧行（含 `[引用媒体]`/`[附件]` 路径）与旧附件名
+/// 按聊天正文/文件名规则遮掉配对码——历史消费与发送入口同一口径。
 pub(crate) fn expand_workflow_history(mut messages: Vec<Message>) -> Vec<Message> {
+    messages = sanitize_pairing_materials(messages);
     for message in &mut messages {
         if message.role != Role::User || message.content.len() != 1 {
             continue;
@@ -524,6 +566,8 @@ pub(crate) fn trim_request_view(full: Vec<Message>, opts: &AgentOptions) -> Load
             complete: dropped == 0,
             trimmed_summary,
         },
+        watermark: None,
+        boundary_id: None,
     }
 }
 
@@ -588,11 +632,14 @@ impl HistoryLoader {
             return self.load_trimmed(msg);
         }
 
-        let full = self
+        let (full, load_watermark) = self
             .session
-            .load_all(&msg.channel, &msg.chat_id)
-            .map(fold_compaction_view)
+            .load_active_with_watermark(&msg.channel, &msg.chat_id)
             .map_err(|e| e.to_string())?;
+        let full = fold_compaction_view(full);
+        // 来源版本与材料同一读快照：只改 `has_web_origin` 的写入不改消息水位，
+        // 落库复核必须靠它（§4.3）。
+        let source_version = load_watermark.map(|watermark| watermark.source_version);
         let watermark = history_watermark(&full);
 
         // 防抖 / 失败 cooldown：命中则跳过自动压缩，按常规裁剪加载。
@@ -602,13 +649,13 @@ impl HistoryLoader {
                 msg.channel,
                 msg.chat_id
             );
-            return Ok(self.trim_full_view(full));
+            return Ok(self.trim_full_view(full, load_watermark));
         }
 
         let estimate_before =
             self.request_estimate(&key, system, &full, tools_schema, dynamic_context);
         if !self.over_compression_threshold(estimate_before) {
-            return Ok(self.trim_full_view(full));
+            return Ok(self.trim_full_view(full, load_watermark));
         }
 
         // 便宜预剪枝（不调 LLM）：剥离旧媒体、替换/去重大 tool result、裁剪大 tool_use input。
@@ -645,7 +692,7 @@ impl HistoryLoader {
             Self::estimate_after_prune(estimate_before, &full, &pruned, savings_start);
         let full = pruned;
         if !self.over_compression_threshold(estimate_after) {
-            return Ok(self.trim_full_view(full));
+            return Ok(self.trim_full_view(full, load_watermark));
         }
 
         // 「历史太短」按尾窗策略推导（尾窗带 token 预算时几十条巨型消息也可能需要压）；
@@ -659,7 +706,7 @@ impl HistoryLoader {
                 msg.channel,
                 msg.chat_id
             );
-            return Ok(self.trim_full_view(full));
+            return Ok(self.trim_full_view(full, load_watermark));
         }
 
         let _compression_permit = tokio::select! {
@@ -671,10 +718,14 @@ impl HistoryLoader {
         let completed = match self
             .summarize(
                 &full,
+                assemble_compressed_history(&full, &policy),
                 msg,
                 cancel,
-                policy,
-                SummaryExtras::default(),
+                SummaryExtras {
+                    source_version,
+                    source_row: load_watermark.map(|watermark| watermark.row_id),
+                    ..SummaryExtras::default()
+                },
                 &compression,
             )
             .await
@@ -691,7 +742,7 @@ impl HistoryLoader {
                     msg.channel,
                     msg.chat_id
                 );
-                return Ok(self.trim_full_view(full));
+                return Ok(self.trim_full_view(full, load_watermark));
             }
             SummaryLoad::Failed => {
                 // 摘要失败（典型：鉴权 / 连接失败）：设置失败冷却。同一坏 key / 断网
@@ -703,27 +754,41 @@ impl HistoryLoader {
                     msg.channel,
                     msg.chat_id
                 );
-                return Ok(self.trim_full_view(full));
+                return Ok(self.trim_full_view(full, load_watermark));
             }
         };
         if cancel.is_cancelled() {
             return Ok(HistoryLoad::Cancelled);
         }
 
-        // 记录压缩结果：更新连续低效计数 / 失败 cooldown（防抖，避免无意义循环）。
         let before_bytes = history_serialized_bytes(&full);
         let after_bytes = history_serialized_bytes(&completed.compressed);
-        self.record_compression_outcome(
-            &key,
-            before_bytes,
-            after_bytes,
-            watermark,
-            completed.used_fallback,
-        );
-
+        let used_fallback = completed.used_fallback;
         let summary = completed.summary.clone();
         let full_len = full.len();
-        let (compressed, _persist_error) = self.persist_compaction(&key, completed, true);
+        // 自动压缩也带加载期的同一读快照水位：摘要期间有新行写入或来源版本变化时
+        // 落库失败，必须丢弃摘要与镜像输出（R15 P1-05）。
+        let (compressed, persist_error, boundary_id) =
+            self.persist_compaction_checked(&key, completed, true, load_watermark);
+        if matches!(
+            persist_error.as_deref(),
+            Some(COMPACTION_SUPERSEDED) | Some(COMPACTION_SESSION_MISSING)
+        ) {
+            tracing::warn!(
+                "自动压缩落库 CAS 失败（{:?}）：丢弃摘要与镜像视图，按原裁剪继续 ({}:{})",
+                persist_error,
+                msg.channel,
+                msg.chat_id
+            );
+            return Ok(self.trim_full_view(full, load_watermark));
+        }
+        // 记录压缩结果：更新连续低效计数 / 失败 cooldown（防抖，避免无意义循环）。
+        // 只在摘要被实际采用（或按既有语义仅压内存）之后记录，来源策略的本地摘要
+        // （used_fallback=false）不触发 LLM 故障冷却（R15 P2-02）。
+        self.record_compression_outcome(&key, before_bytes, after_bytes, watermark, used_fallback);
+        // C2（R4 P0-02）：压缩成功返回的保留头/尾同样要遮掉旧配对码——它绕过了
+        // `expand_workflow_history`，但会成为本轮（含付费）请求的一部分。
+        let compressed = sanitize_pairing_materials(compressed);
         // rapid-refill breaker：以压缩后的估算为地板，抑制紧接着的轮内重复压缩。
         let post_estimate = self.anchored_estimate(&key, system, &compressed, tools_schema);
         self.record_compression_floor(&key, post_estimate);
@@ -744,10 +809,32 @@ impl HistoryLoader {
         );
         // 压缩视图 = 完整活动视图的压缩形态（落库失败时库里仍是压缩前的完整视图，压缩
         // 视图也是它的完整形态）：轮内压缩可继续按完整视图处理（头部已由本次压缩决定）。
+        // 装载期压缩成功时返回**写后**水位：boundary 行也要算进装载快照，否则本轮
+        // 轮内压缩会因为最大 id / 计数差一而永远跳过（R20 P1-05）。
+        let post_watermark = match (load_watermark, boundary_id) {
+            (Some(watermark), Some(boundary)) => Some(rclaw_store::session::SessionWatermark {
+                max_message_id: boundary,
+                message_count: watermark.message_count + 1,
+                ..watermark
+            }),
+            _ => load_watermark,
+        };
         Ok(HistoryLoad::Messages(LoadedHistory {
             messages: compressed,
             provenance: ViewProvenance::COMPLETE,
+            // 压缩视图由加载快照派生：来源版本/会话身份沿用同一次读。
+            watermark: post_watermark,
+            boundary_id,
         }))
+    }
+
+    /// 当前会话身份 + 消息水位 + 来源版本（轮内压缩在摘要前读取的底本见证，
+    /// 与落库守卫同一结构；R17 P1-04）。会话行不存在 → None。
+    pub(crate) fn active_watermark(&self, key: &TurnKey) -> Option<SessionWatermark> {
+        self.session
+            .session_watermark(&key.channel, &key.chat_id)
+            .ok()
+            .flatten()
     }
 
     /// 把一次成功的压缩落库为 compaction boundary，返回 provider 可见的压缩视图与
@@ -762,13 +849,32 @@ impl HistoryLoader {
     /// `memory_switched` 的调用方才失效并挂起锚点记录——内存与库从此分叉，本 turn 后续的
     /// 真实用量对应压缩后的请求，不能当库中视图的锚点。`/compact` 没有内存视图，落库失败
     /// 等于什么都没发生，锚点照旧有效、不挂起。
+    ///
+    /// 所有落库入口都必须携带水位见证（R17 P1-04）：自动压缩用加载期快照，
+    /// 轮内压缩用摘要调用前的同读快照，`/compact` 用计划期快照；生产路径不再提供
+    /// 「无水位」的便捷版本。单测里需要刻意构造无水位场景时用下面这个入口。
+    #[cfg(test)]
     pub(crate) fn persist_compaction(
         &self,
         key: &TurnKey,
         completed: CompletedCompaction,
         memory_switched: bool,
     ) -> (Vec<Message>, Option<String>) {
-        self.persist_compaction_inner(key, completed, memory_switched, None, None)
+        let (messages, error, _) =
+            self.persist_compaction_inner(key, completed, memory_switched, None, None);
+        (messages, error)
+    }
+
+    /// 自动压缩专用落库：携带加载期同一读快照的会话水位（含来源版本），落库事务
+    /// 复读比较，失配返回 `COMPACTION_SUPERSEDED`（R15 P1-05）。
+    pub(crate) fn persist_compaction_checked(
+        &self,
+        key: &TurnKey,
+        completed: CompletedCompaction,
+        memory_switched: bool,
+        expected_watermark: Option<SessionWatermark>,
+    ) -> (Vec<Message>, Option<String>, Option<i64>) {
+        self.persist_compaction_inner(key, completed, memory_switched, expected_watermark, None)
     }
 
     /// `/compact` 专用落库：进入 store 写事务后先复核**会话水位**（生成摘要计划之后有没有
@@ -780,10 +886,13 @@ impl HistoryLoader {
         completed: CompletedCompaction,
         expected_watermark: Option<SessionWatermark>,
         cancelled: &dyn Fn() -> bool,
-    ) -> (Vec<Message>, Option<String>) {
+    ) -> (Vec<Message>, Option<String>, Option<i64>) {
         self.persist_compaction_inner(key, completed, false, expected_watermark, Some(cancelled))
     }
 
+    /// 返回 `(压缩视图, 落库失败原因, 本次插入的 boundary 行 id)`。boundary id 是
+    /// 唯一可信的「这次写入落在哪一行」——不能从压缩视图末尾反推（合并摘要会保留
+    /// 旧 user 行 id，R20 P1-05）。
     fn persist_compaction_inner(
         &self,
         key: &TurnKey,
@@ -791,12 +900,13 @@ impl HistoryLoader {
         memory_switched: bool,
         expected_watermark: Option<SessionWatermark>,
         cancelled: Option<&dyn Fn() -> bool>,
-    ) -> (Vec<Message>, Option<String>) {
+    ) -> (Vec<Message>, Option<String>, Option<i64>) {
         let CompletedCompaction {
             mut compressed,
             summary_message,
             head_until,
             tail_from,
+            source_version: completed_source_version,
             ..
         } = completed;
         let diverged = |reason: &str| {
@@ -819,7 +929,7 @@ impl HistoryLoader {
                 key.chat_id
             );
             diverged(&reason);
-            return (compressed, Some(reason));
+            return (compressed, Some(reason), None);
         }
         let appended = match cancelled {
             Some(cancelled) => self.session.append_compaction_guarded(
@@ -829,34 +939,42 @@ impl HistoryLoader {
                 head_until,
                 tail_from,
                 expected_watermark,
+                completed_source_version,
                 cancelled,
             ),
-            None => self
-                .session
-                .append_compaction(
-                    &key.channel,
-                    &key.chat_id,
-                    &summary_message,
-                    head_until,
-                    tail_from,
-                )
-                .map(CompactionAppend::Inserted),
+            // 无取消口（加载期自动压缩）：仍做来源版本 CAS——摘要期间只改来源标记
+            // 也必须作废旧计划。
+            None => self.session.append_compaction_guarded(
+                &key.channel,
+                &key.chat_id,
+                &summary_message,
+                head_until,
+                tail_from,
+                expected_watermark,
+                completed_source_version,
+                &|| false,
+            ),
         };
         match appended {
             Ok(CompactionAppend::Cancelled) => {
                 // 进入提交阶段后收到取消：事务里没有写入任何行，历史保持一致。
                 diverged("compaction cancelled");
-                (compressed, Some(COMPACTION_CANCELLED.to_string()))
+                (compressed, Some(COMPACTION_CANCELLED.to_string()), None)
             }
             Ok(CompactionAppend::Superseded) => {
-                // 计划之后有新的消息行写入：收益估算的底本已变，不拿旧结论落库。
-                diverged("compaction superseded");
-                (compressed, Some(COMPACTION_SUPERSEDED.to_string()))
+                // 计划之后有新的消息行/来源写入：本次结果**不被采用**，内存视图与
+                // usage 锚点都应保持原状（R16 P1-04）。
+                tracing::debug!("compaction superseded；未采用本次结果，锚点保持不变");
+                (compressed, Some(COMPACTION_SUPERSEDED.to_string()), None)
             }
             Ok(CompactionAppend::SessionMissing) => {
                 // 会话行在落库前被删除 / 重建：不是「写入失败」，按具体原因回报。
-                diverged("compaction session missing");
-                (compressed, Some(COMPACTION_SESSION_MISSING.to_string()))
+                tracing::debug!("compaction session missing；未采用本次结果，锚点保持不变");
+                (
+                    compressed,
+                    Some(COMPACTION_SESSION_MISSING.to_string()),
+                    None,
+                )
             }
             Ok(CompactionAppend::Inserted(boundary_id)) => {
                 if let Some(summary) = compressed
@@ -867,7 +985,7 @@ impl HistoryLoader {
                 }
                 self.invalidate_usage_anchor(key);
                 self.set_anchors_suspended(key, false);
-                (compressed, None)
+                (compressed, None, Some(boundary_id))
             }
             Err(e) => {
                 tracing::error!(
@@ -882,21 +1000,25 @@ impl HistoryLoader {
                 );
                 let reason = e.to_string();
                 diverged(&reason);
-                (compressed, Some(reason))
+                (compressed, Some(reason), None)
             }
         }
     }
 
     /// 对 `history` 做一次摘要压缩（不落库、不改防抖状态）。
     ///
+    /// `plan`：调用方装配好的压缩计划（`PreparedCompaction`，§4.3）。三个入口
+    /// （手动 `/compact`、加载期自动压缩、轮内压缩）都在自己的读快照里装配一次，
+    /// summarize 只消费，**不再二次装配**。
+    ///
     /// `extras`：视图外的补充素材（见 [`SummaryExtras`]）——视图里没有旧摘要时的增量底本，
     /// 以及裁剪后缀视图上被裁掉的前缀（只进摘要输入，不进压缩计划）。
     pub(super) async fn summarize(
         &self,
         history: &[Message],
+        plan: CompressionPlan,
         msg: &BusMessage,
         cancel: &CancellationToken,
-        policy: TailPolicy,
         extras: SummaryExtras<'_>,
         compression: &CompressionSink,
     ) -> SummaryLoad {
@@ -905,8 +1027,9 @@ impl HistoryLoader {
             trimmed_prefix,
             trimmed_prefix_opening,
             allow_count_equal_plan,
+            source_version,
+            source_row,
         } = extras;
-        let plan = assemble_compressed_history(history, &policy);
         // 条数不减（相等）不等于没收益：摘要 + 保头 + 保尾的条数可能与原历史相同，而 token
         // 可能明显更少。手动 /compact 放开这条，交给调用方的 token 收益门判断。
         if plan.to_summarize.is_empty()
@@ -914,6 +1037,9 @@ impl HistoryLoader {
         {
             return SummaryLoad::IneffectivePlan;
         }
+        // 来源版本：调用方必须随材料一起冻结（三个入口都从同一读快照给出）；
+        // 缺失时按「无法证明」处理，不再补读现值（R17 P1-04）——补读会把材料
+        // 之后才发生的来源变化当成本次计划的底本。
         tracing::debug!(
             protected_head = plan.protected_head,
             summarize_messages = plan.to_summarize.len(),
@@ -923,10 +1049,15 @@ impl HistoryLoader {
         // boundary 锚点必须在 apply_summary（可能移除占位符）之前取。
         let (head_until, tail_from) = plan.boundary_anchor_ids();
 
+        // C2（R5 P0-02）：所有摘要素材（被裁掉的前缀、被摘要区、旧摘要）在进入
+        // transcript / 原文摘录 / 静态摘要之前先按聊天正文口径遮码。持久会话行保留原文；
+        // 这里清洗的是交给摘要器外发、以及将成为新持久摘要的那份材料。
+        let sanitized_prefix = sanitize_pairing_materials(trimmed_prefix.to_vec());
+        let sanitized_summarize = sanitize_pairing_materials(plan.to_summarize.clone());
         let merged = merge_prefix_into_summary_material(
-            trimmed_prefix,
+            &sanitized_prefix,
             trimmed_prefix_opening,
-            &plan.to_summarize,
+            &sanitized_summarize,
             SUMMARY_TRANSCRIPT_MAX_CHARS,
         );
         if merged.head_overflows {
@@ -964,14 +1095,72 @@ impl HistoryLoader {
         // 动态摘要 max_tokens：按「被压缩内容 token × 20%」估算预算，
         // 大上下文压缩时给摘要更多空间、尽量保真。
         let content_tokens = estimate_history_tokens(&to_summarize);
-        let previous_summary = plan
+        // 旧摘要可能包含旧附件行，同样先遮码再外发/进 fallback。
+        let previous_summary_clean = plan
             .previous_summary
             .as_deref()
-            .or(fallback_previous_summary);
+            .or(fallback_previous_summary)
+            .map(|summary| {
+                rclaw_store::redact::redact_pairing_codes_in_summary(summary).into_owned()
+            });
+        let previous_summary = previous_summary_clean.as_deref();
         let prompt = build_session_summary_prompt(&to_summarize, msg, previous_summary);
         // fallback 也要带上旧摘要（它在本轮被摘要区之外，只通过 prompt 交给 LLM）：
         // 否则 LLM 失败时新 boundary 会把旧摘要独有的上下文一并丢掉。
         let previous_summary_for_fallback = previous_summary.map(str::to_string);
+        let compressed = plan.compressed;
+        // 来源标记与版本一次读；与计划快照版本不一致时按「未知」处理（本地摘要），
+        // 否则计划之后新写入的 Web 行会把旧材料送去外部。
+        let origin_snapshot = self
+            .session
+            .session_web_origin_snapshot(&msg.channel, &msg.chat_id)
+            .ok()
+            .flatten();
+        let (origin, origin_version, origin_row) = match origin_snapshot {
+            Some((row_id, origin, version)) => (origin, Some(version), Some(row_id)),
+            None => (None, None, None),
+        };
+        // 行主键与来源版本必须同时同计划快照：同键删除重建会让版本号从 0 重来，
+        // 只比版本会误认成「同一来源」。任何一边缺失都不能证明同源，按不满足
+        // 处理（R17 P1-04：不再默认放行）。
+        let row_ok = match (source_row, origin_row) {
+            (Some(expected), Some(actual)) => expected == actual,
+            _ => false,
+        };
+        let admission_origin = if !row_ok {
+            None
+        } else {
+            match (source_version, origin_version) {
+                (Some(expected), Some(actual)) if expected != actual => None,
+                _ => origin,
+            }
+        };
+        let admission = CompactAdmission {
+            entry_ok: msg.entry_ok(),
+            has_web_origin: admission_origin,
+            source_version,
+            from_replay: msg.replayed(),
+        };
+        if !admission.external_allowed() {
+            let summary = rclaw_store::redact::redact_pairing_codes_in_summary(
+                &build_static_fallback_summary(
+                    &to_summarize,
+                    previous_summary_for_fallback.as_deref(),
+                    "会话含免费网页模型来源（或来源未知/入口未开放），按本地摘要处理",
+                ),
+            )
+            .into_owned();
+            return SummaryLoad::Completed(CompletedCompaction {
+                summary_message: context_summary_message(&summary),
+                compressed: apply_summary_to_compressed_history(compressed, &summary),
+                summary,
+                used_fallback: false,
+                used_local_policy: true,
+                head_until,
+                tail_from,
+                source_version: admission.source_version,
+            });
+        }
         let mut status =
             Run::new_with_base("压缩当前会话历史并保留关键上下文", 1, &self.layout.base);
         status.begin_iteration(1);
@@ -1014,8 +1203,6 @@ impl HistoryLoader {
             out = async move { provider.chat(req).await } => out,
         };
 
-        let compressed = plan.compressed;
-
         // LLM 返回非空摘要 → 脱敏后用之（summarizer 可能不听话回显密钥，二次脱敏）。
         let summary_opt: Option<String> = match &outcome {
             Ok(o) => {
@@ -1023,7 +1210,11 @@ impl HistoryLoader {
                 if t.is_empty() {
                     None
                 } else {
-                    Some(redact_sensitive_text(t))
+                    let redacted = redact_sensitive_text(t);
+                    Some(
+                        rclaw_store::redact::redact_pairing_codes_in_summary(&redacted)
+                            .into_owned(),
+                    )
                 }
             }
             // 鉴权 / 网络-连接失败不可经重试解决，中止压缩并原样返回 messages。
@@ -1056,11 +1247,14 @@ impl HistoryLoader {
                     }
                 };
                 (
-                    build_static_fallback_summary(
-                        &to_summarize,
-                        previous_summary_for_fallback.as_deref(),
-                        &reason,
-                    ),
+                    rclaw_store::redact::redact_pairing_codes_in_summary(
+                        &build_static_fallback_summary(
+                            &to_summarize,
+                            previous_summary_for_fallback.as_deref(),
+                            &reason,
+                        ),
+                    )
+                    .into_owned(),
                     true,
                 )
             }
@@ -1070,8 +1264,10 @@ impl HistoryLoader {
             compressed: apply_summary_to_compressed_history(compressed, &summary),
             summary,
             used_fallback,
+            used_local_policy: false,
             head_until,
             tail_from,
+            source_version: admission.source_version,
         })
     }
 
@@ -1308,14 +1504,14 @@ mod anchor_checkpoint_tests {
         // 上限介于两者之间：按剪枝视图量 → 完整；关掉 microcompact 按原始字节量 → 裁成后缀。
         let limit = (raw_bytes + pruned_bytes) / 2;
         let HistoryLoad::Messages(view) =
-            loader_with(&opts(limit, true)).trim_full_view(full.clone())
+            loader_with(&opts(limit, true)).trim_full_view(full.clone(), None)
         else {
             panic!("trim 不会取消");
         };
         assert!(view.provenance.complete);
         assert_eq!(view.messages.len(), full.len());
         let HistoryLoad::Messages(raw_view) =
-            loader_with(&opts(limit, false)).trim_full_view(full.clone())
+            loader_with(&opts(limit, false)).trim_full_view(full.clone(), None)
         else {
             panic!("trim 不会取消");
         };
@@ -1327,7 +1523,7 @@ mod anchor_checkpoint_tests {
         let expected_kept = trim_history_for_request(pruned.clone(), 100, limit).len();
         assert!(expected_kept >= 1 && expected_kept < full.len());
         let HistoryLoad::Messages(view) =
-            loader_with(&opts(limit, true)).trim_full_view(full.clone())
+            loader_with(&opts(limit, true)).trim_full_view(full.clone(), None)
         else {
             panic!("trim 不会取消");
         };
@@ -1491,6 +1687,8 @@ mod anchor_checkpoint_tests {
             head_until: None,
             tail_from: 0,
             used_fallback: false,
+            used_local_policy: false,
+            source_version: None,
         };
         // 先记一个锚点；`/compact` 口径（内存视图未切换）落库失败：什么都没生效，锚点
         // 既不失效也不挂起。

@@ -22,6 +22,7 @@ fn variant(block: &ContentBlock) -> &'static str {
         ContentBlock::Reasoning { .. } => "reasoning",
         ContentBlock::ToolUse { .. } => "tool_use",
         ContentBlock::ToolResult { .. } => "tool_result",
+        ContentBlock::AttachmentRef { .. } => "attachment_ref",
     }
 }
 

@@ -240,7 +240,12 @@ impl TurnManager {
         else {
             return false;
         };
-        push_parked(queue, msg.clone());
+        if !push_parked(queue, msg.clone()) {
+            // 队列上限丢弃：带 Web 票据的发送在这里收口（R3 P1-04）并给失败回执。
+            drop(merges);
+            self.reject_pending_web_ticket(msg);
+            self.notify_dropped(msg);
+        }
         true
     }
 
@@ -252,7 +257,13 @@ impl TurnManager {
             let mut merges = self.merges();
             if let Some(queue) = merges.parked.get_mut(&chat) {
                 // 另一条路由路径（turn 外壳的残留重路由）先一步停下了消息：排在后面。
-                push_parked(queue, msg);
+                // 队列满意味着这条消息被丢弃——按票据收口后再返回。
+                let pushed = push_parked(queue, msg.clone());
+                drop(merges);
+                if !pushed {
+                    self.reject_pending_web_ticket(&msg);
+                    self.notify_dropped(&msg);
+                }
                 return;
             }
             merges
@@ -274,7 +285,7 @@ impl TurnManager {
                     return;
                 };
                 match self.offer(&TurnKey::from_msg(&msg), &msg) {
-                    Spawned::Yes => {}
+                    Spawned::Yes | Spawned::Dropped => {}
                     Spawned::Merging | Spawned::GateHeld if since.elapsed() < MERGE_RETRY_MAX => {
                         break;
                     }
@@ -387,10 +398,17 @@ impl TurnManager {
     /// 通知、bot 交接）只把配对码遮掉、照常处理：整条丢掉的话，等它结果的那一方会一直等
     /// 下去。
     pub(super) async fn intercept_pairing_code(&self, mut msg: BusMessage) -> Option<BusMessage> {
-        use rclaw_store::redact::{contains_pairing_code, redact_pairing_codes};
+        use rclaw_store::redact::{
+            contains_pairing_code_in_chat_text, contains_pairing_code_in_filename,
+            redact_pairing_codes_in_summary,
+        };
+        // R6 P0-03：文件名式候选（前缀内部含空白、紧邻字母）藏在附件提示行/摘要
+        // 包装里时聊天正文规则可能漏检，两个口径一起判。
         let found = [&msg.content, &msg.display_content, &msg.model_content]
             .into_iter()
-            .any(|text| contains_pairing_code(text));
+            .any(|text| {
+                contains_pairing_code_in_chat_text(text) || contains_pairing_code_in_filename(text)
+            });
         if !found {
             return Some(msg);
         }
@@ -401,13 +419,26 @@ impl TurnManager {
                 source = ?msg.source(),
                 "内部消息里带着多端同步的配对码，已遮掉"
             );
+            // R6 P0-03：检测用哪个口径，遮盖就用配套的实现（摘要口径含嵌入候选）。
+            // 遮完仍命中（极端残片）就整段移除材料，但不丢弃内部消息的收尾语义。
             for text in [
                 &mut msg.content,
                 &mut msg.display_content,
                 &mut msg.model_content,
             ] {
-                let masked = redact_pairing_codes(text).into_owned();
-                *text = masked;
+                let masked = redact_pairing_codes_in_summary(text).into_owned();
+                if contains_pairing_code_in_chat_text(&masked)
+                    || contains_pairing_code_in_filename(&masked)
+                {
+                    tracing::warn!(
+                        channel = %msg.channel,
+                        chat_id = %msg.chat_id,
+                        "内部消息的配对码遮盖后仍命中，已整段移除该内容"
+                    );
+                    *text = "[含多端同步配对码的内容已移除]".to_string();
+                } else {
+                    *text = masked;
+                }
             }
             return Some(msg);
         }
@@ -416,6 +447,9 @@ impl TurnManager {
             chat_id = %msg.chat_id,
             "用户消息里带着多端同步的配对码：没有保存，也没有交给模型"
         );
+        // C2：消息在这里被丢弃——带 Web 票据的发送必须同步收口（pending-only），
+        // 否则票据会一直等到 TTL/重启（设计 §4.1 交接处收尾）。
+        self.reject_pending_web_ticket(&msg);
         let _ = self
             .outbound_tx
             .send(BusMessage::new(
@@ -550,16 +584,18 @@ impl TurnManager {
     }
 }
 
-fn push_parked(queue: &mut VecDeque<Parked>, msg: BusMessage) {
+/// 返回 false = 队列已满、这条消息被丢弃（调用方负责按票据收口）。
+fn push_parked(queue: &mut VecDeque<Parked>, msg: BusMessage) -> bool {
     if queue.len() >= PARKED_MAX {
         tracing::warn!(
             "等着重投的消息太多，丢弃新到的一条 ({}:{})",
             msg.channel,
             msg.chat_id
         );
-        return;
+        return false;
     }
     queue.push_back(Parked::new(msg));
+    true
 }
 
 #[cfg(test)]

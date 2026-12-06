@@ -29,11 +29,13 @@ pub mod skills;
 pub mod soul;
 pub mod sync_db;
 pub mod toml_file;
+pub mod web_store;
 pub mod workflow_home;
 
 pub use bots::{
     is_valid_bot_name, is_valid_group_id, BotDef, BotStore, GroupActivity, GroupLine, GroupRoom,
-    GroupStore, GROUP_ACTIVITY_MAX, GROUP_LOG_MAX_LINES, GROUP_MAX_MEMBERS, GROUP_MIN_MEMBERS,
+    GroupStore, WebMember, GROUP_ACTIVITY_MAX, GROUP_LOG_MAX_LINES, GROUP_MAX_MEMBERS,
+    GROUP_MIN_MEMBERS,
 };
 pub use cron_store::{CronJob, CronKind};
 pub use db::Db;
@@ -54,10 +56,10 @@ pub use path_util::{percent_encode_key, resolve_within_base, validate_agent_path
 pub use redact::{redact_sensitive_shell_command, redact_sensitive_text};
 pub use session::{
     append_message, append_tool_chain, clear_session, load_history, repair_tool_chains,
-    session_title_key, synthesize_aborted_tool_results, tool_use_counts, FileCheckpointRecord,
-    MessageOrigin, RawMessageRow, SearchRow, SessionDeleteSync, SessionStats, SessionStore,
-    SessionSummary, ToolCallMetaRecord, ToolChainDetail, ToolResultDetail, UsageAnchorRecord,
-    ABORTED_TOOL_RESULT_PLACEHOLDER,
+    session_title_key, synthesize_aborted_tool_results, tool_use_counts, AttachmentCopyRef,
+    FileCheckpointRecord, MessageOrigin, RawMessageRow, SearchRow, SessionDeleteSync, SessionStats,
+    SessionStore, SessionSummary, ToolCallMetaRecord, ToolChainDetail, ToolResultDetail,
+    UsageAnchorRecord, ABORTED_TOOL_RESULT_PLACEHOLDER,
 };
 pub use skills::SkillSummary;
 pub use soul::{

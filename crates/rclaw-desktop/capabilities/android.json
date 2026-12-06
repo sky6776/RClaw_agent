@@ -1,0 +1,7 @@
+{
+  "identifier": "default-android",
+  "description": "RClaw Android 主窗口默认能力（首窗与同进程重建标签）。",
+  "platforms": ["android"],
+  "windows": ["main", "main-*"],
+  "permissions": ["core:default"]
+}

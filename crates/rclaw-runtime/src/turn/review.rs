@@ -170,6 +170,12 @@ pub(super) fn render_message_content(message: &Message) -> String {
                 "[{kind:?} attachment: {}]",
                 truncate_chars(url, 200)
             )),
+            ContentBlock::AttachmentRef {
+                path, name, mime, ..
+            } => parts.push(format!(
+                "[attachment: {name} ({mime}) at {}]",
+                truncate_chars(path, 200)
+            )),
             ContentBlock::Reasoning { reasoning_content } => parts.push(format!(
                 "[reasoning: {}]",
                 truncate_chars(reasoning_content, 800)

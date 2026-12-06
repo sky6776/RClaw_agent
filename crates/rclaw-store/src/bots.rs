@@ -200,11 +200,15 @@ pub const GROUP_MAX_MEMBERS: usize = 6;
 pub struct GroupLine {
     /// 单调递增序号（水位线锚点）。
     pub seq: u64,
-    /// 发言者：`"user"` 或 `"bot:<name>"`。
+    /// 发言者：`"user"` / `"bot:<name>"` / `"web:<canonical>"`。
     pub who: String,
     pub text: String,
     /// unix 秒。
     pub ts: i64,
+    /// 可信来源（服务端 `push_line` 按 who 写入；投影只认这个字段，
+    /// 不把正文里伪造的 `用户：` / `@名字` 当来源，§21.4/§27.6）。
+    #[serde(default)]
+    pub source: String,
 }
 
 /// 一条活动流记录（非发言类事件：排队/工作/弃权/收敛/超时等）。
@@ -220,13 +224,46 @@ pub struct GroupActivity {
     pub detail: Option<String>,
 }
 
+/// 群聊免费网页模型成员（§20.4 / §21.4）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebMember {
+    /// 厂商 id（`WebVendor::id()`）。
+    pub vendor: String,
+    /// canonical 模型 id（`<vendor>/<encoded>`）。
+    pub model: String,
+    /// 房间显示名（房内唯一，支持 Unicode）。
+    pub label: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub search: bool,
+}
+
+impl WebMember {
+    /// 成员 id：`web:<canonical>`。
+    pub fn member_id(&self) -> String {
+        format!("web:{}", self.model)
+    }
+}
+
 /// 群聊房间（`agent/bots/groups/<id>.json`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupRoom {
     pub id: String,
     pub name: String,
+    /// 房间实例身份（§4.4，R15 P1-06）：创建时生成、跨保存保留；删除后新房间
+    /// 重新生成。与 version 一起证明「仍是同一例」，旧 JSON 恢复不能冒用。
+    #[serde(default)]
+    pub instance_id: String,
+    /// 单调版本号（§4.4）：每次 CAS 保存 +1，`0` 仅存在于尚未落盘的新房间。
+    /// 陈旧快照的保存会因版本不匹配被拒绝（防删除后旧快照复活）。
+    #[serde(default)]
+    pub version: u64,
     /// 成员 bot 名（2..=6，创建时校验）。
     pub members: Vec<String>,
+    /// 免费网页模型成员（新字段；不做旧房间升级）。
+    #[serde(default)]
+    pub web_members: Vec<WebMember>,
     pub created_ts: i64,
     /// 下一条消息的 seq。
     #[serde(default)]
@@ -234,6 +271,10 @@ pub struct GroupRoom {
     /// 是否有编排正在进行（用户发送后、收敛/封顶前为 true）。
     #[serde(default)]
     pub running: bool,
+    /// 当前运行的唯一标记（总结/编排的所有权见证；空 = 无运行）。收尾清理只在
+    /// 标记仍是自己这一次运行时执行（R15 P1-07）。
+    #[serde(default)]
+    pub run_marker: String,
     /// 房间日志（有界）。
     #[serde(default)]
     pub lines: Vec<GroupLine>,
@@ -247,7 +288,8 @@ pub struct GroupRoom {
 
 impl GroupRoom {
     /// 创建新房间（校验成员数与成员名）。
-    pub fn new(id: &str, name: &str, members: Vec<String>, created_ts: i64) -> Result<Self> {
+    /// 房间 id/名的共同校验（新建路径与纯 web 房间共用）。
+    fn validate_room_header(id: &str, name: &str) -> Result<String> {
         if !is_valid_group_id(id) {
             return Err(StoreError::InvalidPath(format!("非法群聊 id: {id}")));
         }
@@ -255,6 +297,11 @@ impl GroupRoom {
         if name.is_empty() || name.chars().count() > 40 {
             return Err(StoreError::Other("群聊名须为 1..=40 字符".into()));
         }
+        Ok(name.to_string())
+    }
+
+    pub fn new(id: &str, name: &str, members: Vec<String>, created_ts: i64) -> Result<Self> {
+        let name = Self::validate_room_header(id, name)?;
         let members: Vec<String> = members.into_iter().map(|m| m.trim().to_string()).collect();
         if members.iter().any(|m| !is_valid_bot_name(m)) {
             return Err(StoreError::Other("群成员名非法".into()));
@@ -273,25 +320,143 @@ impl GroupRoom {
         Ok(GroupRoom {
             id: id.to_string(),
             name: name.to_string(),
+            instance_id: new_room_instance_id(),
+            version: 0,
             members,
+            web_members: Vec::new(),
             created_ts,
             next_seq: 1,
             running: false,
+            run_marker: String::new(),
             lines: Vec::new(),
             watermarks: BTreeMap::new(),
             activities: Vec::new(),
         })
     }
 
+    /// 创建含免费模型成员的房间（bot + web 合计 2..=6；member_id/label 房内唯一）。
+    pub fn new_with_web(
+        id: &str,
+        name: &str,
+        members: Vec<String>,
+        web_members: Vec<WebMember>,
+        created_ts: i64,
+    ) -> Result<Self> {
+        // 统一构造：人数 2..=6 只按「bot + web 总数」校验（1 bot + 1 web 合法，
+        // 纯 web 也合法）；bot 名本身仍逐条校验合法性与唯一性。
+        let name = Self::validate_room_header(id, name)?;
+        let members: Vec<String> = members.into_iter().map(|m| m.trim().to_string()).collect();
+        if members.iter().any(|member| !is_valid_bot_name(member)) {
+            return Err(StoreError::Other("群成员名非法".into()));
+        }
+        if members
+            .iter()
+            .any(|member| members.iter().filter(|other| *other == member).count() > 1)
+        {
+            return Err(StoreError::Other("群成员不得重复".into()));
+        }
+        let mut room = GroupRoom {
+            id: id.to_string(),
+            name,
+            instance_id: new_room_instance_id(),
+            version: 0,
+            members,
+            web_members: Vec::new(),
+            created_ts,
+            next_seq: 1,
+            running: false,
+            run_marker: String::new(),
+            lines: Vec::new(),
+            watermarks: BTreeMap::new(),
+            activities: Vec::new(),
+        };
+        let total = room.members.len() + web_members.len();
+        if !(GROUP_MIN_MEMBERS..=GROUP_MAX_MEMBERS).contains(&total) {
+            return Err(StoreError::Other(format!(
+                "群成员数（bot + 免费模型）须在 {GROUP_MIN_MEMBERS}..={GROUP_MAX_MEMBERS}"
+            )));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut labels = std::collections::BTreeSet::new();
+        for member in &room.members {
+            ids.insert(format!("bot:{member}"));
+            labels.insert(member.to_lowercase());
+        }
+        let web_members: Vec<WebMember> = web_members
+            .into_iter()
+            .map(|mut member| {
+                member.label = member.label.trim().to_string();
+                member
+            })
+            .collect();
+        for member in &web_members {
+            if !member.model.starts_with(&format!("{}/", member.vendor)) {
+                return Err(StoreError::Other(format!(
+                    "免费模型成员「{}」的模型 id 与厂商不匹配",
+                    crate::redact::safe_display_text(&member.label, "未知模型")
+                )));
+            }
+            if !ids.insert(member.member_id()) {
+                return Err(StoreError::Other("同一免费模型只能入群一次".into()));
+            }
+            let label = member.label.trim();
+            if label.is_empty() || label.chars().count() > 20 {
+                return Err(StoreError::Other("免费模型显示名须为 1..=20 字符".into()));
+            }
+            if !labels.insert(label.to_lowercase()) {
+                return Err(StoreError::Other(format!("显示名「{label}」在房内重复")));
+            }
+        }
+        room.web_members = web_members;
+        Ok(room)
+    }
+
+    /// 成员 id 列表（bot: 前缀 / web: 前缀），用于水位线与 @mention。
+    pub fn member_ids(&self) -> Vec<String> {
+        let mut out = self
+            .members
+            .iter()
+            .map(|member| format!("bot:{member}"))
+            .collect::<Vec<_>>();
+        out.extend(self.web_members.iter().map(WebMember::member_id));
+        out
+    }
+
+    /// 按显示名解析 @mention 到成员 id（bot 名或 web label）。
+    pub fn member_id_for_label(&self, label: &str) -> Option<String> {
+        let lower = label.to_lowercase();
+        if let Some(member) = self
+            .members
+            .iter()
+            .find(|member| member.to_lowercase() == lower)
+        {
+            return Some(format!("bot:{member}"));
+        }
+        self.web_members
+            .iter()
+            .find(|member| member.label.to_lowercase() == lower)
+            .map(WebMember::member_id)
+    }
+
     /// 追加一条发言并按需裁剪；返回其 seq。
     pub fn push_line(&mut self, who: &str, text: &str, ts: i64) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
+        let source = if who == "user" {
+            "user"
+        } else if who.starts_with("bot:") {
+            "bot"
+        } else if who.starts_with("web:") {
+            "web"
+        } else {
+            "internal"
+        };
         self.lines.push(GroupLine {
             seq,
             who: who.to_string(),
             text: text.to_string(),
             ts,
+            source: source.to_string(),
         });
         if self.lines.len() > GROUP_LOG_MAX_LINES {
             let drop = self.lines.len() - GROUP_LOG_MAX_LINES;
@@ -333,6 +498,27 @@ impl GroupRoom {
 pub struct GroupStore {
     groups_dir: PathBuf,
 }
+
+/// 群房间实例身份：跨进程唯一性只需在本机范围内（创建只由本机 GUI 执行）。
+fn new_room_instance_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{:x}-{:x}-{:x}",
+        std::process::id(),
+        nanos,
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// 群房间读-改-写的共享临界区（§4.4）：同一进程内所有 `GroupStore` 实例共用，
+/// 版本比较 + 原子替换在锁内一体完成。群命令只在本机 GUI 进程执行，跨进程写入
+/// 不属于该存储的合同（工作区直接改文件会因版本不匹配被拒绝）。
+static GROUP_CRITICAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl GroupStore {
     /// `base` 为 agent 存储根。
@@ -386,16 +572,87 @@ impl GroupStore {
         serde_json::from_slice(&raw).map_err(StoreError::Json)
     }
 
-    /// 保存房间（读-改-写在调用方完成）。
-    pub fn save(&self, room: &GroupRoom) -> Result<()> {
-        let path = self.room_path(&room.id)?;
-        ensure_dir(&self.groups_dir)?;
-        let body = serde_json::to_vec(room).map_err(StoreError::Json)?;
-        atomic_write(&path, &body)
+    /// 新建房间：只在文件**明确不存在**时创建（`version` 必须为 0，写入 1）。
+    /// 已存在 → 冲突；读取失败（非 NotFound）→ IO 错误，绝不当作「缺席新建」
+    ///（R15 P1-06）。
+    pub fn create(&self, room: &mut GroupRoom) -> Result<()> {
+        self.write_cas(room, true)
     }
 
-    /// 删除房间。
+    /// 更新已存在的房间（调用方完成读-改-写）。**版本 CAS**（§4.4）：成功时把
+    /// `room.version` 推进到刚写入的版本，同一对象可继续做下一次保存；陈旧快照
+    /// （版本不等于磁盘）与「删除后旧快照复活」都返回错误，磁盘内容不变。
+    /// 文件不存在（含 version 0 的旧快照）一律失败——新建必须走 [`Self::create`]。
+    pub fn save(&self, room: &mut GroupRoom) -> Result<()> {
+        self.write_cas(room, false)
+    }
+
+    fn write_cas(&self, room: &mut GroupRoom, allow_create: bool) -> Result<()> {
+        let _guard = GROUP_CRITICAL
+            .lock()
+            .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
+        let path = self.room_path(&room.id)?;
+        ensure_dir(&self.groups_dir)?;
+        let current = match std::fs::read(&path) {
+            Ok(raw) => Some(serde_json::from_slice::<GroupRoom>(&raw).map_err(StoreError::Json)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(StoreError::Io(error)),
+        };
+        let next = match (current.as_ref(), allow_create) {
+            // 新建：目标必须缺席，内存对象必须是未落盘的新房间。
+            (None, true) if room.version == 0 => 1,
+            (None, true) => {
+                return Err(StoreError::Other(format!(
+                    "群聊 {} 的新建对象带着已落盘版本 {}",
+                    room.id, room.version
+                )))
+            }
+            (Some(_), true) => {
+                return Err(StoreError::Other(format!("群聊 {} 已存在", room.id)));
+            }
+            // 更新：文件必须在，且磁盘版本必须等于本对象读到的版本。
+            (None, false) => {
+                return Err(StoreError::Other(format!(
+                    "群聊 {} 不存在或已被删除，旧快照不能再写回",
+                    room.id
+                )))
+            }
+            (Some(current), false) if current.version == room.version => {
+                // 版本相同还要实例相同：删除重建后版本可重来，实例 ID 不会。
+                if current.instance_id != room.instance_id {
+                    return Err(StoreError::Other(format!(
+                        "群聊 {} 的实例身份已变化（删除后重建），旧快照不能再写回",
+                        room.id
+                    )));
+                }
+                current.version + 1
+            }
+            (Some(current), false) => {
+                return Err(StoreError::Other(format!(
+                    "群聊 {} 已被其他操作修改（磁盘版本 {}，本次基于 {}），请刷新后重试",
+                    room.id, current.version, room.version
+                )))
+            }
+        };
+        let mut stored = room.clone();
+        stored.version = next;
+        // 旧房间（无实例 ID）第一次成功更新时物化实例身份，之后删除重建不可复用。
+        if stored.instance_id.is_empty() {
+            stored.instance_id = new_room_instance_id();
+        }
+        let body = serde_json::to_vec(&stored).map_err(StoreError::Json)?;
+        atomic_write(&path, &body)?;
+        // 只有磁盘写成功才推进内存版本/实例：写失败时对象仍与磁盘一致，可原样重试。
+        room.version = next;
+        room.instance_id = stored.instance_id;
+        Ok(())
+    }
+
+    /// 删除房间（与保存共用临界区；删除后旧快照的保存会因版本不匹配被拒绝）。
     pub fn delete(&self, id: &str) -> Result<bool> {
+        let _guard = GROUP_CRITICAL
+            .lock()
+            .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
         let path = self.room_path(id)?;
         if !path.exists() {
             return Ok(false);
@@ -536,7 +793,7 @@ mod tests {
         let mut room = GroupRoom::new("abcd1234", "组", vec!["a".into(), "b".into()], 7).unwrap();
         room.push_line("user", "hi", 1);
         room.push_activity("settled", "", None, 2);
-        store.save(&room).unwrap();
+        store.create(&mut room).unwrap();
 
         let loaded = store.get("abcd1234").unwrap();
         assert_eq!(loaded.name, "组");

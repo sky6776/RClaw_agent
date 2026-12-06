@@ -96,9 +96,184 @@ use helpers::*;
 pub use helpers::{is_dos_device_name, open_regular_file};
 
 mod pdf;
+pub mod trusted_dir;
 // ===========================================================================
 // read
 // ===========================================================================
+
+// 当前 turn 的会话作用域（task-local，由 runtime 的 turn 外壳注入）。
+// 附件读取授权以持久记录为准（R19-01）：副本只有在发送被接受并落库后，才属于
+// 该会话的「已确认发送」。没有会话作用域的读取一律拒绝（fail-closed）。
+tokio::task_local! {
+    static ATTACHMENT_SCOPE: AttachmentScope
+}
+
+/// 附件读取作用域：会话键 + 可撤销令牌（子代理 detach 时由父轮置位）。
+#[derive(Clone)]
+pub struct AttachmentScope {
+    pub channel: String,
+    pub chat_id: String,
+    /// 撤销后本作用域不再提供读取（detach/任务结束）。
+    pub revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl AttachmentScope {
+    pub fn revoked(&self) -> bool {
+        self.revoked
+            .as_ref()
+            .map(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+    }
+}
+
+/// 在给定会话作用域内执行 future（turn 外壳注入；子代理前台内联自然继承）。
+pub fn scope_attachment_chat<F>(
+    channel: String,
+    chat_id: String,
+    fut: F,
+) -> impl std::future::Future<Output = F::Output>
+where
+    F: std::future::Future,
+{
+    ATTACHMENT_SCOPE.scope(
+        AttachmentScope {
+            channel,
+            chat_id,
+            revoked: None,
+        },
+        fut,
+    )
+}
+
+/// 在给定作用域（含撤销令牌）内执行 future（子代理继承用）。
+pub fn scope_attachment_shared<F>(
+    scope: AttachmentScope,
+    fut: F,
+) -> impl std::future::Future<Output = F::Output>
+where
+    F: std::future::Future,
+{
+    ATTACHMENT_SCOPE.scope(scope, fut)
+}
+
+/// 当前 task 的附件作用域（无作用域返回 None）。
+pub fn current_attachment_scope() -> Option<AttachmentScope> {
+    ATTACHMENT_SCOPE.try_with(|scope| scope.clone()).ok()
+}
+
+/// 持久记录中的附件副本身份（回查结果）。
+#[derive(Clone, Debug)]
+pub struct PersistedAttachment {
+    pub file_name: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// 持久附件查找钩子：`(channel, chat_id, send_id, index) -> 副本身份`。
+///
+/// 由宿主（rclaw-runtime）注册，实现必须只在该会话自己的已落库行里查找——
+/// 这样发送被拒/取消不留许可，重启与淘汰后历史仍可读，删除会话即撤销。
+pub type AttachmentLookupHook =
+    dyn Fn(&str, &str, &str, usize) -> Option<PersistedAttachment> + Send + Sync;
+
+static ATTACHMENT_LOOKUP_HOOK: OnceLock<StdMutex<Option<Arc<AttachmentLookupHook>>>> =
+    OnceLock::new();
+
+/// 注册持久附件查找钩子（重复注册以最后一次为准）。
+pub fn set_attachment_lookup_hook(hook: Arc<AttachmentLookupHook>) {
+    let slot = ATTACHMENT_LOOKUP_HOOK.get_or_init(|| StdMutex::new(None));
+    *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(hook);
+}
+
+fn lookup_persisted_attachment(
+    channel: &str,
+    chat_id: &str,
+    send_id: &str,
+    index: usize,
+) -> Option<PersistedAttachment> {
+    let slot = ATTACHMENT_LOOKUP_HOOK.get()?;
+    let hook = slot
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()?;
+    hook(channel, chat_id, send_id, index)
+}
+
+/// `read` 的受信附件分支：按登记条目经受信目录链打开**同一副本**，读全部字节后
+/// 核对 sha256/size，再按媒体/文本返回（媒体走 data URI，与路径读取同一编码）。
+fn read_verified_attachment(base: &Path, input: &Value) -> ToolResult {
+    let Some(send_id) = input.get("send_id").and_then(|v| v.as_str()) else {
+        return ToolResult::err("attachment.send_id 缺失");
+    };
+    let Some(index) = input.get("index").and_then(|v| v.as_u64()) else {
+        return ToolResult::err("attachment.index 缺失");
+    };
+    // 授权以持久记录为准（R19-01）：读取必须发生在发送它的会话轮次内，
+    // 且该发送已被接受落库（未确认/被拒/已删除的发送查不到）。
+    let Some(scope) = ATTACHMENT_SCOPE.try_with(|scope| scope.clone()).ok() else {
+        return ToolResult::err("附件读取缺少会话上下文（仅发送该附件后的对话轮内可读）");
+    };
+    if scope.revoked() {
+        return ToolResult::err("附件读取上下文已失效（子任务已转后台或结束），请让用户重新发送");
+    }
+    let Some(entry) =
+        lookup_persisted_attachment(&scope.channel, &scope.chat_id, send_id, index as usize)
+    else {
+        return ToolResult::err("该附件不属于当前会话的已确认发送（或已被清理），请让用户重新发送");
+    };
+    let chain = crate::files::trusted_dir::DirChain::open(
+        base,
+        Path::new(".attachments")
+            .join(format!("{}/{}", send_id, index))
+            .as_path(),
+    );
+    let Ok(chain) = chain else {
+        return ToolResult::err("附件副本目录不可用");
+    };
+    let Ok(file) = chain.open_read(&entry.file_name) else {
+        return ToolResult::err("附件副本不可读");
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_MEDIA_FILE_SIZE + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return ToolResult::err("附件副本读取失败");
+    }
+    if bytes.len() as u64 != entry.size {
+        return ToolResult::err("附件副本与发送时不一致（大小），请让用户重新发送");
+    }
+    let digest = Sha256::digest(&bytes);
+    let sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    if sha256 != entry.sha256 {
+        return ToolResult::err("附件副本与发送时不一致（摘要），请让用户重新发送");
+    }
+    match media_type_from_name(&entry.file_name) {
+        Some((kind, mime)) => media_data_uri_from_bytes(bytes, &entry.file_name, kind, mime),
+        None => {
+            // 文本副本：按字节预算截断输出（副本通常 ≤ 数 MB；预算法与 read 相同）。
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            let truncated = text.len() > READ_MAX_OUTPUT_BYTES;
+            if truncated {
+                let mut cut = READ_MAX_OUTPUT_BYTES;
+                while !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                text.truncate(cut);
+                text.push_str(
+                    "
+…（已截断，完整内容请让用户重新发送后分段读取）",
+                );
+            }
+            ToolResult::ok(format!(
+                "[read-metadata: sha256={sha256} bytes={}]
+{}",
+                entry.size, text
+            ))
+        }
+    }
+}
 
 pub struct Read {
     base: PathBuf,
@@ -126,6 +301,7 @@ impl Tool for Read {
             "type":"object",
             "properties":{
                 "path":{"type":"string","description":format!("Absolute local path, or path relative to {}/ (outside it requires unrestricted access)", base_str(&self.base))},
+                "attachment":{"type":"object","description":"受信附件引用（发送副本）：{\"send_id\":string,\"index\":number}。优先于 path。"},
                 "url":{"type":"string","description":"Optional http(s) media URL to attach directly"},
                 "offset":{"type":"integer","minimum":0,"description":"起始行号（0 基，默认 0），用于大文件分页读取"},
                 "limit":{"type":"integer","minimum":1,"description":format!("最多返回的行数（默认 {READ_DEFAULT_LIMIT}）")},
@@ -137,6 +313,10 @@ impl Tool for Read {
         if let Some(url) = get_str(&input, "url") {
             return attach_remote_media(url);
         }
+        // 受信附件引用（A03/C3）：send_id + index 经登记副本读取，不走路径。
+        if let Some(att) = input.get("attachment") {
+            return read_verified_attachment(&self.base, att);
+        }
         let path = match get_str(&input, "path") {
             Some(p) => p,
             None => return ToolResult::err("缺少 'path' 或 'url' 字段"),
@@ -145,6 +325,14 @@ impl Tool for Read {
             Ok(path) => path,
             Err(error) => return error,
         };
+        // §17.4/§18.4：`.attachments/` 是发送时冻结的不可变副本，只能经受信附件通道
+        // 读取。普通 read 工具再按路径重读会把「已偏离确认摘要」的内容送进上下文，
+        // 因此这里一律拒绝（A03）。
+        if path.starts_with(self.base.join(".attachments")) {
+            return ToolResult::err(
+                "附件副本不能直接读取：请通过附件通道发送，或先把文件复制到工作区其他位置",
+            );
+        }
         let path = path.to_string_lossy().into_owned();
         // offset/limit 解析前移到媒体分支之前：PDF 文本路径需要它们做行分页。
         // 副作用（既定设计决策，ADR-0003）：无效 offset/limit 在媒体路径上现在会先报
@@ -270,6 +458,10 @@ impl Tool for WriteFile {
             Ok(path) => path,
             Err(error) => return error,
         };
+        // §17.4：附件副本是不可变身份，任何写工具都不得改写/重建它。
+        if path.starts_with(self.base.join(".attachments")) {
+            return ToolResult::err("附件副本不可修改：请先复制到工作区其他位置");
+        }
         // 工作区根自己的条目（`agent` / `./agent` / 其绝对路径）不能当文件写：根是真实目录时
         // atomic_write 会拒绝目录，但根是符号链接（`agent -> /data/real`）时 rename 会把这个
         // 入口换成一个普通文件，工作区就此失联。
@@ -479,6 +671,10 @@ impl Tool for EditFile {
             Ok(path) => path.to_string_lossy().into_owned(),
             Err(error) => return error,
         };
+        // §17.4：附件副本是不可变身份，任何写工具都不得改写/重建它。
+        if std::path::Path::new(&path).starts_with(self.base.join(".attachments")) {
+            return ToolResult::err("附件副本不可修改：请先复制到工作区其他位置");
+        }
         let expected_sha256 = get_str(&input, "expected_sha256");
         if input.get("expected_sha256").is_some() && expected_sha256.is_none() {
             return ToolResult::err("expected_sha256 必须是字符串");

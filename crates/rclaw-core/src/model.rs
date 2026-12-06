@@ -59,6 +59,34 @@ pub enum ContentBlock {
     #[serde(rename = "media_url")]
     MediaUrl { kind: MediaKind, url: String },
 
+    /// 用户显式选择的本地附件引用（网页免费模型接入用）。
+    ///
+    /// 与 [`ContentBlock::MediaUrl`] 的区别：MediaUrl 是「已经编码好的媒体」，
+    /// 本块只记录工作区内的**不可变副本**路径与身份；付费路径把它渲染成
+    /// `[附件]` 文本供 agent 的 `read` 工具定位，网页模型路径直接读取副本字节上传。
+    ///
+    /// `path` 指向服务端复制并校验过的副本（不是用户源文件），因此发送后源文件
+    /// 被替换不会影响已落库的引用。
+    #[serde(rename = "attachment_ref")]
+    AttachmentRef {
+        /// 工作区相对路径（不可变副本）。
+        path: String,
+        /// 原始文件名（用于展示与上传）。
+        name: String,
+        /// 服务端嗅探的 MIME。
+        mime: String,
+        /// 副本字节数。
+        size: u64,
+        /// 副本 SHA-256（小写 hex）。
+        sha256: String,
+        /// 复制该副本的发送 id（Web 路径必须与本次票据一致，§16.5/§17.4）。
+        #[serde(default)]
+        send_id: String,
+        /// 绑定的厂商 id（空 = 付费/未绑定；Web 上传必须与当前厂商一致）。
+        #[serde(default)]
+        vendor: String,
+    },
+
     /// 思考/推理内容（DeepSeek 思考模式、智谱 GLM 思考模式等）。
     ///
     /// 关键约束：发生工具调用的轮次，后续请求必须**完整回传** assistant 的

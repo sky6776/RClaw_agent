@@ -9,6 +9,12 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
+    headers: {
+      // 与 tauri.conf.json 的打包 CSP 对齐：开发页同样禁止子帧/对象，
+      // 宿主凭据录入的「受保护顶层文档」前提在 dev 下也成立。
+      "Content-Security-Policy":
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: http://127.0.0.1:*; connect-src 'self' data: blob: ws: http://localhost:1420; worker-src 'self' blob:; frame-src 'none'; child-src 'none'; object-src 'none'",
+    },
   },
   build: {
     outDir: "dist",

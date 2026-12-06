@@ -185,6 +185,14 @@ impl Provider for SwappableProvider {
             .unwrap_or(false)
     }
 
+    fn supports_tools(&self) -> bool {
+        // 工具能力跟随被包装的 provider（普通 API provider 恒 true）。
+        self.state
+            .read()
+            .map(|state| state.inner.supports_tools())
+            .unwrap_or(true)
+    }
+
     fn current_identity(&self) -> Option<(String, String)> {
         self.state.read().ok().map(|state| {
             (
@@ -220,6 +228,16 @@ impl Provider for SwappableProvider {
         provider
             .chat_stream_reasoning(req, on_text, on_reasoning)
             .await
+    }
+
+    async fn chat_web(
+        &self,
+        input: crate::web::projection::WebChatInput<'_>,
+        on_text: OnText,
+        on_reasoning: OnReasoning,
+    ) -> Result<ChatOutcome> {
+        let provider = self.state.read().map_err(|_| lock_err())?.inner.clone();
+        provider.chat_web(input, on_text, on_reasoning).await
     }
 }
 

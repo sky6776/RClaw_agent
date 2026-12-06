@@ -71,6 +71,9 @@ fn render_message(index: usize, message: &Message, max_chars: usize) -> String {
             ContentBlock::MediaUrl { kind, .. } => {
                 body.push_str(&format!("[{kind:?} 附件——正文未内联] "));
             }
+            ContentBlock::AttachmentRef { name, .. } => {
+                body.push_str(&format!("[附件 {name}——工作区副本] "));
+            }
         }
         if body.chars().count() >= max_chars {
             break;

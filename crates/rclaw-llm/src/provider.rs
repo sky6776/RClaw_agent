@@ -57,6 +57,14 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// 当前模型是否支持工具调用。
+    ///
+    /// 网页账号型免费模型（[`crate::web::WebProvider`]）返回 `false`：运行时据此
+    /// 跳过工具 schema、tooled review 等依赖工具能力的路径；普通 API provider 默认 `true`。
+    fn supports_tools(&self) -> bool {
+        true
+    }
+
     /// 当前 provider 使用的配置快照（不可变；用于界面展示 bot/会话默认模型）。
     fn config_snapshot(&self) -> Option<ProviderConfig> {
         None
@@ -97,6 +105,21 @@ pub trait Provider: Send + Sync {
     ) -> Result<ChatOutcome> {
         let _ = on_reasoning;
         self.chat_stream(req, on_text).await
+    }
+
+    /// 网页模型专用入口：运行时已完成来源过滤，显式给出 history/current/media 与预算。
+    ///
+    /// 普通 API provider 不实现本方法；网页轮不会走 [`Provider::chat`]。
+    async fn chat_web(
+        &self,
+        input: crate::web::projection::WebChatInput<'_>,
+        on_text: OnText,
+        on_reasoning: OnReasoning,
+    ) -> Result<ChatOutcome> {
+        let _ = (input, on_text, on_reasoning);
+        Err(LlmError::Config(
+            "当前 provider 不是网页模型，不能走 Web 聊天入口".to_string(),
+        ))
     }
 }
 

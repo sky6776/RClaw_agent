@@ -281,6 +281,174 @@ impl ConfigFileLock {
             "等待配置文件跨进程写锁超时".to_string(),
         ))
     }
+
+    /// 同 [`Self::acquire`]，但把锁文件当作**运行时保留对象**（§8.15，R15 P1-10）：
+    /// 已存在时必须是普通文件（拒绝符号链接/目录）；打开用平台 no-follow（Windows
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`，Unix 的 `O_EXCL` 语义不适用于已存在文件，
+    /// 改由打开前后的句柄身份比较兜底）；拿到锁后**再**比较一次路径与句柄身份，
+    /// 识别「预检之后、持锁之前被替换」——否则两个进程会各自锁住不同对象而都自称
+    /// 持锁（R17 P1-08）。
+    pub fn acquire_regular(path: &Path) -> Result<Self> {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".lock");
+        let lock_path = PathBuf::from(os);
+        ensure_parent_dir(&lock_path)?;
+        match fs::symlink_metadata(&lock_path) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(crate::StoreError::Other(format!(
+                    "锁路径不是普通文件，拒绝使用: {}",
+                    lock_path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(crate::StoreError::Io(error)),
+        }
+        let file = open_lock_candidate(&lock_path, true)?;
+        let handle_meta = file.metadata()?;
+        if !handle_meta.is_file() || handle_meta.file_type().is_symlink() {
+            return Err(crate::StoreError::Other(format!(
+                "锁句柄不是普通文件，拒绝使用: {}",
+                lock_path.display()
+            )));
+        }
+        #[cfg(windows)]
+        {
+            // 属性与文件身份取自**同一次**句柄信息查询；查询失败统一拒绝
+            //（R19 P1-08）。
+            let Some((attributes, _, _)) = windows_file_info(&file) else {
+                return Err(crate::StoreError::Other(format!(
+                    "无法读取锁句柄信息，拒绝使用: {}",
+                    lock_path.display()
+                )));
+            };
+            if attributes & 0x400 != 0 {
+                return Err(crate::StoreError::Other(format!(
+                    "锁句柄带 reparse 属性（云占位/压缩/链接），拒绝使用: {}",
+                    lock_path.display()
+                )));
+            }
+        }
+        let same_current_object = || -> Result<bool> { path_is_same_object(&lock_path, &file) };
+        if !same_current_object()? {
+            return Err(crate::StoreError::Other(format!(
+                "锁文件在打开期间被替换，拒绝使用: {}",
+                lock_path.display()
+            )));
+        }
+        for _ in 0..250 {
+            match fs2::FileExt::try_lock_exclusive(&file) {
+                Ok(()) => {
+                    // 持锁后再核一次：等锁期间路径可能被换成另一个对象。
+                    if !same_current_object()? {
+                        return Err(crate::StoreError::Other(format!(
+                            "锁文件在持锁期间被替换，拒绝使用: {}",
+                            lock_path.display()
+                        )));
+                    }
+                    return Ok(Self { file });
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => return Err(crate::StoreError::Io(error)),
+            }
+        }
+        Err(crate::StoreError::Other("等待运行时状态锁超时".to_string()))
+    }
+}
+
+/// 以平台 no-follow 方式打开锁文件（Windows `FILE_FLAG_OPEN_REPARSE_POINT`）。
+fn open_lock_candidate(lock_path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options
+        .create(create)
+        .read(true)
+        .write(true)
+        .truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT：打开链接本身而不是它指向的对象。
+        options.custom_flags(0x0020_0000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NOFOLLOW：叶子是符号链接时直接 ELOOP，绝不顺着链接打开目标
+        //（后置身份比较能发现失配，但无法撤销打开阶段已发生的副作用，
+        // R18 P1-08）。O_NONBLOCK 避免打开 FIFO/设备时阻塞。
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options.open(lock_path)
+}
+
+/// 路径**现在**解析到的对象是否就是我们持着句柄的那一个（R17 P1-08）。
+fn path_is_same_object(lock_path: &Path, file: &std::fs::File) -> Result<bool> {
+    let path_meta = fs::symlink_metadata(lock_path)?;
+    if !path_meta.file_type().is_file() || path_meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        let handle_meta = file.metadata()?;
+        use std::os::unix::fs::MetadataExt;
+        Ok((path_meta.dev(), path_meta.ino()) == (handle_meta.dev(), handle_meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        // std 的 volume_serial_number/file_index 尚未稳定：用 Win32 按**句柄**
+        // 取卷序列 + 文件索引，两个句柄指向同一对象才算数。
+        let Ok(other) = open_lock_candidate(lock_path, false) else {
+            return Ok(false);
+        };
+        let other_meta = other.metadata()?;
+        if !other_meta.is_file() || other_meta.file_type().is_symlink() {
+            return Ok(false);
+        }
+        match (windows_file_info(file), windows_file_info(&other)) {
+            (
+                Some((left_attrs, left_volume, left_index)),
+                Some((right_attrs, right_volume, right_index)),
+            ) => {
+                // 任一侧带 reparse 属性都不认；卷序列 + 文件索引必须相等。
+                Ok(left_attrs & 0x400 == 0
+                    && right_attrs & 0x400 == 0
+                    && left_volume == right_volume
+                    && left_index == right_index)
+            }
+            // 拿不到身份就不能证明是同一对象：按不匹配处理（fail closed）。
+            _ => Ok(false),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let handle_meta = file.metadata()?;
+        Ok(path_meta.len() == handle_meta.len()
+            && path_meta.modified().ok() == handle_meta.modified().ok())
+    }
+}
+
+/// Windows 句柄信息一次查询：属性、卷序列、文件索引（R19 P1-08）。
+#[cfg(windows)]
+fn windows_file_info(file: &std::fs::File) -> Option<(u32, u32, u64)> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    Some((
+        info.dwFileAttributes,
+        info.dwVolumeSerialNumber,
+        ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+    ))
 }
 
 impl Drop for ConfigFileLock {

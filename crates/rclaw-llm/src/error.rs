@@ -57,6 +57,14 @@ pub enum LlmError {
     /// 文案只说明字段与格式，不回显 header 名/值（可能被误填凭据）。
     #[error("Provider 配置错误: {0}")]
     Config(String),
+
+    /// 网页账号模型的分类错误（登录失效/验证码/额度/协议等）。
+    /// `kind` 供运行时决定 UI 入口（重新登录 / 完成验证 / 重试）。
+    #[error("{message}")]
+    Web {
+        kind: crate::web::WebErrorKind,
+        message: String,
+    },
 }
 
 impl LlmError {
@@ -95,6 +103,12 @@ impl LlmError {
             LlmError::MissingApiKey | LlmError::MissingEndpoint | LlmError::Config(_) => {
                 LlmErrorClass::NonRetryable
             }
+            LlmError::Web { kind, .. } => match kind {
+                crate::web::WebErrorKind::RateLimited
+                | crate::web::WebErrorKind::Timeout
+                | crate::web::WebErrorKind::ProtocolAborted => LlmErrorClass::Retryable,
+                _ => LlmErrorClass::NonRetryable,
+            },
         }
     }
 

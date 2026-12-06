@@ -85,6 +85,9 @@ const SEND_TIMEOUT_FINAL: std::time::Duration = std::time::Duration::from_secs(3
 /// 每 route 滞留车道的积压上限（条数）。车道只在短暂拥塞（消费端恢复为毫秒级）
 /// 时存活；超限后增量可丢、最终回复始终保留。
 const OVERFLOW_LANE_CAP: usize = 64;
+/// 滞留车道里允许的 `must_deliver` 中间态回执上限（R8 P2-02）：超出即丢弃并告警，
+/// 最终回复不受此限、优先保留。
+const MUST_DELIVER_LANE_CAP: usize = 8;
 
 /// 每 route 的滞留车道：满载期间按序待发的消息。
 #[derive(Default)]
@@ -93,6 +96,9 @@ struct OverflowLane {
     /// 排空任务在岗。期间该 route 的新消息一律追加本队列，【不得 try_send 抢位】——
     /// 后来者若从空位直接入队，会越过先滞留的消息，破坏交付顺序。
     active: bool,
+    /// 已从 `pending` 取走、仍在逐条等待投递的 `must_deliver` 回执数（R9 P2-02）：
+    /// 严格上限要把在途批也计入，否则排空期间还能再进 8 条。
+    must_deliver_inflight: usize,
 }
 
 /// outbound 分发器：按 `msg.channel` 把回复路由到对应通道。
@@ -167,8 +173,29 @@ impl OutboundDispatcher {
         if !lane.active {
             return Some(msg);
         }
-        if msg.is_intermediate() && lane.pending.len() >= OVERFLOW_LANE_CAP {
-            // 积压超限：增量可丢（最终回复始终保留），debug 日志可观测。
+        // R9 P2-02：must_deliver 回执的严格上限独立于车道是否已满——待发 + 在途
+        // 一起计数，达到上限即丢弃并告警（最终回复不受此限）。
+        if msg.is_intermediate() && msg.must_deliver() {
+            let backlog = lane
+                .pending
+                .iter()
+                .filter(|pending| pending.must_deliver())
+                .count()
+                + lane.must_deliver_inflight;
+            if backlog >= MUST_DELIVER_LANE_CAP {
+                tracing::warn!(
+                    "通道 {} 的 must_deliver 回执已达上限 {MUST_DELIVER_LANE_CAP}，丢弃: \
+                     chat_id={} ({} 字节)",
+                    msg.channel,
+                    msg.chat_id,
+                    msg.content.len()
+                );
+                return None;
+            }
+        }
+        if lane.pending.len() >= OVERFLOW_LANE_CAP && msg.is_intermediate() && !msg.must_deliver() {
+            // 积压超限：进度增量可丢（最终回复始终保留；must_deliver 只受上面的
+            // 8 条上限约束，R10 P1-01）。
             tracing::debug!(
                 "通道 {} 滞留车道积压超限，丢弃进度增量: chat_id={} ({} 字节)",
                 msg.channel,
@@ -215,7 +242,8 @@ impl OutboundDispatcher {
             match queue_tx.try_send(msg) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(msg)) => {
-                    if msg.is_intermediate() {
+                    // R6 P2-02：`must_deliver` 的中间态回执不能按进度增量丢弃。
+                    if msg.is_intermediate() && !msg.must_deliver() {
                         // 该 route 的转发任务消费过慢，内部队列已满。进度增量
                         // 可丢：dead-letter，error 级日志让投递失败可观测。
                         //
@@ -295,11 +323,15 @@ async fn drain_overflow_lane(
                 lane.active = false;
                 return;
             }
-            std::mem::take(&mut lane.pending)
+            let batch = std::mem::take(&mut lane.pending);
+            // R9 P2-02：取走的 must_deliver 计入在途，严格上限覆盖排空期间。
+            lane.must_deliver_inflight = batch.iter().filter(|msg| msg.must_deliver()).count();
+            batch
         };
         for msg in batch {
             let chat_id = msg.chat_id.clone();
             let bytes = msg.content.len();
+            let was_must_deliver = msg.must_deliver();
             if queue_tx.send(msg).await.is_err() {
                 tracing::warn!(
                     "通道 {channel} 的转发任务已退出（已关闭），滞留消息丢弃: \
@@ -308,9 +340,16 @@ async fn drain_overflow_lane(
                 let mut lanes = overflow.lock().await;
                 if let Some(lane) = lanes.get_mut(&channel) {
                     lane.pending.clear();
+                    lane.must_deliver_inflight = 0;
                     lane.active = false;
                 }
                 return;
+            }
+            if was_must_deliver {
+                let mut lanes = overflow.lock().await;
+                if let Some(lane) = lanes.get_mut(&channel) {
+                    lane.must_deliver_inflight = lane.must_deliver_inflight.saturating_sub(1);
+                }
             }
         }
     }
@@ -341,9 +380,9 @@ async fn forward_route(
         let dl_chat_id = msg.chat_id.clone();
         let dl_len = msg.content.len();
         let dl_preview: String = msg.content.chars().take(200).collect();
-        // 超时按消息类型分流：进度增量 5s（可丢），最终回复加长宽限（慢消费端
-        // 恢复前台即毫秒级排空，见 [`SEND_TIMEOUT_FINAL`]）。
-        let per_msg_timeout = if msg.is_intermediate() {
+        // 超时按消息类型分流：进度增量 5s（可丢），最终回复/必须可靠交付的回执
+        // 加长宽限（R6 P2-02；慢消费端恢复前台即毫秒级排空，见 [`SEND_TIMEOUT_FINAL`]）。
+        let per_msg_timeout = if msg.is_intermediate() && !msg.must_deliver() {
             SEND_TIMEOUT
         } else {
             SEND_TIMEOUT_FINAL

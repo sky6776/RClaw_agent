@@ -9,7 +9,7 @@ import React, {
 } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api, type LlmState, type PermissionMode, type PlanStatus, type UsageSnapshot } from "../lib/api";
+import { api, type AttachmentInput, type LlmState, type PermissionMode, type PlanStatus, type SendExpectation, type UsageSnapshot } from "../lib/api";
 import type { ToolCallView } from "../lib/toolCalls";
 import { createLongPressGuard, type LongPressGuard } from "../lib/longPress";
 import { isAndroidDevice } from "../lib/useIsMobile";
@@ -35,6 +35,7 @@ import WorkflowCard from "./WorkflowCard";
 import MediaGallery, { type GalleryItem, type GallerySeed } from "./MediaGallery";
 import ToolBatchRows from "./ToolCallRow";
 import ModelThinkingPicker from "./ModelThinkingPicker";
+import WebLoginDialog from "./WebLoginDialog";
 import ContextUsageRing from "./ContextUsageRing";
 import { RoundNavButton, RoundNavSheet, RoundRail, useWidePointer, type RoundNavItem } from "./RoundNav";
 import { CheckIcon, CopyIcon, ForkIcon, GearIcon, PencilIcon, QuoteIcon, ShieldIcon } from "./icons";
@@ -65,12 +66,20 @@ interface Attachment {
   rel: string;
   abs: string;
   name: string;
+  /** 选择时 probe 得到的身份（sha256/size）；发送时后端复核。 */
+  identity: AttachmentInput;
 }
 
 interface Props {
   entries: Entry[];
   busy: boolean;
-  onSend: (content: string) => void;
+  onSend: (
+    content: string,
+    attachments?: AttachmentInput[],
+    expected?: SendExpectation,
+    sendTicket?: string,
+    clientSendId?: string,
+  ) => void;
   onCancel: () => void;
   /** 上传等非致命错误经此冒泡到 App 的 toast。 */
   onError?: (message: string) => void;
@@ -96,6 +105,8 @@ interface Props {
   sessionKey: string;
   /** 当前会话记录代次：换代时上传回执等异步结果必须丢弃。 */
   recordEpoch: number;
+  /** 当前会话记录主键（点击签票冻结的记录身份；无记录时 undefined）。 */
+  recordId?: number;
   /** 从该消息锚点分叉出新会话（复制可见历史 + 自动回滚之后的文件改动，原会话不动）。 */
   onFork?: (entry: Entry) => void;
   /** 最近的 PlanRun 计划状态（流程步骤卡片；完整列表，最多 6 条）。 */
@@ -105,9 +116,18 @@ interface Props {
   /** 当前会话的排队消息（App 级状态；Chat 随页面切换卸载，队列不能活在组件里）。 */
   queue: QueueItem[];
   /** 排队入队（agent 运行期间点发送）。 */
-  onQueueEnqueue: (text: string) => void;
+  onQueueEnqueue: (
+    text: string,
+    attachments?: AttachmentInput[],
+    expected?: SendExpectation,
+    sendTicket?: string,
+    clientSendId?: string,
+  ) => void;
   /** 从队列移除一条（删除 / 编辑回填 / 立即投递前）。 */
   onQueueRemove: (id: number) => void;
+  /** 「立即发送」排队项：App 侧与自动出队共享在途占用与同一外发预检
+   *  （R15 P1-08）；Chat 不再自己发起投递。 */
+  onQueueSendNow?: (item: QueueItem) => void;
   /** 当前会话上下文用量（App 每 5s 轮询 usage_snapshot）：底部环形按钮实时显示占比。 */
   usage?: UsageSnapshot | null;
   /** 前景覆盖层（设置/活动/群聊）打开：关闭并注销所有内部弹层，避免返回键先关
@@ -120,6 +140,17 @@ interface Props {
 export interface QueueItem {
   id: number;
   text: string;
+  attachments?: AttachmentInput[];
+  /** 入队时所见的选择身份（出队按它签票，模型已切换则拒绝）。 */
+  expected?: SendExpectation;
+  /** 入队时签发的发送身份票据（出队只消费它）。 */
+  sendTicket?: string;
+  /** 客户端稳定发送 id（登录失效按它恢复草稿）。 */
+  clientSendId?: string;
+  /** 投递失败后保留在队列里但暂停自动重试（用户可「立即」重试或删除；R17 P1-07）。 */
+  hold?: boolean;
+  /** 入队时冻结的会话记录代次（等待期间会话被删除/重建就不能再投递；R18 P1-07）。 */
+  epoch?: number;
 }
 
 /** 消息选择模式操作按钮样式。 */
@@ -671,12 +702,14 @@ export default function Chat({
   onForwardToChat,
   sessionKey,
   recordEpoch,
+  recordId,
   onFork,
   plans,
   onPlanPause,
   queue,
   onQueueEnqueue,
   onQueueRemove,
+  onQueueSendNow,
   fontScale,
   onFontScale,
   usage,
@@ -851,6 +884,40 @@ export default function Chat({
   // 窗口重获焦点、打开菜单、turn 结束都刷新；提交带 expected provider/model，防止
   // 菜单打开后模型被另一窗口切走仍把旧档位写进新模型。
   const [llm, setLlm] = useState<{ chatId: string; state: LlmState } | null>(null);
+  // 全自动登录窗口（免费网页模型未登录时从模型菜单打开）。
+  const [webLogin, setWebLogin] = useState<{
+    vendor: string;
+    label: string;
+  } | null>(null);
+  // Z.ai 人机验证：发送被拦截时挂起，验证窗口完成后自动恢复。
+  const [captcha, setCaptcha] = useState<{
+    prompt_id: string;
+    vendor: string;
+  } | null>(null);
+  const [captchaBusy, setCaptchaBusy] = useState(false);
+  // 确认对话框的尝试序号（R23 P1-04 UI）：只有本次尝试仍是最新时才允许把
+  // 失败前的预览恢复出来，避免较新的对话框关闭/取消后旧失败又把它弹回来。
+  const egressAttemptRef = useRef(0);
+  const [egress, setEgress] = useState<{
+    vendor_label: string;
+    messages: number;
+    chars: number;
+    preview_id: string;
+    text: string;
+    /** 编辑器原文（不含引用拼接）：清稿比较用同一份（R17-02）。 */
+    rawText: string;
+    attachments: AttachmentInput[];
+    expected?: SendExpectation;
+    sendTicket?: string;
+    clientSendId?: string;
+    /** 点击时的引用快照：确认期间用户改了引用就不清空它（B09）。 */
+    quote?: { who: string; text: string } | null;
+    /** 点击时未裁剪的编辑器正文（R23-10）。 */
+    rawDraft: string;
+    /** 预览所属会话与记录代次（R19-12）：确认回执不得清掉另一个会话的草稿。 */
+    sessionKey: string;
+    recordEpoch: number;
+  } | null>(null);
   const llmSeq = useRef(0);
   const llmRevision = useRef(0);
   // 当前渲染的会话与切换代次：旧会话的异步回执不得写入新会话。
@@ -919,6 +986,24 @@ export default function Chat({
       void pending.then((unlisten) => unlisten());
     };
   }, [applyLlm, refreshLlm, sessionKey]);
+  // 免费网页模型运行时事件（r1-P2）：目录更新/凭据变化 → 立即重读列表，
+  // 登录后的目录拉取不必等窗口重聚焦才可见。
+  useEffect(() => {
+    let active = true;
+    const pending = api.onWebEvent((payload) => {
+      if (!active) return;
+      if (payload.kind === "catalog_updated" || payload.kind === "credential_changed") {
+        void refreshLlm();
+      }
+    });
+    void pending.then((unlisten) => {
+      if (!active) unlisten();
+    });
+    return () => {
+      active = false;
+      void pending.then((unlisten) => unlisten());
+    };
+  }, [refreshLlm]);
   useEffect(() => {
     const onFocus = () => void refreshLlm();
     window.addEventListener("focus", onFocus);
@@ -1544,7 +1629,71 @@ export default function Chat({
     }
   }, [thinkingGen, foldGen]);
 
+  const lastSentRef = useRef<{
+    text: string;
+    attachments: AttachmentInput[];
+  } | null>(null);
+  // 按 send_id 保存待恢复草稿：登录失效通知只恢复「本次发送」的正文与附件。
+  // rawText/quote/recordEpoch 用于按原样回填并校验记录代次（R20-09）。
+  const sendDraftsRef = useRef<
+    Record<
+      string,
+      {
+        text: string;
+        rawText: string;
+        attachments: AttachmentInput[];
+        quote: { who: string; text: string } | null;
+        recordEpoch: number;
+        at: number;
+      }
+    >
+  >({});
+  // 组件存活标记（R20-09）：卸载后旧实例的异步回执不得写 App 的共享草稿。
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    // StrictMode 会 mount→cleanup→mount：setup 里必须恢复，否则确认/恢复永久失效。
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  // 正文/附件/引用的**同步**镜像（R23-10）：effect 同步会晚一帧，异步回执可能
+  // 在「已提交新输入、镜像尚未更新」之间读到旧值。
+  const liveDraftRef = useRef<string>(draft);
+  liveDraftRef.current = draft;
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const quoteRef = useRef(quote);
+  quoteRef.current = quote;
+
+  /** 运行时认识的本地控制命令（/cancel 之外）：不走登录预检、不需要发送票据。
+   *  归一化必须与后端 `RuntimeCommand::parse` 一致：只剥**一个**前导斜杠，
+   *  `//cancel` 之类不是控制命令（B3）。
+   *  `/goal` 不在这里：Set 是 starts_turn，必须走共享分类与完整点击预检
+   * （LocalOnly 的 Show/Clear 仍由 `classify_message` 判为免票）。 */
+  const isLocalControlCommand = (content: string) => {
+    // 与后端 RuntimeCommand::parse 一致：必须有前导 `/`（B3）——裸 `tools`
+    // 是普通正文，走正常签票。
+    if (!content.trimStart().startsWith("/")) return false;
+    const rest = content.trim().replace(/^\//, "").trimStart();
+    const name = rest.split(/\s+/)[0]?.toLowerCase() ?? "";
+    return [
+      "sync",
+      "cancel",
+      "context",
+      "skills",
+      "tools",
+      "clear",
+      "log",
+      "compact",
+      "rewind",
+      "fork",
+      "export",
+    ].includes(name);
+  };
+
   const send = () => {
+    const rawDraft = draft;
     const content = draft.trim();
     if (!content && attachments.length === 0 && !quote) return;
     // typed `/cancel`：忙碌/上传中也必须立即生效——不能走下面的 `uploading` 提前返回或
@@ -1563,27 +1712,24 @@ export default function Chat({
       return;
     }
     if (uploading) return;
-    // 运行中：入队等待（不再丢弃输入）；空闲：直接发送。
-    if (busy) {
-      const lines = attachments.map((a) => `[附件] ${a.rel}（已放入 agent 工作区）`);
-      let body = content;
-      if (quote) {
-        const quoted = quote.text
-          .split("\n")
-          .map((l) => `> ${l}`)
-          .join("\n");
-        body = `> 引用${quote.who}消息：\n${quoted}\n\n${content}`;
+    // 本地控制命令：离线也要能执行，不能落到下面的免费模型登录预检里。
+    // 带引用时最终正文以 `> 引用…` 开头，已不是命令（后端按原文分类），这里
+    // 不能走免票快捷路径，否则会对实际正文漏签票（R2 P1-10）。
+    if (!quote && isLocalControlCommand(content)) {
+      // 本地命令不消费附件：不要静默清空用户的附件（后端也会拒绝）。
+      if (attachments.length > 0) {
+        onError?.("本地命令不支持附件，请移除附件后再发送");
+        return;
       }
-      const text = [...lines, body].filter(Boolean).join("\n");
-      onQueueEnqueue(text);
+      const controlSendId = `ctrl-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      onSend(content, [], undefined, undefined, controlSendId);
       onDraftChange("");
       setAttachments([]);
       setHistoryIndex(null);
       setQuote(null);
+      scrollListToBottom();
       return;
     }
-    // 附件以工作区相对路径逐行注入消息头，模型可以直接 read。
-    const lines = attachments.map((a) => `[附件] ${a.rel}（已放入 agent 工作区）`);
     // 引用块：markdown 引用行拼在正文前，模型与会话历史文件都天然可读。
     let body = content;
     if (quote) {
@@ -1593,24 +1739,249 @@ export default function Chat({
         .join("\n");
       body = `> 引用${quote.who}消息：\n${quoted}\n\n${content}`;
     }
-    onDraftChange("");
-    setAttachments([]);
-    setHistoryIndex(null);
-    setQuote(null);
-    onSend([...lines, body].filter(Boolean).join("\n"));
-    scrollListToBottom(); // 回到底部跟随新回复
+    const structured: AttachmentInput[] = attachments.map((a) => a.identity);
+    const text = body;
+    const queue = busy;
+    // 立即发送带上「此刻所见」的选择身份；排队消息在出队时按当时状态重新提交。
+    const expected: SendExpectation | undefined = llmState
+      ? {
+          provider: llmState.model.provider,
+          model: llmState.model.model,
+          revision: llmState.revision,
+        }
+      : undefined;
+    // 服务端在签票时生成唯一 send_id（R19-11）：这里先占位，签发后覆盖。
+    let clientSendId = "";
+    // 点击时的记录代次（R20-09）：预览/确认/清稿都按这一份核对，await 之后
+    // 再采样会把「切走会话/同键重建」后的新记录当成同一次发送。
+    const epochAtClick = recordEpochRef.current;
+    // 点击时的身份在本组件的异步回执里必须仍成立（R21-08）：切会话、同键换代、
+    // 组件已卸载都不得继续投递或清草稿。
+    const clickIdentityStale = () =>
+      !aliveRef.current ||
+      sessionKeyRef.current !== sessionKey ||
+      recordEpochRef.current !== epochAtClick;
+    const dispatch = (sendTicket?: string, sendId?: string) => {
+      lastSentRef.current = { text, attachments: structured };
+      // 通知可能在任何时候到达：先登记草稿，登录失效时按 send_id 精确恢复。
+      // 免票的本地命令没有 send_id，也不存在登录失效恢复。
+      if (sendId) {
+        sendDraftsRef.current[sendId] = {
+          text,
+          rawText: content,
+          attachments: structured,
+          quote,
+          recordEpoch: epochAtClick,
+          at: Date.now(),
+        };
+      }
+      // 只在编辑器仍是点击时那一份时清空（R22-08）：等待签票/预检期间用户
+      // 改了正文/附件/引用，新输入保留（本次发送仍用点击快照）。
+      const currentAttachments = attachmentsRef.current;
+      const sameAttachments =
+        currentAttachments.length === structured.length &&
+        currentAttachments.every(
+          (item, index) =>
+            item.identity.rel_path === structured[index]?.rel_path &&
+            (item.identity.sha256 ?? "") === (structured[index]?.sha256 ?? ""),
+        );
+      const currentQuote = quoteRef.current;
+      const sameQuote =
+        (currentQuote === null && !quote) ||
+        (currentQuote !== null &&
+          !!quote &&
+          currentQuote.who === quote.who &&
+          currentQuote.text === quote.text);
+      if (
+        aliveRef.current &&
+        liveDraftRef.current === rawDraft &&
+        sameAttachments &&
+        sameQuote
+      ) {
+        onDraftChange("");
+        setAttachments([]);
+        setQuote(null);
+      }
+      setHistoryIndex(null);
+      if (queue) onQueueEnqueue(text, structured, expected, sendTicket, sendId);
+      else onSend(text, structured, expected, sendTicket, sendId);
+      scrollListToBottom();
+    };
+    // 点击即签一次票：正文、附件与会话记录身份一起冻结，后续预检/确认只透传它。
+    void (async () => {
+      // C2：先按只读分类分流——本地控制命令不依赖登录/入口/票据，绝不能因为
+      // 保存着 Web 选择或阶段关闭而被登录弹窗或签票失败挡住。
+      // 分类输入必须是**最终提交正文**（含引用前缀），与后端复核同一份字节。
+      const commandClass = await api.classifyMessage(text);
+      if (clickIdentityStale()) {
+        onError?.("会话或记录已变化，消息未发送；请重新发送");
+        return;
+      }
+      if (commandClass === "pairing_code") {
+        onError?.(
+          "消息包含多端同步配对码，已拦截；配对码请只在「设置 → 多端同步」中使用",
+        );
+        return;
+      }
+      const localTurn =
+        commandClass === "local_only" || commandClass === "compact";
+      // §20.3：发送前检查免费模型登录态（过期/缺失 → 自动打开登录窗口，草稿保留）。
+      // 本地命令不进入模型，检查放在分类之后。
+      if (!localTurn) {
+        const currentOption = llmState?.model.models.find(
+          (option) => option.model === llmState.model.model,
+        );
+        if (
+          currentOption &&
+          (currentOption.tier || "paid") === "free" &&
+          currentOption.login_state !== "ready" &&
+          (!currentOption.credential_present || !currentOption.refreshable)
+        ) {
+          setWebLogin({
+            vendor: currentOption.vendor || currentOption.provider,
+            label: currentOption.label,
+          });
+          return;
+        }
+      }
+      // R14-08：摘要列表前后端同一标准——任一项不是完整 64 位十六进制就整体拒绝，
+      // 不再静默过滤（过滤会让预览与确认对不上真实附件集合）。
+      const mediaSha = structured.map((item) => item.sha256 ?? "");
+      if (localTurn) {
+        // 本地命令不消费附件：不要清稿清附件，给出明确结果并保留输入（R3 P1-06）。
+        if (structured.length > 0) {
+          onError?.("本地命令不支持附件，请移除附件后再发送");
+          return;
+        }
+        // 免票入口：`send_message` 只信自己对原文的复核（这里不是审批）。
+        dispatch(undefined, undefined);
+        return;
+      }
+      if (mediaSha.some((sha) => !/^[0-9a-fA-F]{64}$/.test(sha))) {
+        onError?.("附件缺少完整 SHA-256 摘要，请重新选择后再发送");
+        return;
+      }
+      let sendTicket: string;
+      try {
+        // B06/R19-11：send_id 由服务端签发并冻结进票——预览/确认/提交/落库共用
+        // 同一份；客户端自带的 id 不会被采纳。
+        const issued = await api.sendTicketIssue(
+          sessionKey,
+          text,
+          recordId,
+          expected,
+          structured,
+          clientSendId,
+        );
+        sendTicket = issued.ticketId;
+        clientSendId = issued.sendId;
+      } catch (error) {
+        onError?.(String(error));
+        return;
+      }
+      if (clickIdentityStale()) {
+        onError?.("会话或记录已变化，消息未发送；请重新发送");
+        return;
+      }
+      // 首次向该厂商发送本会话历史：先确认接收方与范围（服务端仍会复核）。
+      try {
+        const status = await api.webEgressStatus(
+          sessionKey,
+          text,
+          mediaSha,
+          sendTicket,
+          clientSendId,
+        );
+        // 预检回执先复核点击身份（R22-08）：期间切会话/换代时既不弹窗也不投递。
+        if (clickIdentityStale()) {
+          onError?.("会话或记录已变化，消息未发送；请重新发送");
+          return;
+        }
+        // 三态里的 retry：可接管资格成立但并发 CAS 失配——停止投递、保留草稿
+        //（设计 §4.5；R3 P2-03），不再进入 preview/confirm。
+        if (status && status.state === "retry") {
+          onError?.("会话记录或登录状态已变化，请重新发送");
+          return;
+        }
+        // 三态：只读 status 不再写预览；需要授权时再走受保护 preview。
+        const preview =
+          status && status.state !== "already_authorized"
+            ? await api.webEgressPreview(
+                sessionKey,
+                text,
+                mediaSha,
+                sendTicket,
+                clientSendId,
+              )
+            : status;
+        if (clickIdentityStale()) {
+          onError?.("会话或记录已变化，消息未发送；请重新发送");
+          return;
+        }
+        if (preview && preview.state === "retry") {
+          onError?.("会话记录或登录状态已变化，请重新发送");
+          return;
+        }
+        if (preview && preview.state === "needs_new_authorization") {
+          egressAttemptRef.current += 1;
+          setEgress({
+            vendor_label: preview.vendor_label,
+            messages: preview.messages,
+            chars: preview.chars,
+            preview_id: preview.preview_id,
+            text,
+            // 编辑器原文（不含引用拼接，R17-02）：确认后的清稿比较用同一份。
+            rawText: content,
+            // 点击时未裁剪的编辑器正文（R23-10）：清稿按原值精确比较。
+            rawDraft,
+            attachments: structured,
+            expected,
+            sendTicket,
+            clientSendId,
+            quote,
+            // 预览所属会话与记录代次（R19-12/R20-09）：点击时冻结。
+            sessionKey,
+            recordEpoch: epochAtClick,
+          });
+          return;
+        }
+      } catch (error) {
+        // 预检失败即失败：保留正文与附件，不进入发送（服务端票据已单独签发，
+        // 未消费即作废）。B6
+        onError?.(String(error));
+        return;
+      }
+      if (clickIdentityStale()) {
+        onError?.("会话或记录已变化，消息未发送；请重新发送");
+        return;
+      }
+      dispatch(sendTicket, clientSendId);
+    })();
   };
 
-  /** 「立即」发送排队消息：绕过 busy 直接投递（运行时把消息作为插队并入当前 turn）。 */
+  /** 「立即」发送排队消息：绕过 busy 直接投递（运行时把消息作为插队并入当前 turn）。
+   *  §4.5：同样先走只读外发预检；需要重新授权时不投递、不丢队列项。 */
   const sendQueuedNow = (item: QueueItem) => {
-    onQueueRemove(item.id);
-    onSend(item.text);
+    // 投递由 App 统一处理：与自动出队共享在途占用和同一预检，避免两边同时提交
+    // 同一项（R15 P1-08）。
+    onQueueSendNow?.(item);
   };
 
   /** 编辑排队消息：回填输入框并从队列移除。 */
   const editQueued = (item: QueueItem) => {
     onQueueRemove(item.id);
     onDraftChange(item.text);
+    // 编辑回填保留附件身份（不再丢掉排队消息的附件）。
+    if (item.attachments?.length) {
+      setAttachments(
+        item.attachments.map((attachment) => ({
+          rel: attachment.rel_path,
+          abs: "",
+          name: attachment.name ?? attachment.rel_path,
+          identity: attachment,
+        })),
+      );
+    }
     inputRef.current?.focus();
   };
 
@@ -1652,9 +2023,23 @@ export default function Chat({
         if (sessionKeyRef.current !== keyAtPick || recordEpochRef.current !== epochAtPick) {
           break;
         }
+        // 选择时即计算身份（sha256/size）：发送时后端复核，选后换源会被拒绝。
+        const identity = (await api.attachmentProbe([uploaded.rel_path]))[0];
+        if (!identity) throw new Error("附件身份读取失败");
+        if (!uploadReceiptStillApplies(generation, uploadGeneration.current)) {
+          break;
+        }
+        if (sessionKeyRef.current !== keyAtPick || recordEpochRef.current !== epochAtPick) {
+          break;
+        }
         setAttachments((prev) => [
           ...prev,
-          { rel: uploaded.rel_path, abs: uploaded.abs_path, name: file.name },
+          {
+            rel: uploaded.rel_path,
+            abs: uploaded.abs_path,
+            name: file.name,
+            identity,
+          },
         ]);
       } catch (e) {
         // 已被 /cancel（或新一批选择）作废的上传：失败也不再打扰用户。
@@ -2508,7 +2893,126 @@ export default function Chat({
   // 模型 + 思考强度选择器：所有会话（含 bot/grp）都按 chat 独立选择；
   // 桌面显示完整名称，安卓窄屏显示缩写。
   const llmState = llm && llm.chatId === sessionKey ? llm.state : null;
+  // 待恢复草稿（R19-12/R20-09）：通知到达时编辑器忙则**逐条**保留任务（多条
+  // 通知不互相覆盖），空闲 tick 按 FIFO 重试；任务绑定到达时的会话与记录代次。
+  const pendingRestoreRef = useRef<
+    {
+      sessionKey: string;
+      recordEpoch: number;
+      sendId: string;
+      text: string;
+      rawText: string;
+      attachments: AttachmentInput[];
+      quote: { who: string; text: string } | null;
+      at: number;
+    }[]
+  >([]);
+  useEffect(() => {
+    const timer = window.setInterval(async () => {
+      // 会话以最新 ref 为准（空依赖 interval 不能捕获首帧的 sessionKey，R19-12）。
+      const liveSession = sessionKeyRef.current;
+      try {
+        const pending = await api.webCaptchaPending();
+        if (pending) setCaptcha({ prompt_id: pending.prompt_id, vendor: pending.vendor });
+        else setCaptcha((current) => (current ? null : current));
+      } catch {
+        // 命令不可用时静默。
+      }
+      try {
+        // 明确登录失效（刷新后仍 401）：打开登录窗口并恢复刚发出的草稿。
+        const notice = await api.webLoginNeeded(liveSession);
+        if (notice && notice.chat_id === liveSession) {
+          // 只恢复「本会话、本次发送」的草稿：按通知里的 send_id 精确配对，
+          // 同一会话连续排队时不会把另一条正文/附件填回来。
+          const draft = sendDraftsRef.current[notice.send_id];
+          if (
+            draft &&
+            !pendingRestoreRef.current.some((task) => task.sendId === notice.send_id)
+          ) {
+            pendingRestoreRef.current.push({
+              sessionKey: liveSession,
+              recordEpoch: draft.recordEpoch,
+              sendId: notice.send_id,
+              text: draft.text,
+              rawText: draft.rawText,
+              attachments: draft.attachments,
+              quote: draft.quote,
+              at: draft.at,
+            });
+          }
+          const cutoff = Date.now() - 10 * 60 * 1000;
+          for (const [key, value] of Object.entries(sendDraftsRef.current)) {
+            if (value.at < cutoff) delete sendDraftsRef.current[key];
+          }
+          setWebLogin({ vendor: notice.vendor, label: notice.vendor });
+        }
+      } catch {
+        // 命令不可用时静默。
+      }
+      // 恢复任务：只在编辑器**整体空闲**（正文、附件、引用全空）时按 FIFO 回填，
+      // 不覆盖用户新输入；忙时保留到后续 tick（不再依赖下一条通知）。
+      if (aliveRef.current) {
+        const editorIdle =
+          !liveDraftRef.current.trim() &&
+          attachmentsRef.current.length === 0 &&
+          !quoteRef.current;
+        if (editorIdle) {
+          const index = pendingRestoreRef.current.findIndex(
+            (task) =>
+              task.sessionKey === sessionKeyRef.current &&
+              task.recordEpoch === recordEpochRef.current,
+          );
+          if (index >= 0) {
+            const [task] = pendingRestoreRef.current.splice(index, 1);
+            // 原样回填保存的原文（R21-09）：仅引用发送的 rawText 是空串，不能用
+            // 已拼接引用的提交正文顶替，否则再次发送会重复拼一层引用。
+            onDraftChange(task.rawText);
+            if (task.attachments.length > 0) {
+              setAttachments(
+                task.attachments.map((attachment) => ({
+                  rel: attachment.rel_path,
+                  abs: "",
+                  name: attachment.name ?? attachment.rel_path,
+                  identity: attachment,
+                })),
+              );
+            }
+            // 引用原样恢复（R20-09：不能把引用栏丢掉）。
+            setQuote(task.quote ?? null);
+            delete sendDraftsRef.current[task.sendId];
+          }
+        }
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [onDraftChange]);
+
+  const runCaptcha = async () => {
+    if (!captcha || captchaBusy) return;
+    setCaptchaBusy(true);
+    try {
+      const session = await api.webCaptchaStart(captcha.prompt_id);
+      const timer = window.setInterval(async () => {
+        try {
+          const done = await api.webCaptchaPoll(session);
+          if (done) {
+            window.clearInterval(timer);
+            setCaptcha(null);
+          }
+        } catch {
+          window.clearInterval(timer);
+        }
+      }, 1000);
+      window.setTimeout(() => window.clearInterval(timer), 300_000);
+    } catch (error) {
+      onError?.(String(error));
+    } finally {
+      setCaptchaBusy(false);
+    }
+  };
+
   const modelPicker = llmState ? (
+      <>
       <ModelThinkingPicker
         key={sessionKey}
         state={llmState}
@@ -2556,7 +3060,206 @@ export default function Chat({
             }
           }
         }}
+        onWebSearch={async (enabled, expected) => {
+          const gen = sessionGen.current;
+          try {
+            const next = await api.chatSetWebSearch(
+              sessionKey,
+              enabled,
+              expected.model.provider,
+              expected.model.model,
+              expected.revision,
+            );
+            if (gen === sessionGen.current && activeSessionRef.current === sessionKey) {
+              applyLlm(sessionKey, next);
+            }
+          } catch (error) {
+            if (gen === sessionGen.current && activeSessionRef.current === sessionKey) {
+              onError?.(String(error));
+              refreshLlm();
+            }
+          }
+        }}
+        onWebLogin={(vendor, label) => setWebLogin({ vendor, label })}
+        onWebClear={async (vendor) => {
+          try {
+            await api.webClearCredential(vendor);
+            refreshLlm();
+          } catch (error) {
+            onError?.(String(error));
+          }
+        }}
       />
+      {egress &&
+        egress.sessionKey === sessionKey &&
+        egress.recordEpoch === recordEpoch && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4">
+          <div className="w-full max-w-sm rounded-xl border border-[#2a2f3a] bg-[#161a22] p-4 text-gray-200">
+            <div className="mb-2 text-sm font-medium">发送历史确认</div>
+            <p className="mb-3 text-xs leading-relaxed text-gray-400">
+              即将把本会话 {egress.messages} 条正文（约 {egress.chars} 字）发送给
+              <span className="text-gray-200"> {egress.vendor_label}</span>
+              。免费产品可能留存请求内容，请不要发送敏感信息。
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  egressAttemptRef.current += 1;
+                  setEgress(null);
+                }}
+                className="rounded-md border border-[#2a2f3a] px-3 py-1.5 text-xs"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const pending = egress;
+                  const attempt = egressAttemptRef.current;
+                  setEgress(null);
+                  // 与签票时同一份摘要列表（R14-08）：非法项已在签票前拒绝。
+                  const mediaSha = (pending.attachments ?? []).map(
+                    (item) => item.sha256 ?? "",
+                  );
+                  if (mediaSha.some((sha) => !/^[0-9a-fA-F]{64}$/.test(sha))) {
+                    onError?.("附件缺少完整 SHA-256 摘要，请重新选择后再发送");
+                    return;
+                  }
+                  // 确认失败不得清稿/继续发送：保留正文与附件，引导重新确认。
+                  // 会话/记录身份取预览时冻结的那一份（R19-12）：期间切走会话也
+                  // 确认原来的会话，而不是当前渲染的会话。
+                  try {
+                    await api.webConfirmEgress(
+                      pending.sessionKey,
+                      pending.preview_id,
+                      pending.text,
+                      mediaSha,
+                      pending.sendTicket,
+                      pending.clientSendId,
+                    );
+                  } catch (error) {
+                    // 后端只在「同一预览已条件放回」时返回「可重试：」前缀
+                    //（R24 P2）：过期/被更新领取的预览不再恢复旧对话框。
+                    const message = String(error);
+                    const prefix = "可重试：";
+                    const retryable = message.startsWith(prefix);
+                    onError?.(retryable ? message.slice(prefix.length) : message);
+                    if (
+                      retryable &&
+                      egressAttemptRef.current === attempt
+                    ) {
+                      setEgress((current) => current ?? pending);
+                    }
+                    return;
+                  }
+                  // 与普通发送一致：先按 send_id 登记待恢复草稿（登录失效时按它回填），
+                  // 再清空输入；只在输入仍是点击时那份正文时才清除（B09）。
+                  const pendingSendId = pending.clientSendId;
+                  if (pendingSendId) {
+                    sendDraftsRef.current[pendingSendId] = {
+                      text: pending.text,
+                      rawText: pending.rawText,
+                      attachments: pending.attachments ?? [],
+                      quote: pending.quote ?? null,
+                      recordEpoch: pending.recordEpoch,
+                      at: Date.now(),
+                    };
+                  }
+                  lastSentRef.current = {
+                    text: pending.text,
+                    attachments: pending.attachments ?? [],
+                  };
+                  // 只有「正文 + 附件身份 + 引用」都仍是点击时那一份才清空输入；
+                  // 期间用户改了任何一项，就把它们留在编辑器里（B09）。
+                  // 全部从**最新 ref** 读（await 之后闭包里的 state 是旧值，R17-02/P1）。
+                  // 回执跨会话/跨记录代次一律不清稿（R19-12）；组件已卸载时
+                  // 旧实例的回执也不能写 App 的共享草稿（R20-09）。
+                  if (
+                    !aliveRef.current ||
+                    sessionKeyRef.current !== pending.sessionKey ||
+                    recordEpochRef.current !== pending.recordEpoch
+                  ) {
+                    return;
+                  }
+                  const latestAttachments = attachmentsRef.current;
+                  const latestQuote = quoteRef.current;
+                  const sameAttachments =
+                    latestAttachments.length === (pending.attachments ?? []).length &&
+                    latestAttachments.every(
+                      (item, index) =>
+                        item.identity.rel_path ===
+                          pending.attachments[index]?.rel_path &&
+                        (item.identity.sha256 ?? "") ===
+                          (pending.attachments[index]?.sha256 ?? ""),
+                    );
+                  const sameQuote =
+                    (latestQuote === null && !pending.quote) ||
+                    (latestQuote !== null &&
+                      !!pending.quote &&
+                      latestQuote.who === pending.quote.who &&
+                      latestQuote.text === pending.quote.text);
+                  if (
+                    liveDraftRef.current === pending.rawDraft &&
+                    sameAttachments &&
+                    sameQuote
+                  ) {
+                    onDraftChange("");
+                    setAttachments([]);
+                    setQuote(null);
+                  }
+                  setHistoryIndex(null);
+                  if (busy)
+                    onQueueEnqueue(
+                      pending.text,
+                      pending.attachments,
+                      pending.expected,
+                      pending.sendTicket,
+                      pending.clientSendId,
+                    );
+                  else
+                    onSend(
+                      pending.text,
+                      pending.attachments,
+                      pending.expected,
+                      pending.sendTicket,
+                      pending.clientSendId,
+                    );
+                  scrollListToBottom();
+                }}
+                className="rounded-md bg-indigo-500 px-3 py-1.5 text-xs text-white"
+              >
+                确认并发送
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {captcha && (
+        <div className="fixed bottom-28 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-amber-400/40 bg-[#161a22] px-3 py-1.5 text-[11px] text-amber-200 shadow-xl">
+          <span>{captcha.vendor === "zai-web" ? "Z.ai" : captcha.vendor} 需要完成人机验证</span>
+          <button
+            type="button"
+            disabled={captchaBusy}
+            onClick={() => void runCaptcha()}
+            className="rounded-full bg-amber-500 px-2 py-0.5 text-[11px] text-black disabled:opacity-50"
+          >
+            开始验证
+          </button>
+        </div>
+      )}
+      {webLogin && (
+        <WebLoginDialog
+          vendor={webLogin.vendor}
+          label={webLogin.label}
+          onClose={() => setWebLogin(null)}
+          onDone={() => {
+            setWebLogin(null);
+            refreshLlm();
+          }}
+        />
+      )}
+      </>
     ) : null;
   // 轮次面板开合（安卓/窄窗形态）：触发钮在输入区工具条、面板在消息列表
   // wrapper，分居两个子树，状态只能放这里。fab 形态退场（切选择模式/切桌面
@@ -2989,7 +3692,20 @@ export default function Chat({
                 key={item.id}
                 className="flex items-center gap-1.5 rounded-xl border border-[#2a2f3a] bg-[#141821] px-3 py-1.5"
               >
-                <span className="shrink-0 text-[10px] text-amber-400/80">⏳ 排队</span>
+                <span
+                  className={
+                    item.hold
+                      ? "shrink-0 text-[10px] text-red-300/80"
+                      : "shrink-0 text-[10px] text-amber-400/80"
+                  }
+                  title={
+                    item.hold
+                      ? "上次投递失败，已暂停自动重试：点「立即」重试、编辑或删除"
+                      : undefined
+                  }
+                >
+                  {item.hold ? "⚠ 已暂停" : "⏳ 排队"}
+                </span>
                 <span className="min-w-0 flex-1 truncate text-xs text-gray-300" title={item.text}>
                   {item.text}
                 </span>

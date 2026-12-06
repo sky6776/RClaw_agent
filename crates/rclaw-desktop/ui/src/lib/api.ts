@@ -7,6 +7,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+/**
+ * 受信文档挑战：宿主在页面加载完成后经 eval（仅主帧）注入；敏感命令必须携带。
+ * 子帧跨源读不到它；导航后旧值立即作废（宿主侧代次已换）。
+ */
+const docProof = (): string =>
+  (window as unknown as { __RCLAW_DOC_TOKEN__?: string }).__RCLAW_DOC_TOKEN__ ?? "";
+
 export interface Status {
   wizard_needed: boolean;
   agent_ready: boolean;
@@ -71,6 +78,23 @@ export interface ModelOption {
   label: string;
   provider: string;
   efforts: ThinkingOption[];
+  /** paid | free（免费网页模型分组）。 */
+  tier?: "paid" | "free";
+  vendor?: string | null;
+  media?: boolean;
+  supports_search?: boolean;
+  /** 免费模型：目录为内置 fallback 或已过期。 */
+  catalog_stale?: boolean;
+  /** 免费模型：目录默认档；null = 未选档即服务端默认（思考菜单据此提供「默认」清除项）。 */
+  default_thinking?: string | null;
+  /** 免费模型：厂商有 refresh 接口（到期先续期）。 */
+  refreshable?: boolean;
+  /** 免费模型：本地已有凭据。 */
+  credential_present?: boolean;
+  /** ready | needs_login | unavailable */
+  login_state?: string;
+  badge?: string;
+  color?: string;
 }
 
 /** 模型选择器状态。 */
@@ -79,6 +103,8 @@ export interface ModelState {
   provider: string;
   model: string;
   models: ModelOption[];
+  /** 当前选择不可发送的结构化原因。 */
+  unavailable_reason?: "disabled" | "model_removed" | "needs_login" | "invalid_selection" | null;
 }
 
 /** 模型 + 思考强度的完整状态（切换后一次更新）。 */
@@ -86,6 +112,180 @@ export interface LlmState {
   revision: number;
   model: ModelState;
   thinking: ThinkingState;
+  search?: { supported: boolean; current: boolean };
+}
+
+/** 免费网页模型目录里的一个模型。 */
+export interface WebModelDto {
+  canonical: string;
+  vendor_model: string;
+  label: string;
+  vision: boolean;
+  files: boolean;
+  thinking_levels: string[];
+  default_thinking: string | null;
+  web_search: boolean;
+}
+
+/** 思考档位展示名（与 runtime thinking.rs 的 thinking_option 同映射；
+ * 目录原始值进下拉框/标签时统一走这里，避免 low/medium 直出英文）。 */
+export function effortLabel(value: string): string {
+  switch (value) {
+    case "disabled":
+      return "关闭";
+    case "off":
+      return "关闭";
+    case "none":
+      return "关闭";
+    case "low":
+      return "低";
+    case "medium":
+      return "中";
+    case "high":
+      return "高";
+    case "xhigh":
+      return "极高";
+    case "max":
+      return "最高";
+    default:
+      return value;
+  }
+}
+
+/** 免费网页模型厂商：登录态 + 目录 + 全部模型。 */
+export interface WebVendorDto {
+  id: string;
+  label: string;
+  badge: string;
+  color: string;
+  login_url: string;
+  /** ready | needs_login */
+  login_state: string;
+  /** persistent | ephemeral_only | unavailable */
+  persistence: string;
+  catalog_live: boolean;
+  catalog_stale: boolean;
+  /** 当前环境是否允许凭据录入（CSP 无法禁子帧时为 false）。 */
+  entry_supported?: boolean;
+  credential_generation: number;
+  models: WebModelDto[];
+}
+
+/** 多模型对比：参与者。 */
+export interface MultiParticipantDto {
+  id: string;
+  vendor: string;
+  model: string;
+  label: string;
+  effort: string | null;
+  search: boolean;
+  position: number;
+  login_state: string;
+}
+export interface MultiMessageDto {
+  id: string;
+  participant_id: string;
+  round_id: string;
+  role: string;
+  content: string;
+  status: string | null;
+  error_code: string | null;
+  ts: number;
+}
+export interface MultiAttemptDto {
+  id: string;
+  participant_id: string;
+  attempt_no: number;
+  /** 入轮时的展示名快照（总结归因不随改名漂移）。 */
+  label: string;
+  state: string;
+  error_code: string | null;
+}
+export interface MultiRoundDto {
+  id: string;
+  user_text: string;
+  created_ts: number;
+  state: string;
+  attempts: MultiAttemptDto[];
+}
+export interface MultiSummaryDto {
+  id: string;
+  round_id: string | null;
+  summarizer: string;
+  template: string;
+  content: string;
+  ts: number;
+}
+export interface MultiChatDto {
+  id: string;
+  title: string;
+  created_ts: number;
+  updated_ts: number;
+  participants: MultiParticipantDto[];
+  messages: MultiMessageDto[];
+  rounds: MultiRoundDto[];
+  summaries: MultiSummaryDto[];
+}
+
+/** 多模型对比：外发预览中的一个接收方（§26.1）。 */
+export interface MultiSendReceipt {
+  chat_id: string;
+  round_id: string;
+  run_id: string;
+  attempt_ids: string[];
+  /** 本次未派发、需要重新确认的目标。 */
+  needs_confirmation: string[];
+}
+
+export interface MultiPreviewParticipant {
+  participant_id: string;
+  label: string;
+  vendor: string;
+  model: string;
+  effort: string | null;
+  search: boolean;
+  login_state: string;
+  history_messages: number;
+  history_chars: number;
+  projected_chars: number;
+}
+
+/** 总结预览里的一个来源（成功正文或安全失败标记）。 */
+export interface MultiPreviewSource {
+  label: string;
+  vendor: string;
+  model: string;
+  chars: number;
+  failed: boolean;
+}
+
+/** 多模型对比：外发预览票据（send | retry | summary）。 */
+export interface MultiPreviewDto {
+  preview_id: string;
+  kind: string;
+  chat_id: string;
+  round_id: string | null;
+  user_text: string;
+  participants: MultiPreviewParticipant[];
+  summarizer_model: string | null;
+  summarizer_effort: string | null;
+  summarizer_search: boolean;
+  resolved_summarizer: string | null;
+  /** 确认页展示的实际接收端点（去凭据/查询参数）。 */
+  endpoint_hint?: string | null;
+  resolved_model_label?: string | null;
+  template: string | null;
+  sources: MultiPreviewSource[];
+  /** summary：因字符上限被整条省略的回答数（0=无省略）。 */
+  summary_omitted?: number;
+}
+
+/** 登录窗口轮询结果。 */
+export interface WebLoginPoll {
+  state: string;
+  vendor: string;
+  login_state: string;
+  error: string | null;
 }
 
 /** 关于页的模块版本信息（对应后端 app_versions 命令）。 */
@@ -635,6 +835,22 @@ export interface SloganPrefs {
 }
 
 /** 文件上传结果：rel_path 为 agent 工作区相对路径（对话里引用），abs_path 供展示。 */
+/** 发送时 UI 所见的选择身份（后端按此做条件校验，§18.1）。 */
+export interface SendExpectation {
+  provider: string;
+  model: string;
+  revision: number;
+}
+
+/** 发送附件身份（选择时 probe，发送时后端复核并落不可变副本）。 */
+export interface AttachmentInput {
+  rel_path: string;
+  name?: string | null;
+  mime?: string | null;
+  size?: number | null;
+  sha256?: string | null;
+}
+
 export interface UploadResult {
   rel_path: string;
   abs_path: string;
@@ -692,10 +908,19 @@ export interface GroupActivity {
 }
 
 /** Bot Mode：群聊房间（列表为轻量版，lines/activities 为空）。 */
+export interface GroupWebMember {
+  vendor: string;
+  model: string;
+  label: string;
+  effort?: string | null;
+  search?: boolean;
+}
+
 export interface GroupRoom {
   id: string;
   name: string;
   members: string[];
+  web_members?: GroupWebMember[];
   running: boolean;
   created_ts: number;
   lines: GroupLine[];
@@ -1077,8 +1302,56 @@ export const api = {
   /** 发送对话消息到指定会话；以 `/` 开头即斜杠命令（/search、/context、/cancel…）。
    *  `expectedRecordId` 是提交那一刻的会话行主键：后端在 presend 前拉取后复核，
    *  记录已删除/重建时拒绝投递；占位会话（未落库）传 undefined。 */
-  send: (chatId: string, content: string, expectedRecordId?: number) =>
-    invoke<void>("send_message", { chatId, content, expectedRecordId }),
+  send: (
+    chatId: string,
+    content: string,
+    expectedRecordId?: number | null,
+    attachments?: AttachmentInput[],
+    expected?: SendExpectation,
+    sendTicket?: string | null,
+    clientSendId?: string | null,
+  ) =>
+    invoke<void>("send_message", {
+      chatId,
+      content,
+      expectedRecordId,
+      attachments,
+      expected,
+      sendTicket,
+      clientSendId,
+    }),
+
+  /** 只读消息分类：UI 在登录检查/签票/预检之前分流（不是审批凭据）。 */
+  classifyMessage: (text: string) =>
+    invoke<"ordinary" | "local_only" | "compact" | "starts_turn" | "web_forbidden" | "pairing_code">(
+      "classify_message",
+      { text },
+    ),
+
+  /** 点击时签发发送身份票据（会话行/路由/版本/代际）。 */
+  /** 签发发送票：返回票 id 与服务端唯一 send_id（R19-11，客户端不可自带/复用）。
+   *  attachments 是点击时的有序媒体身份：服务端冻结为版本化媒体描述（R15 P1-09）。 */
+  sendTicketIssue: async (
+    chatId: string,
+    text: string,
+    expectedRecordId?: number | null,
+    expected?: SendExpectation,
+    attachments?: AttachmentInput[],
+    clientSendId?: string,
+  ) => {
+    const issued = await invoke<{ ticket_id: string; send_id: string }>(
+      "send_ticket_issue",
+      {
+        chatId,
+        text,
+        expectedRecordId,
+        expected,
+        attachments,
+        clientSendId,
+      },
+    );
+    return { ticketId: issued.ticket_id, sendId: issued.send_id };
+  },
 
   cancel: (chatId: string) => invoke<void>("cancel", { chatId }),
 
@@ -1125,6 +1398,240 @@ export const api = {
       expectedModel,
       expectedRevision,
     }),
+
+  /** 多模型对比：新建会话（返回空详情）。 */
+  multiChatCreate: (title?: string) =>
+    invoke<MultiChatDto>("multi_chat_create", { title }),
+
+  multiChatGet: (id: string) => invoke<MultiChatDto>("multi_chat_get", { id }),
+
+  multiChatList: () => invoke<MultiChatDto[]>("multi_chat_list"),
+
+  multiChatDelete: (id: string) => invoke<void>("multi_chat_delete", { id }),
+
+  multiChatAddParticipant: (
+    chatId: string,
+    vendor: string,
+    model: string,
+    effort?: string | null,
+    search?: boolean,
+    label?: string | null,
+  ) =>
+    invoke<MultiChatDto>("multi_chat_add_participant", {
+      chatId,
+      vendor,
+      model,
+      effort,
+      search,
+      label,
+    }),
+
+  multiChatUpdateParticipant: (
+    participantId: string,
+    model?: string | null,
+    effort?: string | null,
+    search?: boolean,
+    label?: string | null,
+  ) =>
+    invoke<void>("multi_chat_update_participant", {
+      participantId,
+      model,
+      effort,
+      search,
+      label,
+    }),
+
+  multiChatRemoveParticipant: (participantId: string) =>
+    invoke<void>("multi_chat_remove_participant", { participantId }),
+
+  /** 生成外发预览票据（§26.1 / §26.3）；发送/重试/总结必须携带票据。 */
+  multiChatPreview: (params: {
+    chatId: string;
+    kind: "send" | "retry" | "summary";
+    text?: string | null;
+    roundId?: string | null;
+    participantId?: string | null;
+    summarizerModel?: string | null;
+    summarizerEffort?: string | null;
+    summarizerSearch?: boolean | null;
+    template?: string | null;
+  }) => invoke<MultiPreviewDto>("multi_chat_preview", params),
+
+  /** 广播一轮（立即返回 round_id；结果走 multi_chat_* 事件）。 */
+  multiChatSend: (chatId: string, text: string, previewId: string) =>
+    invoke<MultiSendReceipt>("multi_chat_send", { chatId, text, previewId }),
+
+  multiChatRetry: (
+    chatId: string,
+    participantId: string,
+    roundId: string,
+    previewId: string,
+  ) =>
+    invoke<MultiSendReceipt>("multi_chat_retry", {
+      chatId,
+      participantId,
+      roundId,
+      previewId,
+    }),
+
+  /** 取消整轮（participantId 为空）或单个参与者当前尝试。 */
+  multiChatCancel: (chatId: string, participantId?: string | null) =>
+    invoke<boolean>("multi_chat_cancel", { chatId, participantId }),
+
+  /** 总结可选付费模型（value = "paid:<model>"）。 */
+  multiChatSummaryModels: () =>
+    invoke<Array<{ value: string; label: string }>>(
+      "multi_chat_summary_models",
+      {},
+    ),
+
+  /** 总结（summarizerModel: "paid" / "paid:<model>" / free canonical id）。 */
+  multiChatSummarize: (
+    chatId: string,
+    summarizerModel: string,
+    template: string,
+    roundId: string | null,
+    summarizerEffort: string | null,
+    summarizerSearch: boolean,
+    previewId: string,
+  ) =>
+    invoke<string>("multi_chat_summarize", {
+      chatId,
+      summarizerModel,
+      template,
+      roundId,
+      summarizerEffort,
+      summarizerSearch,
+      previewId,
+    }),
+
+/** 免费网页模型：厂商登录态 + 全量目录。 */
+  webVendors: () => invoke<WebVendorDto[]>("web_vendors"),
+
+  /** C2 打包入口文档握手（R15 P1-01）：前端脚本加载后调用，证明当前主 WebView
+   *  成功执行了打包资产。必须携带本代文档挑战（R17 P1-01）；开发构建返回 unsupported。 */
+  entryReady: () => invoke<void>("c2_entry_ready", { proof: docProof() }),
+
+  /** 打开某厂商的全自动登录窗口（独立可见浏览器）。 */
+  webLoginStart: (vendor: string) =>
+    invoke<string>("web_login_start", { vendor, proof: docProof() }),
+
+  /** 轮询登录窗口；完成后宿主自动保存凭据并刷新目录。 */
+  webLoginPoll: (sessionId: string) =>
+    invoke<WebLoginPoll>("web_login_poll", { sessionId, proof: docProof() }),
+
+  /** 轮询「某厂商明确登录失效」提示（每次消费一个；带会话与发送身份）。 */
+  webLoginNeeded: (chatId?: string) =>
+    invoke<{ vendor: string; chat_id: string; send_id: string } | null>(
+      "web_login_needed",
+      { chatId },
+    ),
+
+  /** 取消登录窗口。 */
+  webLoginCancel: (sessionId: string) =>
+    invoke<boolean>("web_login_cancel", { sessionId, proof: docProof() }),
+
+  /**
+   * 刷新免费模型目录（vendor 缺省 = 全部已登录厂商）。
+   * 「刷新目录」按钮已移除（2026-12-05）：宿主在登录完成后自动刷新；
+   * 该 IPC 入口保留给诊断与后续「目录过期自动刷新」使用，当前 UI 无调用方。
+   */
+  webRefreshCatalog: (vendor?: string | null) =>
+    invoke<string[]>("web_refresh_catalog", { vendor }),
+
+  /** 清除厂商本地凭据（换账号/登录异常）。 */
+  webClearCredential: (vendor: string) =>
+    invoke<void>("web_clear_credential", { vendor, proof: docProof() }),
+
+  /** 会话的联网搜索开关（仅免费网页模型）。 */
+  chatSetWebSearch: (
+    chatId: string,
+    enabled: boolean,
+    expectedProvider?: string | null,
+    expectedModel?: string | null,
+    expectedRevision?: number | null,
+  ) =>
+    invoke<LlmState>("chat_set_web_search", {
+      chatId,
+      enabled,
+      expectedProvider,
+      expectedModel,
+      expectedRevision,
+    }),
+
+  /** 挂起的 Z.ai 验证码（无则 null）。 */
+  webCaptchaPending: () =>
+    invoke<{ prompt_id: string; vendor: string; send_id: string } | null>(
+      "web_captcha_pending",
+      { proof: docProof() },
+    ),
+
+  /** 首次向 free 厂商外发历史前的确认状态（null = 不需要确认）。
+   *  只读、零写入：不带文档凭证（设计 v20 §4.5），Web 选择由入口门禁复核。 */
+  webEgressStatus: (
+    chatId: string,
+    text?: string,
+    mediaSha256?: string[],
+    ticketId?: string | null,
+    sendId?: string | null,
+  ) =>
+    invoke<WebEgressStatusDto | null>("web_egress_status", {
+      chatId,
+      text,
+      mediaSha256,
+      ticketId,
+      sendId,
+    }),
+
+  /** 受保护预检：重验并按需接管代际、签发预览票据（确认前必须走这一步）。 */
+  webEgressPreview: (
+    chatId: string,
+    text?: string,
+    mediaSha256?: string[],
+    ticketId?: string | null,
+    sendId?: string | null,
+  ) =>
+    invoke<WebEgressStatusDto | null>("web_egress_preview", {
+      chatId,
+      text,
+      mediaSha256,
+      ticketId,
+      sendId,
+      proof: docProof(),
+    }),
+
+  /** 确认向该厂商发送本会话历史（必须回传预览时绑定的同一张票据）。 */
+  webConfirmEgress: (
+    chatId: string,
+    previewId: string,
+    text?: string,
+    mediaSha256?: string[],
+    ticketId?: string | null,
+    sendId?: string | null,
+  ) =>
+    invoke<void>("web_confirm_egress", {
+      chatId,
+      previewId,
+      text,
+      mediaSha256,
+      ticketId,
+      sendId,
+      proof: docProof(),
+    }),
+
+  /** 打开 Z.ai 验证窗口。 */
+  webCaptchaStart: (promptId: string) =>
+    invoke<string>("web_captcha_start", { promptId, proof: docProof() }),
+
+  /** 轮询验证窗口：完成返回 true（token 只留在宿主）。 */
+  webCaptchaPoll: (sessionId: string) =>
+    invoke<boolean>("web_captcha_poll", { sessionId, proof: docProof() }),
+
+  /** 取消验证窗口。 */
+  webCaptchaCancel: (sessionId: string) =>
+    invoke<boolean>("web_captcha_cancel", { sessionId, proof: docProof() }),
+
+  /** 验证窗口回调（completed 携带 token）。 */
 
   /** 历史快照（尾部窗口条目 + 行级游标）：会话首开 / 重建视图用。 */
   chatHistory: (chatId: string) =>
@@ -1543,6 +2050,10 @@ export const api = {
   whisperTranscribe: (rel: string, language?: string) =>
     invoke<string>("whisper_transcribe", { rel, language: language ?? "auto" }),
 
+  /** 计算附件身份（读一次源文件；发送时后端会复核 sha256/size）。 */
+  attachmentProbe: (relPaths: string[]) =>
+    invoke<AttachmentInput[]>("attachment_probe", { relPaths }),
+
   /** 上传文件到 agent 工作区（uploads/ 子目录），返回工作区相对路径。 */
   uploadFile: (name: string, dataBase64: string) =>
     invoke<UploadResult>("upload_file", { name, dataBase64 }),
@@ -1593,8 +2104,18 @@ export const api = {
   groupsList: () => invoke<GroupRoom[]>("groups_list"),
 
   /** Bot Mode：创建群聊（成员为已注册 bot 名，2..=6 人）。 */
-  groupCreate: (name: string, members: string[]) =>
-    invoke<GroupRoom>("group_create", { name, members }),
+  groupCreate: (
+    name: string,
+    members: string[],
+    webMembers?: Array<{
+      vendor: string;
+      model: string;
+      label: string;
+      effort?: string | null;
+      search?: boolean;
+    }>,
+  ) =>
+    invoke<GroupRoom>("group_create", { name, members, webMembers }),
 
   /** Bot Mode：删除群聊（进行中先取消）。 */
   groupDelete: (id: string) => invoke<void>("group_delete", { id }),
@@ -1603,7 +2124,69 @@ export const api = {
   groupHistory: (id: string) => invoke<GroupRoom>("group_history", { id }),
 
   /** Bot Mode：发送群聊消息并触发一轮编排（结果经 group 事件推送）。 */
+  /** 群聊：外发预览（绑定房间/厂商/实际范围/账号代际）。
+   *  总结必须传同一个冻结的 memberId（预览/确认/派发共用）。 */
+  groupEgressPreview: (
+    id: string,
+    vendor: string,
+    purpose?: "member" | "summary",
+    draft?: string,
+    memberId?: string,
+  ) =>
+    invoke<{
+      preview_id: string;
+      vendor: string;
+      vendor_label: string;
+      messages: number;
+      chars: number;
+    }>("group_egress_preview", {
+      id,
+      vendor,
+      purpose,
+      draft,
+      memberId,
+      proof: docProof(),
+    }),
+
+  groupConfirmWebEgress: (
+    id: string,
+    vendor: string,
+    previewId: string,
+    purpose?: "member" | "summary",
+    draft?: string,
+    memberId?: string,
+  ) =>
+    invoke<void>("group_confirm_web_egress", {
+      id,
+      vendor,
+      previewId,
+      purpose,
+      draft,
+      memberId,
+      proof: docProof(),
+    }),
+
   groupSend: (id: string, text: string) => invoke<void>("group_send", { id, text }),
+
+  /** 群聊：让指定成员对房间讨论做一次总结发言（§20.4）。 */
+  groupSummarize: (id: string, memberId: string) =>
+    invoke<void>("group_summarize", { id, memberId }),
+
+  /** 群聊：更新免费模型成员的档位/搜索/显示名（§22.4）。 */
+  groupUpdateWebMember: (
+    id: string,
+    model: string,
+    effort?: string | null,
+    search?: boolean,
+    label?: string | null,
+  ) =>
+    invoke<GroupRoom>("group_update_web_member", {
+      id,
+      model,
+      effort,
+      search,
+      label,
+    }),
 
   /** Bot Mode：取消进行中的群聊编排。 */
   groupCancel: (id: string) => invoke<void>("group_cancel", { id }),
@@ -1626,11 +2209,68 @@ export const api = {
   onAgent: (cb: (payload: AgentEvent) => void): Promise<UnlistenFn> =>
     listen<AgentEvent>("agent", (event) => cb(event.payload)),
 
+  /** C2 入口就绪（Android 页面加载完成 / GUI 采用共享 runtime）：
+   *  刷新免费模型入口可用性，避免启动期拉取到的 false 一直禁用登录。 */
+  onC2EntryReady: (cb: () => void): Promise<UnlistenFn> =>
+    listen("c2-entry-ready", () => cb()),
+
+  /** 免费网页模型运行时事件（目录更新/凭据变化，r1-P2）：选择器据此在登录
+   *  或目录刷新完成时即时重读列表，不再等窗口重聚焦。载荷形状 =
+   *  rclaw-runtime `WebEvent`（serde tag=kind, snake_case）。 */
+  onWebEvent: (
+    cb: (payload: { kind: string; vendor?: string }) => void,
+  ): Promise<UnlistenFn> =>
+    listen("web-event", (event) => cb(event.payload as { kind: string; vendor?: string })),
+
   /** 子 agent 执行登记表直播事件（侧边栏 Agent / 任务概览实时进度与详情页直播）。 */
   onAgentExec: (cb: (payload: AgentExecEvent) => void): Promise<UnlistenFn> =>
     listen<AgentExecEvent>("agent_exec", (event) => cb(event.payload)),
 
   /** Bot Mode：群聊房间更新事件（载荷为房间 id，前端据此刷新）。 */
+  /** 多模型对比：流式增量。 */
+  onMultiChatDelta: (
+    cb: (payload: {
+      chat_id: string;
+      participant_id: string;
+      round_id: string;
+      attempt_id: string;
+      kind: string;
+      delta: string;
+    }) => void,
+  ): Promise<UnlistenFn> =>
+    listen("multi_chat_delta", (event) => cb(event.payload as never)),
+
+  /** 多模型对比：参与者状态。 */
+  onMultiChatState: (
+    cb: (payload: {
+      chat_id: string;
+      participant_id: string;
+      round_id: string;
+      attempt_id: string;
+      status: string;
+      error_code: string | null;
+    }) => void,
+  ): Promise<UnlistenFn> =>
+    listen("multi_chat_participant_state", (event) => cb(event.payload as never)),
+
+  /** 多模型对比：本轮全部参与者终结。 */
+  onMultiChatRoundDone: (
+    cb: (payload: { chat_id: string; round_id: string }) => void,
+  ): Promise<UnlistenFn> =>
+    listen("multi_chat_round_done", (event) => cb(event.payload as never)),
+
+  /** 多模型对比：总结开始（summary_id 用于路由增量）。 */
+  onMultiChatSummaryStarted: (
+    cb: (payload: { chat_id: string; summary_id: string }) => void,
+  ): Promise<UnlistenFn> =>
+    listen("multi_chat_summary_started", (event) => cb(event.payload as never)),
+
+  /** 多模型对比：总结流式增量。 */
+  onMultiChatSummaryDelta: (
+    cb: (payload: { chat_id: string; summary_id: string; delta: string }) => void,
+  ): Promise<UnlistenFn> =>
+    listen("multi_chat_summary_delta", (event) => cb(event.payload as never)),
+
   onGroup: (cb: (payload: { id: string }) => void): Promise<UnlistenFn> =>
     listen<{ id: string }>("group", (event) => cb(event.payload)),
 
@@ -1888,3 +2528,14 @@ export const PROVIDER_PRESETS: Record<
     contextLength: 128000,
   },
 };
+
+/** 首次向厂商外发历史的预检三态（只读 status 与受保护 preview 共用）。 */
+export type WebEgressStatusDto = {
+  state: "already_authorized" | "needs_new_authorization" | "retry";
+  vendor: string;
+  vendor_label: string;
+  messages: number;
+  chars: number;
+  fingerprint: string;
+  preview_id: string;
+} | null;
