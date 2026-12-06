@@ -352,6 +352,12 @@ impl JournalStore {
         Ok(())
     }
 
+    /// 在调用方已有的写事务里删 kv（供行主键守卫的复合写入复用）。
+    pub fn kv_delete_tx(&self, tx: &Transaction<'_>, key: &str) -> Result<()> {
+        tx.execute("DELETE FROM kv WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     pub fn kv_delete(&self, key: &str) -> Result<()> {
         self.db.with(|conn| {
             conn.execute("DELETE FROM kv WHERE key = ?1", params![key])?;

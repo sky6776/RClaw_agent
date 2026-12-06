@@ -33,7 +33,18 @@ export function useFocusTrap<T extends HTMLElement>(activeKey?: unknown) {
         root.querySelectorAll<HTMLElement>(
           'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
         ),
-      ).filter(visible);
+      ).filter((el) => {
+        if (!visible(el)) return false;
+        // 同名单选组用方向键切换，Tab 只落当前选中的那一枚——未选中的不作为
+        // 停靠点（否则反向 Tab 会从已选项跳到组外）。
+        if (el instanceof HTMLInputElement && el.type === 'radio' && el.name && !el.checked) {
+          const groupChecked = root.querySelector(
+            `input[type="radio"][name="${CSS.escape(el.name)}"]:checked`,
+          );
+          if (groupChecked) return false;
+        }
+        return true;
+      });
     const place = () => {
       const active = document.activeElement as HTMLElement | null;
       if (!active || active === document.body || !root.contains(active) || !visible(active)) {

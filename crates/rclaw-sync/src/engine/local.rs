@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rclaw_store::session::raw::SessionDeleteSync;
+use rclaw_store::session::{BulkOutcome, BulkPinGuard};
 use rclaw_store::sync_db::{self, INBOX_PENDING, INBOX_QUEUED, SEAL_LOCAL, SEAL_SEALED};
 use rclaw_store::MemoryTarget;
 use rusqlite::{params, OptionalExtension};
@@ -284,6 +285,8 @@ pub(crate) fn delete_session(
 }
 
 /// 同 [`delete_session`]，可带会话行主键前置条件（事务内核对，防止同键重建误删）。
+/// 基线语义：带行主键而记录已不一致时报错（调用方按「记录已变化」提示）；不带行
+/// 主键时会话本来就不存在 → `Ok(false)`。
 pub(crate) fn delete_session_checked(
     ctx: &Ctx,
     channel: &str,
@@ -292,6 +295,48 @@ pub(crate) fn delete_session_checked(
     keep_trash: bool,
     expected_row_id: Option<i64>,
 ) -> Result<bool> {
+    let outcome = delete_session_bulk_checked(
+        ctx,
+        channel,
+        chat_id,
+        purge,
+        keep_trash,
+        expected_row_id,
+        BulkPinGuard::Ignore,
+        false,
+    )?;
+    match outcome {
+        BulkOutcome::Applied => Ok(true),
+        // Ignore 守卫下 PinBlocked 不会出现；Superseded 已在内部重试消化。
+        BulkOutcome::Missing if expected_row_id.is_some() => {
+            Err(SyncError::other("会话记录已变化，请刷新列表后再试"))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// 批量清空（一键清空全部会话）的单条删除：语义同 [`delete_session_checked`]，
+/// 返回结构化结果，并在删除事务内核对置顶守卫（`NotPinned`：快照读到的置顶视图
+/// 与逐条写入之间刚被置顶的会话不删）。行主键前置条件必传（批量逐条都带）。
+///
+/// `caller_holds_runtime_guard`：调用方（批量命令）已持该会话的运行时合入守卫
+/// （`SessionLifecycle::begin_merge`）——合入在运行时层已被挡住，引擎不再走
+/// `hold_session`（同一登记的重复申请永远失败，只会白等两秒）。
+///
+/// 未封段快速路径的封段状态在**删除事务内**复核（`before_delete` 钩子）：读到
+/// 「未封段」之后、提交之前被后台发布轮封段的会话，以 [`BulkOutcome::Superseded`]
+/// 退出并重走回收站分支——否则会登记成多端传播的删除却不给本机留副本。
+#[allow(clippy::too_many_arguments)] // 参数与事务内核对一一对应，逐个具名。
+pub(crate) fn delete_session_bulk_checked(
+    ctx: &Ctx,
+    channel: &str,
+    chat_id: &str,
+    purge: bool,
+    keep_trash: bool,
+    expected_row_id: Option<i64>,
+    pin_guard: BulkPinGuard,
+    caller_holds_runtime_guard: bool,
+) -> Result<BulkOutcome> {
     let mode = if purge {
         SessionDeleteSync::Purge
     } else {
@@ -300,35 +345,71 @@ pub(crate) fn delete_session_checked(
     let published =
         session_map_of(ctx, channel, chat_id)?.is_some_and(|session| session.sealed == SEAL_SEALED);
     if !published {
-        return Ok(ctx.env.sessions.delete_session_with_checked(
+        let still_unsealed = |conn: &rusqlite::Connection| -> rclaw_store::Result<bool> {
+            if !sync_db::sync_tables_exist(conn)? {
+                return Ok(true);
+            }
+            Ok(map::session_map_by_key(conn, channel, chat_id)
+                .map_err(|error| {
+                    rclaw_store::StoreError::Other(format!("读取会话封段状态失败: {error}"))
+                })?
+                .is_none_or(|session| session.sealed != SEAL_SEALED))
+        };
+        let outcome = ctx.env.sessions.delete_session_bulk_checked(
             channel,
             chat_id,
             mode,
             expected_row_id,
-        )?);
+            pin_guard,
+            Some(&still_unsealed),
+        )?;
+        if outcome != BulkOutcome::Superseded {
+            return Ok(outcome);
+        }
+        // 删除事务内核对时已封段：重走回收站分支（占住会话再导出/删除）。
     }
-    let guard = hold_session(ctx, channel, chat_id)?;
-    let existed = delete_held_checked(
+    delete_sealed_bulk_checked(
         ctx,
         channel,
         chat_id,
         mode,
         keep_trash && !purge,
         expected_row_id,
-    )?;
-    drop(guard);
-    Ok(existed)
+        pin_guard,
+        caller_holds_runtime_guard,
+    )
 }
 
-/// 删除一个已经发布的会话。调用方保证这期间没有 turn、没有合入在动它。
-fn delete_held(
+/// 已封段（或重试进入）的删除：占住会话（合入进不来，至多等两秒），先导出回收站
+/// 再走带行校验的删除事务。`caller_holds_runtime_guard` 时调用方已占住同一会话
+/// （运行时合入登记），不再重复申请。
+#[allow(clippy::too_many_arguments)] // 参数与事务内核对一一对应，逐个具名。
+fn delete_sealed_bulk_checked(
     ctx: &Ctx,
     channel: &str,
     chat_id: &str,
     mode: SessionDeleteSync,
     stash: bool,
-) -> Result<bool> {
-    delete_held_checked(ctx, channel, chat_id, mode, stash, None)
+    expected_row_id: Option<i64>,
+    pin_guard: BulkPinGuard,
+    caller_holds_runtime_guard: bool,
+) -> Result<BulkOutcome> {
+    let hold = if caller_holds_runtime_guard {
+        None
+    } else {
+        Some(hold_session(ctx, channel, chat_id)?)
+    };
+    let outcome = delete_held_bulk_checked(
+        ctx,
+        channel,
+        chat_id,
+        mode,
+        stash,
+        expected_row_id,
+        pin_guard,
+    );
+    drop(hold);
+    outcome
 }
 
 fn delete_held_checked(
@@ -339,6 +420,33 @@ fn delete_held_checked(
     stash: bool,
     expected_row_id: Option<i64>,
 ) -> Result<bool> {
+    delete_held_bulk_checked(
+        ctx,
+        channel,
+        chat_id,
+        mode,
+        stash,
+        expected_row_id,
+        BulkPinGuard::Ignore,
+    )
+    .map(|outcome| outcome == BulkOutcome::Applied)
+}
+
+/// 同 [`delete_held_checked`]，返回结构化结果并可在删除事务内核对置顶守卫
+/// （批量「默认不动置顶」：快照与写入之间刚被置顶的会话不删）。`NotPinned` 时
+/// 在导出回收站**之前**先粗核一遍置顶状态，命中就不产生任何回收站副作用；权威
+/// 核对仍在删除事务里（store 侧）——极端情形下（粗核之后、删除事务之前被置顶）
+/// 会留下一份回收站副本而源会话仍在，接受该残留。行主键已不一致时返回
+/// [`BulkOutcome::Missing`]（不产生回收站副作用，与批量入口的按条跳过语义一致）。
+fn delete_held_bulk_checked(
+    ctx: &Ctx,
+    channel: &str,
+    chat_id: &str,
+    mode: SessionDeleteSync,
+    stash: bool,
+    expected_row_id: Option<i64>,
+    pin_guard: BulkPinGuard,
+) -> Result<BulkOutcome> {
     // 过期确认不产生回收站副作用：先核对记录，再导出/删除（存储事务里还会再核对一次）。
     if let Some(expected) = expected_row_id {
         let current = ctx
@@ -347,13 +455,25 @@ fn delete_held_checked(
             .session_row_id(channel, chat_id)
             .map_err(|error| SyncError::other(format!("校验会话记录失败: {error}")))?;
         if current != Some(expected) {
-            return Err(SyncError::other("会话记录已变化，请刷新列表后再试"));
+            return Ok(BulkOutcome::Missing);
+        }
+    }
+    if pin_guard == BulkPinGuard::NotPinned {
+        let pinned = ctx
+            .env
+            .sessions
+            .session_pins(channel)?
+            .get(chat_id)
+            .copied()
+            .unwrap_or(false);
+        if pinned {
+            return Ok(BulkOutcome::PinBlocked);
         }
     }
     // 先导出到暂存（不发布）；删除事务成功后才发布到回收站，失败则丢弃。
     // 记录身份已核对；按原有语义先导出回收站，再走带行校验的删除事务。
     if stash {
-        trash::stash(ctx, channel, chat_id).map_err(|error| {
+        trash::stash_checked(ctx, channel, chat_id, expected_row_id).map_err(|error| {
             SyncError::other(format!(
                 "删除前把会话放进回收站失败（{error}），没有删除。不需要保留的话可以用「彻底删除」"
             ))
@@ -361,23 +481,25 @@ fn delete_held_checked(
     }
     ctx.env
         .sessions
-        .delete_session_with_checked(channel, chat_id, mode, expected_row_id)
+        .delete_session_bulk_checked(channel, chat_id, mode, expected_row_id, pin_guard, None)
         .map_err(SyncError::from)
 }
 
 /// `/clear confirm all`（§7.5）：把参与同步、已经发布的会话逐个按「删除」处理——本机留
-/// 一份在回收站（`keep_trash`），删除传播到其他设备。返回删掉的个数。没发布的、不参与
-/// 同步的会话不在这里动，由调用方接着清。
+/// 一份在回收站（`keep_trash`），删除传播到其他设备。回传【实际物理删除】的
+/// (channel, chat_id) 键集合——/clear all 的行域登记按实际提交结算（部分成功时未删键
+/// 按快照恢复、已删键保留防重建登记）。错误携带【已提交删除的进度】（逐条提交的部分
+/// 成功不丢）。没发布的、不参与同步的会话不在这里动，由调用方接着清。
 ///
 /// 调用方（运行时的 `/clear`）持着静默门：没有 turn 在跑，合入也登记不上，所以这里不再
 /// 逐个去占会话——门关着的时候也占不到。
-pub(crate) fn delete_published(
+pub(crate) fn delete_published_keys(
     ctx: &Ctx,
     config: &SyncConfig,
     sessions_supported: bool,
     keep_trash: bool,
-) -> Result<usize> {
-    let targets: Vec<(String, String)> = db::read(ctx.db(), |conn| {
+) -> super::DeleteProgressResult {
+    let targets: Vec<(String, String, Option<i64>)> = db::read(ctx.db(), |conn| {
         if !sync_db::sync_tables_exist(conn)? {
             return Ok(Vec::new());
         }
@@ -387,24 +509,38 @@ pub(crate) fn delete_published(
             if session.sealed == SEAL_SEALED
                 && publish::eligible(conn, &s, &session.channel, &session.chat_id)?
             {
-                targets.push((session.channel, session.chat_id));
+                // 候选行直接取自候选枚举的行主键（r55 P1-1）：资格检查针对
+                // 的就是这一行——不预读（消除「预读缺行降级为无约束删除」
+                // 的漏洞），删除事务按该行核对，换代 / 缺行 → 不计入进度。
+                targets.push((session.channel, session.chat_id, Some(session.session_id)));
             }
         }
         Ok(targets)
-    })?;
-    let mut deleted = 0;
-    for (channel, chat_id) in targets {
-        if delete_held(
+    })
+    // 枚举失败：还什么都没删，错误不带进度。
+    .map_err(|error| (Vec::new(), error.to_string()))?;
+    // 逐条提交【不用 ? 提前退出】：已提交的删除进度必须随错误一起回传，
+    // /clear 的行域登记才能按「已删键保留、未删键恢复」结算——部分提交
+    // 时丢弃进度会让已删会话的防重建登记被恢复，迟到的未绑定发送可按键
+    // 重建（r43 P1-1）。
+    let mut deleted_keys = Vec::new();
+    for (channel, chat_id, row) in targets {
+        // 候选行作 expected_row_id 约束实际删除（r55 P1-1）：删除事务按行
+        // 核对——换代 / 缺行 → 不计入进度，「回传行 == 实际删行」恒等。
+        match delete_held_checked(
             ctx,
             &channel,
             &chat_id,
             SessionDeleteSync::Propagate,
             keep_trash,
-        )? {
-            deleted += 1;
+            row,
+        ) {
+            Ok(true) => deleted_keys.push((channel, chat_id, row)),
+            Ok(false) => {}
+            Err(error) => return Err((deleted_keys, error.to_string())),
         }
     }
-    Ok(deleted)
+    Ok(deleted_keys)
 }
 
 /// `/clear confirm all`（§7.5）的第一半：调用方马上要清空本机的 `MEMORY.md`，先把现有的

@@ -17,6 +17,7 @@ import {
   type AppVersions,
   type ChatHistoryDelta,
   type BotEntry,
+  type ChatsBulkChatRef,
   type ChatMeta,
   type ConfigImportOutcome,
   type GroupRoom,
@@ -659,7 +660,9 @@ ${event.payload.command}
     if (!activeId) return "RClaw";
     return "新对话";
   })();
-  const [entriesByChat, setEntriesByChat] = useState<Record<string, Entry[]>>({});
+  // 每会话键表一律 Map：合规导入允许 `constructor`/`__proto__` 等合法 ID，
+  // 普通对象会读到继承成员（转录被当成函数 → 渲染崩溃）或写不进自有属性。
+  const [entriesByChat, setEntriesByChat] = useState<Map<string, Entry[]>>(new Map());
   const [busyByChat, setBusyByChat] = useState<Record<string, boolean>>({});
   // 事件回调（分叉等）只在点击时才需要最新的转录 / 忙碌态：经 ref 读取，不把这两个
   // 随每个流式 token 变化的对象放进 useCallback 依赖——否则回调身份每个 token 变一次，
@@ -678,10 +681,10 @@ ${event.payload.command}
   const snapshotLoading = useRef<Set<string>>(new Set());
   // 行级游标（每会话）：已消费到哪条持久化消息行。快照落定 / 增量入账时推进；
   // turn 收尾与窗口恢复可见时按它续读增量（重连不重拉全量）。
-  const cursorByChat = useRef<Record<string, number>>({});
+  const cursorByChat = useRef<Map<string, number>>(new Map());
   /** 快照请求令牌：全局单调递增，跨代次也不复用；旧请求不得清理新请求的标记。 */
   const snapshotTokenSeq = useRef(0);
-  const snapshotTokens = useRef<Record<string, number>>({});
+  const snapshotTokens = useRef<Map<string, number>>(new Map());
   // 本地新建、后端尚未确认的会话 id（「+」路径）：其占位标题可被首条消息更新。
   const localChatIds = useRef<Set<string>>(new Set());
   /** 占位会话（未落库）重命名后的**显式**标题：同步 ref，列表回读按它合并，避免在途回读
@@ -693,24 +696,32 @@ ${event.payload.command}
   const localTitles = useRef<Record<string, string | null>>({});
   /** 会话记录代次：删除/远端失效/重建（导入、恢复、列表里重新出现）时推进。
    *  确认框和快照请求都带捕获的代次，旧请求不得落到同键的新记录上。 */
-  const chatEpoch = useRef<Record<string, number>>({});
+  const chatEpoch = useRef<Map<string, number>>(new Map());
   /** 当前会话记录换代的非零计数：Chat 按它重挂载以清附件/引用/历史浏览。 */
   const [activeRecordNonce, setActiveRecordNonce] = useState(0);
   /** 每个会话的记录代次（同步 ref）：异步回执用它判断是否换代，不依赖 React 提交。 */
-  const chatEpochLiveRef = useRef<Record<string, number>>({});
+  const chatEpochLiveRef = useRef<Map<string, number>>(new Map());
   /** 每个会话的未发送草稿：切走时暂存，切回时恢复；记录换代时作废。 */
-  const draftByChat = useRef<Record<string, string>>({});
+  const draftByChat = useRef<Map<string, string>>(new Map());
   const seenChatIds = useRef<Set<string>>(new Set());
   const goneChatIds = useRef<Set<string>>(new Set());
+  // 已确认删除的会话键（墓碑）：删除回执/单删/远端失效时登记，任何换代（导入/
+  // 恢复重建同键）时解除。队列投递用它否决「无主键首发」——列表缺行 + seenChatIds
+  // 缺项不足以证明「从未落库」：回执的 bump 会清掉 seenChatIds、建行与删除也可能
+  // 都发生在两次列表查询之间（前端从未观察到该行）。
+  const deletedChatIds = useRef<Set<string>>(new Set());
   const bumpChatEpoch = useCallback((chatId: string) => {
-    chatEpoch.current[chatId] = (chatEpoch.current[chatId] ?? 0) + 1;
+    chatEpoch.current.set(chatId, (chatEpoch.current.get(chatId) ?? 0) + 1);
+    // 换代即解除墓碑：导入/恢复重建同键时，旧删除确认不再适用于新记录。删除类
+    // 调用点在本调用之后补登墓碑（解除→补登，结果仍为已登记）。
+    deletedChatIds.current.delete(chatId);
     // 新记录必须重新装载：旧的转录、恢复标记、游标和在途快照全部作废。
     restoredChats.current.delete(chatId);
     snapshotLoading.current.delete(chatId);
-    delete cursorByChat.current[chatId];
-    delete snapshotTokens.current[chatId];
-    delete draftByChat.current[chatId];
-    chatEpochLiveRef.current[chatId] = (chatEpochLiveRef.current[chatId] ?? 0) + 1;
+    cursorByChat.current.delete(chatId);
+    snapshotTokens.current.delete(chatId);
+    draftByChat.current.delete(chatId);
+    chatEpochLiveRef.current.set(chatId, (chatEpochLiveRef.current.get(chatId) ?? 0) + 1);
     // 打开中的菜单属于旧记录：即使 record id 未变（删除后重现），旧确认与旧占位快照也作废。
     setChatMenu((prev) => (prev && prev.chatId === chatId ? null : prev));
     // 新记录不能继承旧记录的本地占位标题 / 占位快照。
@@ -718,9 +729,18 @@ ${event.payload.command}
     delete renameWasLocal.current[chatId];
     if (activeIdRef.current === chatId) setActiveRecordNonce((n) => n + 1);
     setEntriesByChat((prev) => {
-      if (!(chatId in prev)) return prev;
-      const next = { ...prev };
-      delete next[chatId];
+      if (!prev.has(chatId)) return prev;
+      const next = new Map(prev);
+      next.delete(chatId);
+      return next;
+    });
+    // 记录换代后排队的余项属于旧行：删除 / 同键重建 / 远端失效时一并清空——
+    // 否则出队监听会把旧文本当新发送（无行主键的首发路径重建刚删的会话，或
+    // 把旧文本投进同键新记录）。
+    setQueueByChat((prev) => {
+      if (!prev.has(chatId)) return prev;
+      const next = new Map(prev);
+      next.delete(chatId);
       return next;
     });
     seenChatIds.current.delete(chatId);
@@ -729,12 +749,16 @@ ${event.payload.command}
   /** 会话列表刷新串行化：每个调用都等到自己的请求完成；最新结果同步写入
    *  `chatsRef`（调用方随后立即读取也能看到），再发布 React 状态。 */
   const refreshQueue = useRef<Promise<ChatMeta[]>>(Promise.resolve([]));
-  const refreshChats = useCallback((): Promise<ChatMeta[]> => {
+  /** opts.throwOnError：查询失败时 reject（而不是静默回退旧列表）。调用方需要区分
+   *  「刷新成功」与「回退」时用——队列里登记的始终是兜底版，不会毒化后续刷新。 */
+  const refreshChats = useCallback((opts?: { throwOnError?: boolean }): Promise<ChatMeta[]> => {
     const run = refreshQueue.current.then(async () => {
       const backend = await api.chatList();
-      // 后端已确认的会话不再是本地占位（标题此后以服务端为准）。
+      // 后端已确认的会话不再是本地占位（标题此后以服务端为准）；批量清空补回的
+      // 「已首发未落库」临时行同理——后端列出了它的正式行。
       backend.forEach((c) => {
         localChatIds.current.delete(c.chat_id);
+        pendingFirstSend.current.delete(c.chat_id);
         delete localTitles.current[c.chat_id];
       });
       // 同键重建检测：曾经消失又出现，或 record_id 直接变化，都推进代次。
@@ -770,8 +794,10 @@ ${event.payload.command}
           (c) =>
             !ids.has(c.chat_id) &&
             !c.archived &&
-            c.chat_id === activeIdRef.current &&
-            localChatIds.current.has(c.chat_id),
+            // 常规本地占位只保留「仍是当前会话」的；批量清空补回的「已首发未落库」
+            // 临时行不分会话与否都保留（有本批标记兜着，正式行出现时解除）。
+            ((c.chat_id === activeIdRef.current && localChatIds.current.has(c.chat_id)) ||
+              pendingFirstSend.current.has(c.chat_id)),
         )
         // 占位会话的**显式**标题以本地记账为准：在途回读比 React 提交先返回时，`prev`
         // 里还是旧标题，直接用会把用户刚改的名字覆盖回去。`null` 标记（用户清空）不覆盖。
@@ -790,7 +816,7 @@ ${event.payload.command}
     });
     const safe = run.catch(() => chatsRef.current);
     refreshQueue.current = safe;
-    return safe;
+    return opts?.throwOnError ? run : safe;
   }, [activeId, bumpChatEpoch]);
 
   // 多端同步：会话列表的角标（仅本机 / 已同步 / 分支 / 正在别的设备上运行，按 chat_id）
@@ -836,7 +862,7 @@ ${event.payload.command}
     const isSnapshot = content.startsWith(THINKING_SNAPSHOT_PREFIX);
     const delta = isSnapshot ? null : content.slice(THINKING_DELTA_PREFIX.length);
     setEntriesByChat((prev) => {
-      const existing = prev[chatId] ?? [];
+      const existing = prev.get(chatId) ?? [];
       const last = existing[existing.length - 1];
       // 只并入未盖章的直播块：已盖上行 id 的思考块是库里的权威内容（恢复的历史、
       // 已入账的上一块），新 turn 的分片不得写进去——运行时注入的轮（收件箱 /
@@ -847,16 +873,13 @@ ${event.payload.command}
           ...last,
           content: delta === null ? content : last.content + delta,
         };
-        return { ...prev, [chatId]: next };
+        return new Map(prev).set(chatId, next);
       }
       const initial = delta === null ? content : `💭 思考中...\n${delta}`;
-      return {
-        ...prev,
-        [chatId]: [
-          ...existing,
-          { id: next_entry_id++, ts: Date.now(), role: "thinking" as const, content: initial },
-        ],
-      };
+      return new Map(prev).set(chatId, [
+        ...existing,
+        { id: next_entry_id++, ts: Date.now(), role: "thinking" as const, content: initial },
+      ]);
     });
   }, []);
 
@@ -864,13 +887,13 @@ ${event.payload.command}
   const appendEntries = useCallback(
     (chatId: string, items: Omit<Entry, "id">[]) => {
       setEntriesByChat((prev) => {
-        const existing = prev[chatId] ?? [];
+        const existing = prev.get(chatId) ?? [];
         const appended = items.map((item) => ({
           id: next_entry_id++,
           ts: Date.now(),
           ...item,
         }));
-        return { ...prev, [chatId]: [...existing, ...appended] };
+        return new Map(prev).set(chatId, [...existing, ...appended]);
       });
     },
     [],
@@ -892,7 +915,7 @@ ${event.payload.command}
     const roleRank = (role: Entry["role"]) =>
       role === "thinking" ? 0 : role === "assistant" ? 1 : role === "status" ? 2 : 0;
     setEntriesByChat((prev) => {
-      const existing = prev[chatId] ?? [];
+      const existing = prev.get(chatId) ?? [];
       const next = existing.slice();
       // 去重身份 = (行 id, 角色)：按行 id 去重会把同行的正文吞掉（thinking 入账后
       // 同 id 的 assistant 条目被跳过，正文丢失也拿不到分叉锚点）。
@@ -1052,7 +1075,7 @@ ${event.payload.command}
         if (pos >= 0) next.splice(pos, 0, entry);
         else next.push(entry);
       }
-      return { ...prev, [chatId]: next };
+      return new Map(prev).set(chatId, next);
     });
   }, []);
 
@@ -1060,14 +1083,14 @@ ${event.payload.command}
   // 「已中断」——取消 / 持久化失败的批次没有结束事件，不能让齿轮一直转。
   const settleRunningTools = useCallback((chatId: string) => {
     setEntriesByChat((prev) => {
-      const existing = prev[chatId];
+      const existing = prev.get(chatId);
       if (!existing?.some((e) => e.tools?.some((t) => t.status === "running"))) return prev;
-      return {
-        ...prev,
-        [chatId]: existing.map((e) =>
+      return new Map(prev).set(
+        chatId,
+        existing.map((e) =>
           e.tools ? { ...e, tools: settleInterrupted(e.tools) } : e,
         ),
-      };
+      );
     });
   }, []);
 
@@ -1086,10 +1109,9 @@ ${event.payload.command}
       if (!Array.isArray(event.batch.calls) || !event.batch.calls.every(hasStringId)) return;
       const views = viewsFromBegun(event.batch.calls);
       if (views.length === 0) return;
-      setEntriesByChat((prev) => ({
-        ...prev,
-        [chatId]: [
-          ...(prev[chatId] ?? []),
+      setEntriesByChat((prev) =>
+        new Map(prev).set(chatId, [
+          ...(prev.get(chatId) ?? []),
           {
             id: next_entry_id++,
             ts: Date.now(),
@@ -1098,8 +1120,8 @@ ${event.payload.command}
             tools: views,
             toolIter: event.batch.iter,
           },
-        ],
-      }));
+        ]),
+      );
       return;
     }
     const { batch } = event;
@@ -1112,7 +1134,7 @@ ${event.payload.command}
       return;
     }
     setEntriesByChat((prev) => {
-      const existing = prev[chatId] ?? [];
+      const existing = prev.get(chatId) ?? [];
       // 从尾部找：同一迭代号在一个 turn 内唯一，跨 turn 复用时最近的那条才是本批。
       // 条目可能已被窗口恢复可见触发的增量批抢先盖章（落库与结束事件之间）：行 id
       // 相同的也算本批，结果预览照样并入。未盖章的只要还没定局就算——包括被收口
@@ -1140,7 +1162,7 @@ ${event.payload.command}
         tools: applyFinished(next[at].tools!, batch.results),
         ...(batch.assistant_msg_id !== null ? { msgId: batch.assistant_msg_id } : {}),
       };
-      return { ...prev, [chatId]: next };
+      return new Map(prev).set(chatId, next);
     });
   }, []);
 
@@ -1152,11 +1174,11 @@ ${event.payload.command}
   //   记一笔尾随重跑，作业收尾前从最新游标再读一轮，直到没有尾随触发为止。
   const resyncInflight = useRef<Record<string, Promise<void>>>({});
   const resyncPending = useRef<Record<string, boolean>>({});
-  const snapshotReady = useRef<Record<string, Promise<void>>>({});
+  const snapshotReady = useRef<Map<string, Promise<void>>>(new Map());
   const resyncChat = useCallback(
     (chatId: string): Promise<void> => {
       // 会话键 + 代次：同键重建后的新记录不能搭旧代次的在飞请求/尾随标记。
-      const key = `${chatId}#${chatEpoch.current[chatId] ?? 0}`;
+      const key = `${chatId}#${chatEpoch.current.get(chatId) ?? 0}`;
       const inflight = resyncInflight.current[key];
       if (inflight) {
         resyncPending.current[key] = true;
@@ -1165,10 +1187,10 @@ ${event.payload.command}
       const run = (async () => {
         for (;;) {
           resyncPending.current[key] = false;
-          await snapshotReady.current[chatId];
+          await snapshotReady.current.get(chatId);
           if (!restoredChats.current.has(chatId)) return;
-          let after = cursorByChat.current[chatId] ?? 0;
-          const epoch = chatEpoch.current[chatId] ?? 0;
+          let after = cursorByChat.current.get(chatId) ?? 0;
+          const epoch = chatEpoch.current.get(chatId) ?? 0;
           if (`${chatId}#${epoch}` !== key) return;
           for (let page = 0; page < 20; page++) {
             let delta: ChatHistoryDelta;
@@ -1177,8 +1199,8 @@ ${event.payload.command}
             } catch {
               return; // agent 未启动等瞬时失败：下次收尾再补。
             }
-            if ((chatEpoch.current[chatId] ?? 0) !== epoch) return;
-            cursorByChat.current[chatId] = Math.max(after, delta.cursor);
+            if ((chatEpoch.current.get(chatId) ?? 0) !== epoch) return;
+            cursorByChat.current.set(chatId, Math.max(after, delta.cursor));
             if (delta.entries.length > 0) applyCommitted(chatId, delta.entries);
             if (!delta.more) break;
             after = delta.cursor;
@@ -1254,7 +1276,37 @@ ${event.payload.command}
       // 期间侧栏绿点、齿轮行消失」的问题。/cancel 的确认（「已请求停止当前任务。」）
       // 也走这里：被打断的批次先按「已中断」收口，取消清理补报的结束事件随后把
       // 真实的 aborted 事实并进去（库里的「（已停止当前任务）」确认只落库不出站）。
-      if (!statusEntry && !payload.intermediate) {
+      // 带提交关联标识的拒绝回执（批量清空把消息拒了）只在它仍对应当前提交时才
+      // 收尾——被拒的旧提交不清后到提交的忙碌态、不结算后到 turn 的工具；不匹配
+      // 的按过程提示展示（正文仍可见）。
+      const isCurrentSubmission =
+        payload.client_ref == null ||
+        pendingClientRef.current[payload.chat_id] === payload.client_ref;
+      // 批量清空的异步拒绝回执（正文为运行时的固定清理提示文案）：终止状态按提交
+      // 序号记下（补行合成据此排除当前提交）；已绑定的合成行同步解除并从侧栏移除。
+      // 普通回复 / cancel 确认（同样带 client_ref）不受影响。
+      const isBulkReject = payload.content.startsWith("⏳ 系统正在执行清理");
+      const rejectSeq = isBulkReject
+        ? Number(payload.client_ref?.split("#").pop())
+        : Number.NaN;
+      if (Number.isFinite(rejectSeq)) {
+        // 终止序号只推进不回退（与 failPendingSend 同一口径）：停放队列里的旧
+        // 提交过期时才送达拒绝回执，不得覆盖其后提交已记录的终止序号——否则
+        // 补行合成会把当前提交已失败的占位重新复活。
+        const prevFailed = failedFirstSendSeq.current.get(payload.chat_id);
+        if (prevFailed === undefined || rejectSeq > prevFailed) {
+          failedFirstSendSeq.current.set(payload.chat_id, rejectSeq);
+        }
+        if (pendingFirstSend.current.get(payload.chat_id) === rejectSeq) {
+          pendingFirstSend.current.delete(payload.chat_id);
+          setChats((prev) =>
+            prev.filter(
+              (c) => !(c.chat_id === payload.chat_id && c.record_id === undefined),
+            ),
+          );
+        }
+      }
+      if (!statusEntry && !payload.intermediate && isCurrentSubmission) {
         setBusyByChat((prev) => ({ ...prev, [payload.chat_id]: false }));
         settleRunningTools(payload.chat_id);
         // turn 收尾时会话记录已落库（先 append 后 outbound）：按游标增量拉一轮，
@@ -1326,8 +1378,8 @@ ${event.payload.command}
       // 会话边界草稿：把当前会话的草稿暂存，切到目标会话时恢复它自己的草稿。
       // 同一会话追加分享（preserveDraft）不能清掉上一批已放置的内容。
       if (!opts?.preserveDraft) {
-        draftByChat.current[activeIdRef.current] = chatDraftRef.current;
-        setChatDraft(draftByChat.current[chatId] ?? "");
+        draftByChat.current.set(activeIdRef.current, chatDraftRef.current);
+        setChatDraft(draftByChat.current.get(chatId) ?? "");
       }
       // 多端同步：打开会话时让引擎补一次拉取，并预取这个会话尾部引用的附件。只是通知，
       // 不等结果，不耽误打开；已经装载过的会话再次打开时也通知。
@@ -1335,31 +1387,35 @@ ${event.payload.command}
       if (restoredChats.current.has(chatId) || snapshotLoading.current.has(chatId)) return;
       snapshotLoading.current.add(chatId);
       const token = ++snapshotTokenSeq.current;
-      snapshotTokens.current[chatId] = token;
+      snapshotTokens.current.set(chatId, token);
       // 快照就绪闸门：装完（成功或失败都算解除）前到达的增量拉取在这里等，
       // 落定后从最新游标补读快照读库与安装之间落库的行。
       let resolveReady!: () => void;
-      snapshotReady.current[chatId] = new Promise((resolve) => {
-        resolveReady = resolve;
-      });
-      setEntriesByChat((prev) => ({ ...prev, [chatId]: prev[chatId] ?? [] }));
-      const epochAtOpen = chatEpoch.current[chatId] ?? 0;
+      snapshotReady.current.set(
+        chatId,
+        new Promise((resolve) => {
+          resolveReady = resolve;
+        }),
+      );
+      setEntriesByChat((prev) => (prev.has(chatId) ? prev : new Map(prev).set(chatId, [])));
+      const epochAtOpen = chatEpoch.current.get(chatId) ?? 0;
       try {
         // 快照装配：已落库条目是权威投影，整体重建；此后视图 = 快照 + 按游标续读
         // 的增量（resyncChat），不存在「数第 N 次出现」式的文本对位。
         const history = await api.chatHistory(chatId);
         if (
-          (chatEpoch.current[chatId] ?? 0) !== epochAtOpen ||
-          snapshotTokens.current[chatId] !== token
+          (chatEpoch.current.get(chatId) ?? 0) !== epochAtOpen ||
+          snapshotTokens.current.get(chatId) !== token
         ) {
           // 等待响应期间同键记录被删除/重建（或已有更新的快照请求）：旧响应不得
           // 回写，也不得清掉新请求的 loading；但本次请求自己的就绪闸门必须结算，
           // 否则等它的增量会永久挂起。
-          if (snapshotTokens.current[chatId] === token) snapshotLoading.current.delete(chatId);
+          if (snapshotTokens.current.get(chatId) === token)
+            snapshotLoading.current.delete(chatId);
           resolveReady();
           return;
         }
-        cursorByChat.current[chatId] = history.cursor;
+        cursorByChat.current.set(chatId, history.cursor);
         snapshotLoading.current.delete(chatId);
         restoredChats.current.add(chatId);
         resolveReady();
@@ -1378,7 +1434,7 @@ ${event.payload.command}
           // 上次消费位继续找：跨轮同文的思考块不会被更早的孤儿直播块顶替消费。
           // 思考块比较走归一化（直播侧带「💭 思考中...」前缀/流式差异）。没被消费
           // 的直播条目与思考块保留在尾部，等增量入账盖章。
-          const live = [...(prev[chatId] ?? [])];
+          const live = [...(prev.get(chatId) ?? [])];
           let searchFrom = 0;
           for (const c of committed) {
             const rel = live.findIndex(
@@ -1406,13 +1462,13 @@ ${event.payload.command}
               searchFrom = rel;
             }
           }
-          return { ...prev, [chatId]: [...committed, ...live] };
+          return new Map(prev).set(chatId, [...committed, ...live]);
         });
       } catch {
         // agent 未启动等瞬时失败：回滚加载标记，下次打开还能重试；
         // 否则该会话永远保持空转录。旧令牌的失败同样不能干扰新请求，但自己的
         // 就绪闸门必须结算。
-        if (snapshotTokens.current[chatId] === token) snapshotLoading.current.delete(chatId);
+        if (snapshotTokens.current.get(chatId) === token) snapshotLoading.current.delete(chatId);
         resolveReady();
       }
     },
@@ -1449,6 +1505,10 @@ ${event.payload.command}
   /** 每会话的发送序号：迟到的失败回执只能收拾**它自己**那一条（不能清掉之后新发送的
    *  忙碌态 / 工具结算）。 */
   const sendSeq = useRef<Record<string, number>>({});
+  /** 每会话「当前提交」的关联标识：sendTo 提交时生成并随消息带给运行时；拒绝回执
+   *  原样带回——前端只在标识与当前提交匹配时才解除忙碌态/结算工具（被拒的旧提交
+   *  不清后到提交的状态）。 */
+  const pendingClientRef = useRef<Record<string, string>>({});
 
   /** 撤销某会话的在途待投递并请后端取消当前 turn（停止按钮与 typed `/cancel` 共用）。 */
   const cancelChat = useCallback((chatId: string) => {
@@ -1466,12 +1526,25 @@ ${event.payload.command}
   const failPendingSend = useCallback(
     (chatId: string, entryId: number, note: string, seq: number) => {
       appendEntries(chatId, [{ role: "assistant", content: note }]);
-      setEntriesByChat((prev) => ({
-        ...prev,
-        [chatId]: (prev[chatId] ?? []).map((existing) =>
-          existing.id === entryId ? { ...existing, sendFailed: true } : existing,
+      setEntriesByChat((prev) =>
+        new Map(prev).set(
+          chatId,
+          (prev.get(chatId) ?? []).map((existing) =>
+            existing.id === entryId ? { ...existing, sendFailed: true } : existing,
+          ),
         ),
-      }));
+      );
+      // 首发没投出去：撤销批量清空对这条占位的跨刷新保留（合成临时行失去依据，
+      // 下一次刷新不再兜底它）。终止序号只推进不回退——停止入口的确认可以先于
+      // 旧发送的后端取消返回，#1 的迟到失败不得覆盖 #2 已记录的终止序号，也不得
+      // 解除 #2 的占位绑定（解除仅在绑定序号等于本次失败序号时发生）。
+      const prevFailed = failedFirstSendSeq.current.get(chatId);
+      if (prevFailed === undefined || seq > prevFailed) {
+        failedFirstSendSeq.current.set(chatId, seq);
+      }
+      if (pendingFirstSend.current.get(chatId) === seq) {
+        pendingFirstSend.current.delete(chatId);
+      }
       // 只有「最新一次发送」失败才撤忙碌态 / 结算工具：停止旧发送后用户可能已经发了新的，
       // 旧回执不能把新任务的停止按钮与队列出队状态一起清掉。
       if ((sendSeq.current[chatId] ?? 0) === seq) {
@@ -1482,9 +1555,12 @@ ${event.payload.command}
     [appendEntries, settleRunningTools],
   );
 
-  /** 向指定会话发送消息（排队投递也走它——收尾时用户可能在别的会话/页面）。 */
+  /** 向指定会话发送消息（排队投递也走它——收尾时用户可能在别的会话/页面）。
+   *  `bound`：队列投递传入的记录身份凭据——expectedRecordId 用入队时捕获的值
+   *  （可能 undefined = 首发排队），不得从当前列表重取（列表可能已摘掉被删行，
+   *  重取会让后端按无主键首发放行、重建刚删的会话）。 */
   const sendTo = useCallback(
-    (chatId: string, content: string) => {
+    (chatId: string, content: string, bound?: { expectedRecordId?: number }) => {
       // typed `/cancel`（精确匹配）等价于点停止：撤销该会话的在途待投递 + 请后端取消
       // 当前 turn，不走消息投递。`/cancellation` 之类的正文不算。
       if (isCancelCommand(content)) {
@@ -1529,11 +1605,16 @@ ${event.payload.command}
       const pending = { chatId, cancelled: false };
       pendingSends.current.add(pending);
       const seq = (sendSeq.current[chatId] = (sendSeq.current[chatId] ?? 0) + 1);
+      // 本条提交的关联标识：随消息带给运行时；这条消息被批量清理拒绝时，拒绝回执
+      // 原样带回——前端据此把「被拒」结算到当前提交，不清后到提交的忙碌态。
+      const clientRef = `${chatId}#${seq}`;
+      pendingClientRef.current[chatId] = clientRef;
       // 提交时的记录身份与代次：等待期间会话被删除/重建（同步合并）就不能再往旧身份投递。
-      const epochAtSend = chatEpochLiveRef.current[chatId] ?? 0;
-      const expectedRecordId = chatsRef.current.find(
-        (c) => c.chat_id === chatId,
-      )?.record_id;
+      const epochAtSend = chatEpochLiveRef.current.get(chatId) ?? 0;
+      const expectedRecordId =
+        bound !== undefined
+          ? bound.expectedRecordId
+          : chatsRef.current.find((c) => c.chat_id === chatId)?.record_id;
       void (async () => {
         try {
           for (
@@ -1552,7 +1633,7 @@ ${event.payload.command}
             );
             return;
           }
-          if ((chatEpochLiveRef.current[chatId] ?? 0) !== epochAtSend) {
+          if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== epochAtSend) {
             failPendingSend(
               chatId,
               userEntry.id,
@@ -1575,7 +1656,28 @@ ${event.payload.command}
               ),
             );
           }
-          await api.send(chatId, content, expectedRecordId);
+          // 无主键首发在【真正投递前】的最后复核：提交后要过改名队列等待 / 同步
+          // presend，等待期间记录可能已落库或正被整批删除——绑定的空主键不得原样
+          // 放行（Rust 对空主键跳过行校验，普通 turn 写入会重建已删会话）。
+          let effectiveRecordId = expectedRecordId;
+          if (effectiveRecordId === undefined) {
+            effectiveRecordId = chatsRef.current.find(
+              (c) => c.chat_id === chatId,
+            )?.record_id;
+            if (
+              effectiveRecordId === undefined &&
+              (bulkDeleteInFlightRef.current || deletedChatIds.current.has(chatId))
+            ) {
+              failPendingSend(
+                chatId,
+                userEntry.id,
+                "发送已取消：会话正在被清理（消息未发送），请稍后重试。",
+                seq,
+              );
+              return;
+            }
+          }
+          await api.send(chatId, content, effectiveRecordId, clientRef);
         } catch (e) {
           // 标记这条用户消息发送失败（未落库）：fork 锚点解析不得把它配到前面同文
           // 的旧消息上——空闲也不证明它已持久化。
@@ -1604,30 +1706,124 @@ ${event.payload.command}
   // 队列按会话分桶放在 App：Chat 随页面切换（工作区/设置面板）会整体卸载，组件内
   // state 会把排着队的文本一起丢掉；投递由下面的收尾监听统一驱动——某会话空闲且
   // 队非空就出队一条发送，人在哪个页面/会话都不影响。
-  const [queueByChat, setQueueByChat] = useState<Record<string, QueueItem[]>>({});
+  // Map 存储同前述口径：合法导入的会话 ID 可能是原型属性名，普通对象读到
+  // 继承函数会让排队分支误判非空并对函数调 .map。
+  const [queueByChat, setQueueByChat] = useState<Map<string, QueueItem[]>>(new Map());
   const queueIdRef = useRef(0);
+  // 队列重评触发器：批量收尾（含 IPC 拒绝的 finally）复位闸门后踢一次出队
+  // effect——此时队列/忙碌表/列表可能都没变，effect 依赖不会自然触发，闸门
+  // 暂缓项会一直滞留。
+  const [queueEvalTick, setQueueEvalTick] = useState(0);
   const enqueueQueued = useCallback((chatId: string, text: string) => {
     queueIdRef.current += 1;
-    const item = { id: queueIdRef.current, text };
-    setQueueByChat((prev) => ({ ...prev, [chatId]: [...(prev[chatId] ?? []), item] }));
+    // 入队捕获记录身份凭据：同步代次 + 已知行主键（undefined = 首发排队）。
+    // 出队与「立即」都凭它投递——代次不符即旧身份（记录已换代/删除）；
+    // 行主键原样交后端复核，行已删即拒绝，不按无主键首发放行。
+    const item: QueueItem = {
+      id: queueIdRef.current,
+      text,
+      epoch: chatEpochLiveRef.current.get(chatId) ?? 0,
+      recordId: chatsRef.current.find((c) => c.chat_id === chatId)?.record_id,
+    };
+    setQueueByChat((prev) =>
+      new Map(prev).set(chatId, [...(prev.get(chatId) ?? []), item]),
+    );
   }, []);
   const removeQueued = useCallback((chatId: string, id: number) => {
-    setQueueByChat((prev) => ({
-      ...prev,
-      [chatId]: (prev[chatId] ?? []).filter((queued) => queued.id !== id),
-    }));
+    setQueueByChat((prev) =>
+      new Map(prev).set(
+        chatId,
+        (prev.get(chatId) ?? []).filter((queued) => queued.id !== id),
+      ),
+    );
   }, []);
+  /** 队列投递的公共尾部（自动出队与「立即」共用）：代次核对 + 主键解析 + 移除 +
+   *  绑定发送。返回 "sent" = 已投递；"stale" = 旧身份（代次不符 / 已确认删除的
+   *  墓碑键），调用方收口（自动路径清桶 /「立即」移除+提示）；"held" = 暂缓
+   *  （删除在途：整批回执未到、墓碑未定性），保留待回执后重评。
+   *  主键解析消歧 `recordId=undefined` 的两种含义：凭据有主键、或当前列表已确认
+   *  行主键（首发落库后的升级——余项随后续投递带上创建确认的身份）→ 用它交后端
+   *  复核；凭据与列表都没有主键时——整批删除在途一律暂缓（该批可能包含「建行与
+   *  删除都落在两次列表查询之间」的键，seenChatIds/墓碑都无从定性）；非批量窗口
+   *  看 seenChatIds（每个曾出现在后端清单的键）与墓碑：从未出现且无墓碑 = 真首发
+   *  （全新库默认会话、prepareChat 占位），放行首发；出现过而缺行 = 删除在途
+   *  暂缓；有墓碑 = 已确认删除。 */
+  const deliverQueued = useCallback(
+    (chatId: string, item: QueueItem): "sent" | "held" | "stale" => {
+      if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== item.epoch) return "stale";
+      const current = chatsRef.current.find((c) => c.chat_id === chatId)?.record_id;
+      if (item.recordId !== undefined || current !== undefined) {
+        removeQueued(chatId, item.id);
+        sendTo(chatId, item.text, {
+          expectedRecordId: item.recordId ?? current,
+        });
+        return "sent";
+      }
+      if (bulkDeleteInFlightRef.current) return "held";
+      if (deletedChatIds.current.has(chatId)) return "stale";
+      if (!seenChatIds.current.has(chatId)) {
+        removeQueued(chatId, item.id);
+        sendTo(chatId, item.text, { expectedRecordId: undefined });
+        return "sent";
+      }
+      return "held";
+    },
+    [removeQueued, sendTo],
+  );
+  /** 「立即」投递：与自动出队同一凭据口径。旧身份 → 移除并提示（与 bump 清桶
+   *  同一结局，先给可见反馈）；暂缓 → 保留，批量结束后由出队监听自动投递。 */
+  const queueSendNow = useCallback(
+    (chatId: string, item: QueueItem) => {
+      const outcome = deliverQueued(chatId, item);
+      if (outcome === "sent") return;
+      if (outcome === "stale") {
+        removeQueued(chatId, item.id);
+        setErrorToast("会话记录已变化，这条排队消息已失效移除");
+        return;
+      }
+      // held 两种成因分开提示：整批删除在途（结束后自动投递）/ 已见过但当前缺行
+      // （删除在途，等回执或换代定性）。
+      setErrorToast(
+        bulkDeleteInFlightRef.current
+          ? "批量清理进行中，这条排队消息将在结束后自动投递"
+          : "这条消息等待会话状态确认，暂缓投递",
+      );
+    },
+    [deliverQueued, removeQueued],
+  );
   // 逐条投递：一次 effect 只出队一条（发送把该会话 busy 翻回 true，下一轮收尾再发
   // 下一条）——一次全发会让后续消息变成运行中 turn 的插队，排队语义就没了。
+  // 出队前凭入队时捕获的代次核对记录身份（chatEpochLiveRef 是同步 ref，换代/删除
+  // 的 bumpChatEpoch 同步推进它；即使迟到的旧 effect 也能看到新代次）：不符 =
+  // 旧身份余项，整桶作废。bumpChatEpoch 在换代/删除时同步清桶，桶内余项的代次
+  // 恒等于入队时的当前值，头部核对即可代表整桶。可投递则出队发送；"stale"（旧
+  // 身份/已确认删除墓碑）整桶收口——覆盖「回执清桶后主区未切走时又入队」的余项；
+  // "held"（删除在途）保留，`chats` 入依赖让回执后的列表发布重评这些项。
   useEffect(() => {
-    for (const [chatId, items] of Object.entries(queueByChat)) {
+    for (const [chatId, items] of queueByChat) {
       const next = items[0];
       if (!next || busyByChat[chatId]) continue;
-      removeQueued(chatId, next.id);
-      sendTo(chatId, next.text);
-      break;
+      if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== next.epoch) {
+        setQueueByChat((prev) => {
+          if (!prev.has(chatId)) return prev;
+          const rest = new Map(prev);
+          rest.delete(chatId);
+          return rest;
+        });
+        continue;
+      }
+      const outcome = deliverQueued(chatId, next);
+      if (outcome === "sent") break;
+      if (outcome === "stale") {
+        setQueueByChat((prev) => {
+          if (!prev.has(chatId)) return prev;
+          const rest = new Map(prev);
+          rest.delete(chatId);
+          return rest;
+        });
+      }
     }
-  }, [queueByChat, busyByChat, removeQueued, sendTo]);
+  }, [queueByChat, busyByChat, chats, queueEvalTick, deliverQueued]);
 
   const handleCancel = useCallback(() => {
     cancelChat(activeId);
@@ -1672,12 +1868,12 @@ ${event.payload.command}
         setRoomId(null);
         closeDrawer();
       }
-      draftByChat.current[activeIdRef.current] = chatDraftRef.current;
-      draftByChat.current[id] = "";
+      draftByChat.current.set(activeIdRef.current, chatDraftRef.current);
+      draftByChat.current.set(id, "");
       setChatDraft("");
       restoredChats.current.add(id);
       localChatIds.current.add(id);
-      setEntriesByChat((prev) => ({ ...prev, [id]: [] }));
+      setEntriesByChat((prev) => new Map(prev).set(id, []));
       setBusyByChat((prev) => ({ ...prev, [id]: false }));
       setActiveId(id);
     },
@@ -1793,7 +1989,7 @@ ${event.payload.command}
           // 守卫确认后重新核对最新状态；列表/忙碌标记/记录代次可能已变化。
           if (
             expectedEpoch !== undefined &&
-            (chatEpoch.current[chatId] ?? 0) !== expectedEpoch
+            (chatEpoch.current.get(chatId) ?? 0) !== expectedEpoch
           ) {
             setErrorToast("这个会话已经被替换或删除，删除确认已失效");
             void refreshChats();
@@ -1828,11 +2024,12 @@ ${event.payload.command}
       }
       restoredChats.current.delete(chatId);
       snapshotLoading.current.delete(chatId);
-      delete cursorByChat.current[chatId];
+      cursorByChat.current.delete(chatId);
       localChatIds.current.delete(chatId);
+      pendingFirstSend.current.delete(chatId);
       setEntriesByChat((prev) => {
-        const next = { ...prev };
-        delete next[chatId];
+        const next = new Map(prev);
+        next.delete(chatId);
         return next;
       });
       // 先把被删会话从列表摘除再刷新/切换：refreshChats 会保留「仍是当前会话
@@ -1855,6 +2052,7 @@ ${event.payload.command}
             }
           }
           bumpChatEpoch(chatId);
+          deletedChatIds.current.add(chatId);
           await refreshChats();
         })();
       });
@@ -1876,14 +2074,16 @@ ${event.payload.command}
   const forgetChat = useCallback(
     (chatId: string) => {
       bumpChatEpoch(chatId);
+      deletedChatIds.current.add(chatId);
       goneChatIds.current.add(chatId);
+      pendingFirstSend.current.delete(chatId);
       restoredChats.current.delete(chatId);
       snapshotLoading.current.delete(chatId);
-      delete cursorByChat.current[chatId];
+      cursorByChat.current.delete(chatId);
       setEntriesByChat((prev) => {
-        if (!(chatId in prev)) return prev;
-        const next = { ...prev };
-        delete next[chatId];
+        if (!prev.has(chatId)) return prev;
+        const next = new Map(prev);
+        next.delete(chatId);
         return next;
       });
       setChats((prev) => prev.filter((c) => c.chat_id !== chatId));
@@ -1988,6 +2188,82 @@ ${event.payload.command}
     setDeletePurge(false);
   }, [deleteConfirm]);
 
+  // 一键清空 / 归档全部会话（侧栏批量入口）：确认框与执行状态。弹窗每次打开复位
+  // 到默认值——归档（可恢复）+ 不处理置顶会话（需求：默认不清空置顶会话）。
+  const [bulkCleanupOpen, setBulkCleanupOpen] = useState(false);
+  const [bulkAction, setBulkAction] = useState<"archive" | "delete">("archive");
+  const [bulkIncludePinned, setBulkIncludePinned] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  // 整批删除在途：后端逐条删除、整批报告才返回，期间「建行与删除都未被前端观察
+  // 到」的键（seenChatIds/墓碑都没有）无法与真首发区分——队列投递的第 3 级先按
+  // 此闸门暂缓，等回执登记墓碑后再定性。归档不动行身份，不需要这道闸。
+  const bulkDeleteInFlightRef = useRef(false);
+  // 快捷键层读的镜像：批量对话框可见时暂停背景快捷键（Ctrl+K 会把焦点移进被
+  // 对话框盖住的背景搜索框）。
+  const bulkOpenRef = useRef(false);
+  useEffect(() => {
+    if (bulkCleanupOpen) {
+      setBulkAction("archive");
+      setBulkIncludePinned(false);
+    }
+  }, [bulkCleanupOpen]);
+
+  // 批量勾选删除（侧栏多选模式）：确认框与待删清单。勾选即意图——置顶与普通
+  // 都可以由用户选择，不再有「默认不动置顶」的守卫。多选状态提升到 App 持有：
+  // compact 抽屉关闭会卸载 Sidebar，提升后未处理的选择（如部分会话忙碌被跳过）
+  // 在重开抽屉后仍可继续。勾选按 (chat_id, record_id) 身份记录——同键重建的新行
+  // 不继承旧勾选。
+  const [batchDeleteConfirm, setBatchDeleteConfirm] = useState<{
+    targets: ChatsBulkChatRef[];
+  } | null>(null);
+  const [batchArchiveConfirm, setBatchArchiveConfirm] = useState<{
+    targets: ChatsBulkChatRef[];
+  } | null>(null);
+  bulkOpenRef.current =
+    bulkCleanupOpen || batchDeleteConfirm !== null || batchArchiveConfirm !== null;
+  // 模式与勾选收在同一个状态对象里：回执收敛、侧栏勾选、自动退出都以函数式
+  // 更新排队（React 按 `prev` 合并），交错更新不再整对象互相覆盖。round 是选择
+  // 轮次：手动「取消」/重新进入多选各 +1，批量请求发起时捕获——回执只收敛发起
+  // 时的同一轮，用户退出重进后的新选择不被旧回执清掉。
+  const [bulkSelect, setBulkSelect] = useState<{
+    mode: boolean;
+    // Map 存储：合规导入的会话 ID 可能是 `__proto__`/`constructor` 等原型属性名，
+    // 普通对象存不进/会误读（详见 Sidebar 同名注释）。
+    selected: Map<string, number>;
+    round: number;
+  }>({ mode: false, selected: new Map(), round: 0 });
+  // 只读镜像：批量请求发起（离散点击事件内）读取当前轮次用。所有写入仍走
+  // 函数式更新，镜像只读不写，不参与状态竞争。
+  const bulkSelectRef = useRef(bulkSelect);
+  bulkSelectRef.current = bulkSelect;
+  // 批量收尾合成的「已首发未落库」占位临时行：记下这些键，让后续 refreshChats 的
+  // 占位保留逻辑兜住它们（正式行出现在后端清单或会话被删除时解除）。值 = 首发的
+  // 发送序号（按提交绑定）。
+  const pendingFirstSend = useRef<Map<string, number>>(new Map());
+  // 已终止（失败 / 被异步拒绝）的首发提交序号：按 chat_id 记录——补行合成时排除
+  // 「当前发送序号仍等于已终止序号」的占位（重新发出的提交序号已推进，不误挡）。
+  const failedFirstSendSeq = useRef<Map<string, number>>(new Map());
+
+  // 批量对话框（一键清空/归档 + 批量勾选删除）的焦点管理改用既有的 useFocusTrap
+  // （初始落点 / Tab 循环 / 卸载还原 / 可见性 key 驱动），手写陷阱移除。ref 声明
+  // 在 permQueue 之后（可见性依赖 permQueue.length）。
+
+  // 中性提示条（批量操作的结果汇报）：样式与错误条分开，红条留给真正的错误。
+  const [noticeToast, setNoticeToast] = useState<string | null>(null);
+  const noticeTimer = useRef<number | undefined>(undefined);
+  const showNotice = useCallback((msg: string) => {
+    setNoticeToast(msg);
+    // 连续提示时重置计时，避免上一条的定时器提前熄灭这一条。
+    window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => setNoticeToast(null), 4000);
+  }, []);
+  useEffect(
+    () => () => {
+      window.clearTimeout(noticeTimer.current);
+    },
+    [],
+  );
+
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
   // 身份保持稳定（useCallback）：它作为 onError 传给 Chat 等面板，Chat 用它
@@ -1999,6 +2275,288 @@ ${event.payload.command}
     window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 4000);
   }, []);
+
+  // 一键清空 / 归档全部会话（侧栏批量入口，入口先弹确认框）。后端按当场读的库内
+  // 快照逐个执行（置顶默认不动——事务内还有一次权威核对、正在工作的会话跳过）并
+  // 回报告；前端据报告清理被删会话的本地转录/游标/恢复标记（与 deleteChat /
+  // forgetChat 清的是同一批东西，按行主键匹配——批量期间同键重建的会话不动），
+  // 当前会话被删/被归档时在刷新后的列表里选下一条。
+  const runBulkCleanup = useCallback(
+    (action: "archive" | "delete", includePinned: boolean, targets?: ChatsBulkChatRef[]) => {
+      // 轮次在【点击确认的同一刻】固定（与调用方固定 targets 同步）：requestLeave
+      // 可能因「未保存修改」确认框延后执行，若等放行后才读镜像，等待期间用户
+      // 取消/重进多选会让旧清单绑定到新轮次，迟到回执又会清掉新一轮的勾选。
+      const submitRound = bulkSelectRef.current.round;
+      // 安卓抽屉里发起的批量先收抽屉：结果提示条不能被抽屉盖住（同层 z-50 之下）。
+      closeDrawer();
+      requestLeave(() => {
+        void (async () => {
+          if (bundleImportInFlight.current) {
+            setErrorToast("会话包导入进行中，请稍后再试");
+            return;
+          }
+          // 批量开始时捕获可见占位（后端清单不含它们）；回执时只对这批复核仍是
+          // 未落库、未发送中的同批占位——较长的清空过程中新建的占位不被旧批次摘除。
+          // 同时记下各占位的发送序号与本地代次：批量等待期间用户在占位里发了首条
+          // 消息（sendSeq 推进）即视为已投入正式使用，即使尚未观察到落库也不摘，
+          // 收尾补回侧栏行时以代次未变排除已被单独删除的旧引用。
+          const startPlaceholders = chatsRef.current
+            .filter(
+              (c) =>
+                localChatIds.current.has(c.chat_id) && !busyByChatRef.current[c.chat_id],
+            )
+            .map((c) => c.chat_id);
+          const placeholderSendSeq: Record<string, number> = {};
+          const placeholderEpoch: Record<string, number> = {};
+          for (const chatId of startPlaceholders) {
+            placeholderSendSeq[chatId] = sendSeq.current[chatId] ?? 0;
+            placeholderEpoch[chatId] = chatEpochLiveRef.current.get(chatId) ?? 0;
+          }
+          if (action === "delete") bulkDeleteInFlightRef.current = true;
+          setBulkBusy(true);
+          try {
+            const report = await api.chatsBulkCleanup(action, includePinned, targets);
+            const done = action === "delete" ? report.deleted : report.archived;
+            const doneSet = new Set(done.map((e) => e.chat_id));
+            // 记录身份复核：只清理「仍是回执那一行」的本地状态（列表里已无该会话
+            // 也算匹配——它已被删掉）；行主键变了 = 批量期间同键重建，新记录不动。
+            const cleanable = report.deleted.filter((e) => {
+              const current = chatsRef.current.find((c) => c.chat_id === e.chat_id)?.record_id;
+              return current === undefined || current === e.record_id;
+            });
+            // 归档/删除成功的会话按回执从勾选集合收敛（归档不改行主键，身份仍是
+            // 同一行——不从勾选中移除就会一直留在操作条计数里，可被重复提交）。
+            // 原有选择【全部】随回执完结时自动退出多选模式（部分完结保留剩余的
+            // 可重试目标；「已选 0」的悬挂态不保留）。
+            if (report.archived.length > 0 || report.deleted.length > 0) {
+              // 原有选择全部随回执完结时自动退出多选模式（部分完结保留剩余的
+              // 可重试目标；「已选 0」的悬挂态不保留）。仅同轮收敛：轮次已换
+              // （手动取消/重新进入）则本轮选择不归这份回执管。
+              setBulkSelect((prev) => {
+                if (prev.round !== submitRound) return prev;
+                const nextSel = new Map(prev.selected);
+                for (const e of [...report.archived, ...report.deleted]) {
+                  if (nextSel.get(e.chat_id) === e.record_id) nextSel.delete(e.chat_id);
+                }
+                const exit =
+                  prev.mode && prev.selected.size > 0 && nextSel.size === 0;
+                return {
+                  mode: prev.mode && !exit,
+                  selected: nextSel,
+                  round: prev.round,
+                };
+              });
+            }
+            for (const entry of cleanable) {
+              bumpChatEpoch(entry.chat_id);
+              deletedChatIds.current.add(entry.chat_id);
+              localChatIds.current.delete(entry.chat_id);
+              pendingFirstSend.current.delete(entry.chat_id);
+            }
+            // 删除模式顺带摘掉批量开始时可见的空闲占位（新建未发送的空会话不在后端
+            // 清单里，不摘会留在侧栏）；正在工作中的占位、批量等待期间用户发了首条
+            // 消息（发送序号推进）的占位不摘——后者已投入正式使用，临时行与草稿都
+            // 保留，等列表刷新带回正式行。归档模式不碰占位。
+            const placeholderIds =
+              // 【仅限全量清空】——勾选删除模式只处理用户勾选的清单，未勾选的占位
+              // （可能带着草稿）不能被牵连摘除。
+              action === "delete" && targets === undefined
+                ? startPlaceholders.filter(
+                    (chatId) =>
+                      localChatIds.current.has(chatId) &&
+                      !busyByChatRef.current[chatId] &&
+                      !doneSet.has(chatId) &&
+                      (sendSeq.current[chatId] ?? 0) === placeholderSendSeq[chatId],
+                  )
+                : [];
+            for (const chatId of placeholderIds) {
+              bumpChatEpoch(chatId);
+              localChatIds.current.delete(chatId);
+            }
+            const removed = new Set([...cleanable.map((e) => e.chat_id), ...placeholderIds]);
+            // 先把被删会话/占位从列表摘除再刷新：localChatIds 已同步清掉，refreshChats
+            // 不会把它们当作「仍是当前会话的本地未持久化条目」以幽灵条目复活。
+            if (removed.size > 0) {
+              setChats((prev) => prev.filter((c) => !removed.has(c.chat_id)));
+            }
+            // 一次串行刷新并取得明确成功/回退：成功 = 侧栏与候选都用刷新结果（尊重
+            // 查询到的最新状态，含批量期间用户刚做的恢复/归档）；回退 = 按已确认回执
+            // 修正旧列表（删除的摘除、归档的打标）。ref 与 React 状态在同一个发布点
+            // 更新，两个查询互相覆盖的竞态不复存在。
+            let finalList: ChatMeta[];
+            try {
+              finalList = await refreshChats({ throwOnError: true });
+            } catch {
+              // 回退按行身份核对：只摘「仍是回执那一行」的被删记录——批量期间
+              // 同键恢复/重建的新行（行主键已不同）保留，也不清它的草稿、不切走。
+              // 本地占位没有行身份，按「仍是本轮摘掉的空占位」摘除：命中占位清单
+              // 且仍无行主键，且发送序号没有推进（批量等待期间用户发了首条消息的
+              // 占位已投入正式使用，保留等列表刷新确认其持久化身份）；归档打标
+              // 同样按回执行身份。
+              const isDeletedReceipt = (row: ChatMeta) =>
+                report.deleted.some(
+                  (e) => e.chat_id === row.chat_id && e.record_id === row.record_id,
+                );
+              const isArchivedReceipt = (row: ChatMeta) =>
+                report.archived.some(
+                  (e) => e.chat_id === row.chat_id && e.record_id === row.record_id,
+                );
+              // chatsRef 可能还没反映前面那笔「摘除已删/占位」的 setChats（渲染未
+              // 提交）：占位在这里一并摘掉——仍按当下的发送序号复核，批量等待
+              // 期间才首发的占位不摘（由下方「补回已首发的占位」负责）。
+              finalList = chatsRef.current
+                .filter(
+                  (c) =>
+                    !(
+                      placeholderIds.includes(c.chat_id) &&
+                      c.record_id === undefined &&
+                      (sendSeq.current[c.chat_id] ?? 0) === placeholderSendSeq[c.chat_id]
+                    ) && !isDeletedReceipt(c),
+                )
+                .map((c) => (isArchivedReceipt(c) ? { ...c, archived: true } : c));
+              chatsRef.current = finalList;
+              setChats(finalList);
+            }
+            // 补回本批占位中「已首发但正式行还没出现在列表里」的条目：批量等待/
+            // 严格刷新期间用户在占位里发了首条消息（发送序号推进），摘除与刷新的
+            // 间隙可能把它从侧栏挤掉，会话与草稿都还在。预期代次区分「本批摘除的
+            // 自身换代」（命中清单的占位 +1）与后续独立删除的换代（再 +1 → 不补）；
+            // 远端删除会标记 goneChatIds、同样排除。已有正式行或已确认删除的以
+            // 列表为准。行内容优先取当前列表缓存，缺了就用占位的本地标题合成
+            // 临时行（下次刷新带回正式行）。
+            const expectedPlaceholderEpoch = (chatId: string) =>
+              (placeholderEpoch[chatId] ?? 0) + (placeholderIds.includes(chatId) ? 1 : 0);
+            const missingTempRows = startPlaceholders
+              .filter(
+                (chatId) =>
+                  !finalList.some((row) => row.chat_id === chatId) &&
+                  !report.deleted.some((e) => e.chat_id === chatId) &&
+                  !goneChatIds.current.has(chatId) &&
+                  // 首发已失败 / 被异步拒绝（按提交序号记下的终止状态）的占位不补回：
+                  // 合成行失去依据；用户重新发出的提交序号已推进，不误挡。
+                  failedFirstSendSeq.current.get(chatId) !==
+                    (sendSeq.current[chatId] ?? 0) &&
+                  (sendSeq.current[chatId] ?? 0) > (placeholderSendSeq[chatId] ?? 0) &&
+                  (chatEpochLiveRef.current.get(chatId) ?? 0) === expectedPlaceholderEpoch(chatId),
+              )
+              .map((chatId) => {
+                const existing = chatsRef.current.find((c) => c.chat_id === chatId);
+                if (existing && existing.record_id === undefined) return existing;
+                const local = localTitles.current[chatId];
+                return {
+                  chat_id: chatId,
+                  title: typeof local === "string" && local ? local : "新对话",
+                  updated_at: Date.now(),
+                  archived: false,
+                };
+              });
+            if (missingTempRows.length > 0) {
+              // 这些行还没有后端身份：记下键，让后续 refreshChats 的待落库占位
+              // 保留逻辑兜住它们（正式行出现在后端清单、或会话被删除时解除）。
+              for (const row of missingTempRows) {
+                // 按提交绑定：记录该占位首发时的发送序号；失败/异步拒绝收尾按
+                // 同一序号核对后解除。
+                pendingFirstSend.current.set(
+                  row.chat_id,
+                  sendSeq.current[row.chat_id] ?? 0,
+                );
+              }
+              finalList = [...finalList, ...missingTempRows].sort(
+                (a, b) =>
+                  (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.updated_at - a.updated_at,
+              );
+              chatsRef.current = finalList;
+              setChats(finalList);
+            }
+            // 候选 = 最终列表里未归档的会话。
+            const candidates = finalList.filter((c) => !c.archived);
+            // 当前会话失效判定：先对会话键、再对行主键。当前会话不在侧栏列表（如
+            // 全部删空后的空白工作会话）时，不能因为「列表里没有这一行」就匹配上
+            // 别的会话的回执；等待期间用户已切到别的会话时尊重其选择。
+            const current = activeIdRef.current;
+            const currentRow = finalList.find((c) => c.chat_id === current);
+            const activeMatches = (
+              receipt: { chat_id: string; record_id: number } | undefined,
+            ) =>
+              receipt !== undefined &&
+              receipt.chat_id === current &&
+              (currentRow === undefined || currentRow.record_id === receipt.record_id);
+            const activeIsDeletedRow = report.deleted.some(activeMatches);
+            // 归档回执还要求「该行此刻确实处于归档态」：取消归档不换行主键，权威
+            // 列表里已显示未归档的当前会话不因旧回执被切走（回退列表里该行已被
+            // 回执打标为归档，仍会切换）。
+            const activeIsArchivedRow =
+              report.archived.some(activeMatches) &&
+              (currentRow === undefined || currentRow.archived);
+            // 占位失效判定同样以最终列表为准：占位在批量等待期间发了首条消息、
+            // 已落库（record_id 出现）、正在发送中，或发送序号已推进（查询可能没
+            // 观察到落库），它已是正式会话——不按「本轮摘掉的空占位」处置（不清
+            // 草稿、不切走）；确认仍是「无行主键 + 未在发送中 + 序号未推进」的
+            // 空占位才清草稿和切换。
+            // 占位失效判定：命中本轮摘除清单（序号推进的已在清单生成时排除，此处
+            // 再按当下序号复核一次——严格刷新期间才首发的占位不因旧清单清草稿/
+            // 切走）且最终列表里仍无该行的持久化身份、未在发送中。
+            const activeIsRemovedPlaceholder =
+              placeholderIds.includes(current) &&
+              (sendSeq.current[current] ?? 0) === placeholderSendSeq[current] &&
+              (currentRow === undefined || currentRow.record_id === undefined) &&
+              !busyByChatRef.current[current];
+            if (activeIsDeletedRow || activeIsArchivedRow || activeIsRemovedPlaceholder) {
+              // 被删会话/被摘占位的草稿不能回存或带入下一条会话；归档保留草稿
+              // （openChat 导航时照常暂存，恢复会话后草稿还在）。
+              if (action === "delete" || activeIsRemovedPlaceholder) {
+                chatDraftRef.current = "";
+                setChatDraft("");
+              }
+              const next = mostRecentChat(candidates);
+              if (next) {
+                // 自动失效切换沿用远端删除路径的 keepForeground：正开着的前景
+                // （设置/运行目录的文件编辑等）不因批量收尾被关掉。
+                void openChat(next.chat_id, { keepForeground: true });
+              } else {
+                prepareChat(freshChatId(), true);
+              }
+            }
+            // 跳过原因分开报：忙碌（活动 turn，或合入/静默门被占用）/ 已置顶（事务
+            // 内核对拦下）/ 处理失败（含记录已变化、同步占用、写库失败等）；全部
+            // 失败时明确报失败而不是「已删 0 个」。
+            const doneCount = done.length;
+            const skipped: string[] = [];
+            if (report.skipped_busy > 0)
+              skipped.push(`跳过 ${report.skipped_busy} 个正在工作或被占用`);
+            if (report.skipped_pinned > 0) skipped.push(`跳过 ${report.skipped_pinned} 个已置顶`);
+            if (report.skipped_failed > 0) skipped.push(`${report.skipped_failed} 个处理失败`);
+            const skippedNote = skipped.length > 0 ? `（${skipped.join("，")}）` : "";
+            if (doneCount === 0 && report.skipped_failed > 0) {
+              setErrorToast(`批量${action === "delete" ? "清空" : "归档"}未完成${skippedNote}`);
+            } else if (action === "delete") {
+              showNotice(`已删除 ${doneCount} 个会话${skippedNote}`);
+            } else {
+              showNotice(`已归档 ${doneCount} 个会话${skippedNote}`);
+            }
+          } catch (e) {
+            setErrorToast(String(e));
+          } finally {
+            bulkDeleteInFlightRef.current = false;
+            // 闸门复位本身不触发出队 effect（依赖可能全没变）：手动踢一次重评，
+            // 闸门期暂缓的项立即定性（发送/保留/收口）。
+            setQueueEvalTick((n) => n + 1);
+            setBulkBusy(false);
+          }
+        })();
+      });
+    },
+    [
+      bumpChatEpoch,
+      closeDrawer,
+      openChat,
+      prepareChat,
+      refreshChats,
+      requestLeave,
+      setErrorToast,
+      showNotice,
+    ],
+  );
 
   // 暂停 / 继续计划（步骤卡片 ⏸/▶ 按钮）：写标志与事件后立即本地翻转投影
   // （2.5s 轮询会带回权威状态），失败回滚并提示。
@@ -2044,7 +2602,7 @@ ${event.payload.command}
         // 误报「没有持久化记录」。
         flushSync(() => {});
         anchorId =
-          entriesByChatRef.current[activeId]?.find((e) => e.id === entry.id)?.msgId ?? null;
+          entriesByChatRef.current.get(activeId)?.find((e) => e.id === entry.id)?.msgId ?? null;
       }
       if (anchorId === null) {
         setErrorToast("未找到该消息的持久化记录（可能尚未落库），请稍后重试");
@@ -2077,6 +2635,24 @@ ${event.payload.command}
   const [permQueue, setPermQueue] = useState<PermissionRequest[]>([]);
   const permQueueRef = useRef<PermissionRequest[]>([]);
   permQueueRef.current = permQueue;
+
+  // 批量对话框焦点接管（aria-modal）：对话框挂载/重挂载时焦点移入（取消按钮 =
+  // 安全控件），卸载时还原触发器焦点。挂载与否取决于「请求打开 && 没有权限弹窗
+  // 挡着」，effect 挂在实际可见性上——权限弹窗打断后重挂载也要重新接管焦点。
+  // 批量对话框焦点接管（aria-modal）：对话框挂载/重挂载时焦点移入，卸载时还原
+  // 触发器焦点。挂载与否取决于「请求打开 && 没有权限弹窗挡着」，key 挂在实际
+  // 可见性上——权限弹窗打断后重挂载也会重新接管焦点。
+  const bulkDialogRef = useFocusTrap<HTMLDivElement>(
+    bulkCleanupOpen && permQueue.length === 0 ? "bulk-cleanup" : "closed",
+  );
+  // 可见性纳入 key：权限弹窗打断（卸载）→ 关闭重挂载后重新接管焦点。
+  const batchDialogVisible =
+    (batchDeleteConfirm !== null || batchArchiveConfirm !== null) && permQueue.length === 0;
+  const batchDialogRef = useFocusTrap<HTMLDivElement>(
+    batchDialogVisible
+      ? `batch-${batchDeleteConfirm !== null ? "delete" : "archive"}`
+      : "closed",
+  );
   // 授权弹窗自己持焦点（Tab 循环）；关闭后把焦点还给下层。
   const permTrapRef = useFocusTrap<HTMLDivElement>(
     permQueue.length > 0 ? permQueue[0]?.id ?? "open" : "closed",
@@ -2391,7 +2967,7 @@ ${event.payload.command}
   useEffect(() => {
     if (!chatMenu) return;
     const current = chats.find((c) => c.chat_id === chatMenu.chatId);
-    const epoch = chatEpoch.current[chatMenu.chatId] ?? 0;
+    const epoch = chatEpoch.current.get(chatMenu.chatId) ?? 0;
     if (
       !current ||
       !menuIdentityStillValid(chatMenu, current.record_id, epoch)
@@ -2552,7 +3128,19 @@ ${event.payload.command}
         .text()
         .then((text) => api.sessionImportBundle(text))
         .then(async (imported) => {
-          // 创建成功即刻推进代次（在刷新/跳转之前）：旧删除确认立即失效。
+          // revive 先行（r49 P2-1）：核验通过（true）才推进代次 / 清草稿 /
+          // 打开；false（清理占位中 / 身份核验未过）提示并中止，不动同键
+          // 页面状态。行身份随导入结果传入（r47 P1-4）。
+          const revived = await api
+            .sessionRevive(imported.chat_id, imported.session_id)
+            // IPC 异常（agent 未启动等）按【未复活】处理（r51 P2-1）：
+            // 不再当成功继续清页面状态。
+            .catch(() => false);
+          if (!revived) {
+            setErrorToast("系统正在执行清理 / 维护操作，请稍后重试。");
+            return;
+          }
+          // 核验通过：推进代次（旧删除确认立即失效），再刷新/打开。
           bumpChatEpoch(imported.chat_id);
           if (imported.chat_id === activeIdRef.current) {
             // 必须在等待刷新前清：等待期间用户切走会把旧草稿重新暂存。
@@ -2764,7 +3352,7 @@ ${event.payload.command}
       if (items.length === 0) return;
       let claimed = false;
       const pending = items.map((q) => q.text).join("\n");
-      const epochAtPick = target === "new" ? 0 : (chatEpoch.current[target] ?? 0);
+      const epochAtPick = target === "new" ? 0 : (chatEpoch.current.get(target) ?? 0);
       const recordAtPick =
         target === "new"
           ? undefined
@@ -2783,7 +3371,7 @@ ${event.payload.command}
         if (
           target !== "new" &&
           (!chatsRef.current.some((c) => c.chat_id === target) ||
-            (chatEpoch.current[target] ?? 0) !== epochAtPick ||
+            (chatEpoch.current.get(target) ?? 0) !== epochAtPick ||
             chatsRef.current.find((c) => c.chat_id === target)?.record_id !== recordAtPick)
         ) {
           setErrorToast("目标会话已经不存在了，请重新选择");
@@ -2885,7 +3473,7 @@ ${event.payload.command}
       if (items.length === 0) return;
       let claimed = false;
       const pending = items.map((q) => q.text).join("\n");
-      const epochAtPick = target === "new" ? 0 : (chatEpoch.current[target] ?? 0);
+      const epochAtPick = target === "new" ? 0 : (chatEpoch.current.get(target) ?? 0);
       const recordAtPick =
         target === "new"
           ? undefined
@@ -2904,7 +3492,7 @@ ${event.payload.command}
         if (
           target !== "new" &&
           (!chatsRef.current.some((c) => c.chat_id === target) ||
-            (chatEpoch.current[target] ?? 0) !== epochAtPick ||
+            (chatEpoch.current.get(target) ?? 0) !== epochAtPick ||
             chatsRef.current.find((c) => c.chat_id === target)?.record_id !== recordAtPick)
         ) {
           setErrorToast("目标会话已经不存在了，请重新选择");
@@ -3133,7 +3721,7 @@ ${event.payload.command}
         // 绑定点击时的会话与操作号：写盘迟到或用户取消后，回执不得改动后来打开的界面。
         const op = ++photoOpSeq.current;
         const targetChat = activeIdRef.current;
-        const targetEpoch = chatEpoch.current[targetChat] ?? 0;
+        const targetEpoch = chatEpoch.current.get(targetChat) ?? 0;
         const targetRecord = chatsRef.current.find(
           (c) => c.chat_id === targetChat,
         )?.record_id;
@@ -3141,7 +3729,7 @@ ${event.payload.command}
           () => {
             if (
               op !== photoOpSeq.current ||
-              (chatEpoch.current[targetChat] ?? 0) !== targetEpoch ||
+              (chatEpoch.current.get(targetChat) ?? 0) !== targetEpoch ||
               chatsRef.current.find((c) => c.chat_id === targetChat)?.record_id !==
                 targetRecord
             ) {
@@ -3156,7 +3744,7 @@ ${event.payload.command}
                   return;
                 }
                 if (
-                  (chatEpoch.current[targetChat] ?? 0) !== targetEpoch ||
+                  (chatEpoch.current.get(targetChat) ?? 0) !== targetEpoch ||
                   chatsRef.current.find((c) => c.chat_id === targetChat)?.record_id !==
                     targetRecord
                 ) {
@@ -3173,8 +3761,8 @@ ${event.payload.command}
                   setRoomId(null);
                 } else {
                   // 已切到别的会话：附件进入原会话的草稿，切回时恢复。
-                  const prev = draftByChat.current[targetChat] ?? "";
-                  draftByChat.current[targetChat] = prev ? prev + "\n" + draft : draft;
+                  const prev = draftByChat.current.get(targetChat) ?? "";
+                  draftByChat.current.set(targetChat, prev ? prev + "\n" + draft : draft);
                 }
                 setPhotoEditor(null);
                 resolve();
@@ -3242,6 +3830,13 @@ ${event.payload.command}
     () => closeExportDialog(),
   );
   useBackClose(deleteConfirm !== null && permQueue.length === 0, () => setDeleteConfirm(null));
+  useBackClose(bulkCleanupOpen && permQueue.length === 0, () => setBulkCleanupOpen(false));
+  useBackClose(batchDeleteConfirm !== null && permQueue.length === 0, () =>
+    setBatchDeleteConfirm(null),
+  );
+  useBackClose(batchArchiveConfirm !== null && permQueue.length === 0, () =>
+    setBatchArchiveConfirm(null),
+  );
   useBackClose(roomDeleteConfirm !== null && permQueue.length === 0, () => setRoomDeleteConfirm(null));
   useBackClose(permQueue.length > 0, () => answerPermission(false));
   useBackClose(photoEditor !== null && permQueue.length === 0, discardPhotoEditor);
@@ -3263,7 +3858,7 @@ ${event.payload.command}
   /** 列表入口打开会话：进守卫前预检（失效目标不弹放弃草稿），确认后再用
    *  最新列表复核（确认期间可能被删/重建）；bot 会话不在列表里，直接放行。 */
   const openChatChecked = useCallback(
-    (id: string) => {
+    (id: string, opts?: { skipNewIdentity?: boolean }) => {
       if (!id.startsWith("bot-") && !chatsRef.current.some((c) => c.chat_id === id)) {
         setErrorToast("会话已经不存在了");
         void refreshChats();
@@ -3275,10 +3870,54 @@ ${event.payload.command}
           void refreshChats();
           return;
         }
+        if (
+          !opts?.skipNewIdentity &&
+          id.startsWith("bot-") &&
+          !chatsRef.current.some((c) => c.chat_id === id) &&
+          // 本地仍有活身份的缺行 Bot（乐观行被列表合并暂时摘掉的首轮、恢复标记
+          // 还在的刚打开会话）不算「新身份」：返回同一 Bot 不能换代清掉它的有效
+          // 队列——只有四处标记都缺席（删除后从「与智能体对话」重新开始、或全新
+          // Bot 首聊）才视为新身份。
+          busyByChatRef.current[id] !== true &&
+          !restoredChats.current.has(id) &&
+          !pendingFirstSend.current.has(id) &&
+          !localChatIds.current.has(id)
+        ) {
+          // revive 先行（r53 P2-1）：bump（清同键队列 / 墓碑）与 gone 标记
+          // 清理都在确认开门成功之后——拒绝 / 异常不再留下已推进的代次与
+          // 被清掉的本地标记。【只发起一次】解除——重入带 skipNewIdentity：
+          // 离开守卫按当时状态复核，不再触发 revive。行已出现（首轮建成）
+          // → 走列表入口（离开守卫按当时状态复核）；行仍缺 → 直接打开
+          // （本轮 revive 已把未绑定首发门打开）。等待期间用户已切到别的
+          // 会话 → 尊重导航，不把用户拉回来。
+          const reopenedFrom = activeIdRef.current;
+          api.sessionRevive(id)
+            // IPC 异常按【未复活】处理（r51 P2-1）。
+            .catch(() => false)
+            .then((revived) => {
+              if (activeIdRef.current !== reopenedFrom) return;
+              if (!revived) {
+                // 清理占位中（r47 P2-1）：身份尚未恢复——不打开、不把该键
+                // 标成可发送（restoredChats 不加），给用户可见提示。
+                setErrorToast("系统正在执行清理 / 维护操作，请稍后重试。");
+                return;
+              }
+              // 确认开门成功：推进代次（旧删除确认立即失效）并结算旧身份的
+              // 消失标记（goneChatIds 不清掉的话，新行首次进入列表会被当作
+              // 「重现」再次换代，误清新首轮的队列）。
+              bumpChatEpoch(id);
+              goneChatIds.current.delete(id);
+              // 统一走守卫入口（skipNewIdentity 维持单次 revive）：行已出现 →
+              // 正常打开；持续缺行 → skip 分支直接打开，但离开守卫按当时状态
+              // 复核（等待期间打开的文件编辑不会被打断）。
+              openChatChecked(id, { skipNewIdentity: true });
+            });
+          return;
+        }
         void openChat(id);
       });
     },
-    [openChat, refreshChats],
+    [bumpChatEpoch, openChat, refreshChats],
   );
 
   /** 打开活动覆盖层（可选直达某条执行详情）。 */
@@ -3372,8 +4011,9 @@ ${event.payload.command}
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
-      // 授权弹窗在顶层时不让快捷键打开背景抽屉/新会话/设置。
-      if (permQueueRef.current.length > 0) return;
+      // 授权弹窗在顶层时不让快捷键打开背景抽屉/新会话/设置；批量确认框同理
+      // （Ctrl+K 会把焦点移进被对话框盖住的背景搜索框）。
+      if (permQueueRef.current.length > 0 || bulkOpenRef.current) return;
       const key = event.key.toLowerCase();
       if (key === "k") {
         if (settingsRef.current || activityRef.current || roomIdRef.current) return;
@@ -3446,7 +4086,7 @@ ${event.payload.command}
     );
   } else {
     const activeBusy = busyFor(activeId);
-    const activeEntries = entriesByChat[activeId] ?? [];
+    const activeEntries = entriesByChat.get(activeId) ?? [];
     const overlayOpen = settings !== null || activity !== null || roomId !== null;
     body = (
       <div className="flex h-full">
@@ -3481,7 +4121,7 @@ ${event.payload.command}
                     title,
                     recordId,
                     wasLocal: localChatIds.current.has(chatId),
-                    epoch: chatEpoch.current[chatId] ?? 0,
+                    epoch: chatEpoch.current.get(chatId) ?? 0,
                     x,
                     y,
                     trigger,
@@ -3494,7 +4134,12 @@ ${event.payload.command}
                 onRenameEditEnd={endRenameEdit}
                 onArchive={(id, recordId) => void archiveChat(id, recordId)}
                 onRestore={(id, recordId) => void restoreChat(id, recordId)}
-                onDeleteChat={(id, title, recordId) => setDeleteConfirm({ chatId: id, title, epoch: chatEpoch.current[id] ?? 0, recordId })}
+                onDeleteChat={(id, title, recordId) => setDeleteConfirm({ chatId: id, title, epoch: chatEpoch.current.get(id) ?? 0, recordId })}
+                onBulkCleanup={() => setBulkCleanupOpen(true)}
+                onBatchDelete={(targets) => setBatchDeleteConfirm({ targets })}
+                onBatchArchive={(targets) => setBatchArchiveConfirm({ targets })}
+                bulkSelect={bulkSelect}
+                onBulkSelectChange={setBulkSelect}
                 onNewChat={() => leaveSettings(() => void newChat())}
                 onNewLocalChat={() => leaveSettings(() => void newChat(true, true))}
                 onImportBundle={importBundle}
@@ -3545,7 +4190,7 @@ ${event.payload.command}
                     title,
                     recordId,
                     wasLocal: localChatIds.current.has(chatId),
-                    epoch: chatEpoch.current[chatId] ?? 0,
+                    epoch: chatEpoch.current.get(chatId) ?? 0,
                     x,
                     y,
                     trigger,
@@ -3558,7 +4203,12 @@ ${event.payload.command}
               onRenameEditEnd={endRenameEdit}
               onArchive={(id, recordId) => void archiveChat(id, recordId)}
               onRestore={(id, recordId) => void restoreChat(id, recordId)}
-              onDeleteChat={(id, title, recordId) => setDeleteConfirm({ chatId: id, title, epoch: chatEpoch.current[id] ?? 0, recordId })}
+              onDeleteChat={(id, title, recordId) => setDeleteConfirm({ chatId: id, title, epoch: chatEpoch.current.get(id) ?? 0, recordId })}
+              onBulkCleanup={() => setBulkCleanupOpen(true)}
+              onBatchDelete={(targets) => setBatchDeleteConfirm({ targets })}
+              onBatchArchive={(targets) => setBatchArchiveConfirm({ targets })}
+              bulkSelect={bulkSelect}
+              onBulkSelectChange={setBulkSelect}
               onNewChat={() => leaveSettings(() => void newChat())}
               onNewLocalChat={() => leaveSettings(() => void newChat(true))}
               onImportBundle={importBundle}
@@ -3606,7 +4256,7 @@ ${event.payload.command}
             <div ref={chatWrapRef} className="absolute bottom-0 left-0 right-0 top-0">
               <Chat
                 key={`chat-${activeRecordNonce}`}
-                recordEpoch={chatEpochLiveRef.current[activeId] ?? 0}
+                recordEpoch={chatEpochLiveRef.current.get(activeId) ?? 0}
                 entries={activeEntries}
                 busy={activeBusy}
                 onSend={handleSend}
@@ -3623,9 +4273,10 @@ ${event.payload.command}
                 onFork={handleFork}
                 plans={plans}
                 onPlanPause={handlePlanPause}
-                queue={queueByChat[activeId] ?? []}
+                queue={queueByChat.get(activeId) ?? []}
                 onQueueEnqueue={(text) => enqueueQueued(activeId, text)}
                 onQueueRemove={(id) => removeQueued(activeId, id)}
+                onQueueSendNow={(item) => queueSendNow(activeId, item)}
                 suspended={settings !== null || activity !== null || roomId !== null}
                 futureThinkingCollapsed={futureThinkingCollapsed[activeId] ?? false}
                 onToggleThinking={(collapsed) =>
@@ -3678,17 +4329,32 @@ ${event.payload.command}
                 syncPending={syncPending}
                 captureBusy={captureInFlight}
                 onError={setErrorToast}
-                onSyncOpenChat={(id) => {
-                  // 回收站恢复可能重建了同键记录：先推进代次，再按最新守卫/列表打开。
-                  bumpChatEpoch(id);
-                  if (id === activeIdRef.current) {
-                    chatDraftRef.current = "";
-                    setChatDraft("");
-                  }
-                  void refreshChats().then(() => {
-                    void loadSyncMarks();
-                    openChatChecked(id);
-                  });
+                onSyncOpenChat={(id, rowId) => {
+                  // 回收站恢复可能重建了同键记录：revive 先行（r49 P2-1）——
+                  // 核验通过（true）才推进代次 / 清草稿 / 打开；false 提示并
+                  // 中止，不动同键页面状态。行身份经回调传入（r47 P1-4）：
+                  // 行不在 / 换代 → 运行时幂等 false。
+                  api.sessionRevive(id, rowId ?? null)
+                    // IPC 异常按【未复活】处理（r51 P2-1）。
+                    .catch(() => false)
+                    .then((revived) => {
+                      if (!revived) {
+                        // 清理占位中 / 身份核验未过：不开门、不把该键标成
+                        // 可发送，给用户可见提示。
+                        setErrorToast("系统正在执行清理 / 维护操作，请稍后重试。");
+                        return;
+                      }
+                      bumpChatEpoch(id);
+                      if (id === activeIdRef.current) {
+                        chatDraftRef.current = "";
+                        setChatDraft("");
+                      }
+                      void refreshChats().then(() => {
+                        void loadSyncMarks();
+                        openChatChecked(id);
+                      });
+                    });
+                  return;
                 }}
                 onEditorDirtyChange={setFileDirty}
                 onRequestLeave={requestLeave}
@@ -3816,6 +4482,11 @@ ${event.payload.command}
       {toast && (
         <div className="fixed bottom-4 left-1/2 -translate-x-1/2 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2 text-sm text-red-300">
           {toast}
+        </div>
+      )}
+      {noticeToast && (
+        <div className="fixed bottom-4 left-1/2 z-[60] -translate-x-1/2 rounded-lg border border-[#2a2f3a] bg-[#141821] px-4 py-2 text-sm text-gray-200">
+          {noticeToast}
         </div>
       )}
       {/* 系统分享目标选择：多会话时选择发送到哪个会话或新会话。 */}
@@ -4331,6 +5002,178 @@ ${event.payload.command}
                 className="rounded-lg bg-red-600 px-4 py-1.5 text-xs font-medium text-white transition hover:bg-red-500"
               >
                 删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 一键清空 / 归档全部会话（侧栏批量入口）。有置顶会话时多一步询问：是否
+          也处理置顶的会话，默认不勾（默认不清空置顶会话）。打开时焦点移入对话框
+          并把 Tab 圈在对话框内，关闭时还原触发器焦点。 */}
+      {bulkCleanupOpen && permQueue.length === 0 && (
+        <div className="fixed bottom-0 left-0 right-0 top-0 z-50 flex items-center justify-center bg-black/50">
+          <div
+            ref={bulkDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="清空 / 归档全部会话"
+            className="mx-4 w-[24rem] rounded-xl border border-[#2a2f3a] bg-[#141821] p-5 shadow-2xl max-md:w-[calc(100%-2rem)]"
+          >
+            <h2 className="text-sm font-semibold text-gray-100">清空 / 归档全部会话</h2>
+            <div className="mt-3 space-y-1.5">
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="radio"
+                  name="bulk_action"
+                  checked={bulkAction === "archive"}
+                  onChange={() => setBulkAction("archive")}
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-indigo-500"
+                />
+                <span className="text-xs leading-relaxed text-gray-300">
+                  归档全部会话：移入「已归档」分组，消息保留、可随时恢复（已归档的保持不变）。
+                </span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="radio"
+                  name="bulk_action"
+                  checked={bulkAction === "delete"}
+                  onChange={() => setBulkAction("delete")}
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-indigo-500"
+                />
+                <span className="text-xs leading-relaxed text-gray-300">
+                  清空全部会话：删除全部会话（含已归档的）。从未同步发布过的会话直接删除、
+                  不可恢复；已同步发布过的会话删除会传到其他设备，各端先按「多端同步」的
+                  回收站保留天数留档，期间可在那里恢复（保留天数为 0 则不留）。
+                  正在工作的会话会跳过。
+                </span>
+              </label>
+            </div>
+            {chats.some((c) => c.pinned) && (
+              <label className="mt-3 flex cursor-pointer items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={bulkIncludePinned}
+                  onChange={(e) => setBulkIncludePinned(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-indigo-500"
+                />
+                <span className="text-xs leading-relaxed text-gray-300">
+                  同时处理置顶的会话（{chats.filter((c) => c.pinned).length} 个）。
+                  不勾选时置顶会话保持不动（执行瞬间刚被置顶的也会被后端拦下）。
+                </span>
+              </label>
+            )}
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                onClick={() => setBulkCleanupOpen(false)}
+                className="rounded-lg border border-[#2a2f3a] px-4 py-1.5 text-xs text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100"
+              >
+                取消
+              </button>
+              <button
+                onClick={() => {
+                  setBulkCleanupOpen(false);
+                  // 只以当时可见且勾选的选项放行：勾选之后列表回读让置顶项暂时
+                  // 清零时，勾选控件已随询问消失，隐藏的 true 不能跟着提交
+                  // （后端会按 include_pinned=true 绕过置顶守卫）。
+                  const effectiveIncludePinned = chats.some((c) => c.pinned)
+                    ? bulkIncludePinned
+                    : false;
+                  runBulkCleanup(bulkAction, effectiveIncludePinned);
+                }}
+                disabled={bulkBusy}
+                className={`rounded-lg px-4 py-1.5 text-xs font-medium text-white transition disabled:opacity-60 ${
+                  bulkAction === "delete"
+                    ? "bg-red-600 hover:bg-red-500"
+                    : "bg-indigo-600 hover:bg-indigo-500"
+                }`}
+              >
+                {bulkBusy ? "处理中…" : bulkAction === "delete" ? "清空" : "归档"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 批量勾选删除（侧栏多选模式）：用户自由勾选要删除的会话（置顶与普通都可以），
+          勾选即意图——不再有置顶守卫。删除语义与单会话删除一致：走回收站、多端传播，
+          正在工作的会话自动跳过。 */}
+      {batchDeleteConfirm && permQueue.length === 0 && (
+        <div className="fixed bottom-0 left-0 right-0 top-0 z-50 flex items-center justify-center bg-black/50">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="批量删除会话"
+            ref={batchDialogRef}
+            className="mx-4 w-[24rem] rounded-xl border border-[#2a2f3a] bg-[#141821] p-5 shadow-2xl max-md:w-[calc(100%-2rem)]"
+          >
+            <h2 className="text-sm font-semibold text-gray-100">
+              删除选中的 {batchDeleteConfirm.targets.length} 个会话？
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-gray-400">
+              将删除选中的会话（含置顶的会话）。从未同步发布过的会话直接删除、不可恢复；
+              已同步发布过的会话删除会传到其他设备，各端先按「多端同步」的回收站保留
+              天数留档，期间可在那里恢复（保留天数为 0 则不留）。正在工作的会话会跳过。
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                onClick={() => setBatchDeleteConfirm(null)}
+                className="rounded-lg border border-[#2a2f3a] px-4 py-1.5 text-xs text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100"
+              >
+                取消
+              </button>
+              <button
+                onClick={() => {
+                  const targets = batchDeleteConfirm.targets;
+                  setBatchDeleteConfirm(null);
+                  runBulkCleanup("delete", true, targets);
+                }}
+                disabled={bulkBusy}
+                className="rounded-lg bg-red-600 px-4 py-1.5 text-xs font-medium text-white transition hover:bg-red-500 disabled:opacity-60"
+              >
+                {bulkBusy ? "处理中…" : "删除"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 批量勾选归档（侧栏多选模式）：勾选即意图——置顶与普通都可以勾选。
+          归档可恢复（消息不动），正在工作的会话自动跳过。 */}
+      {batchArchiveConfirm && permQueue.length === 0 && (
+        <div className="fixed bottom-0 left-0 right-0 top-0 z-50 flex items-center justify-center bg-black/50">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="批量归档会话"
+            ref={batchDialogRef}
+            className="mx-4 w-[24rem] rounded-xl border border-[#2a2f3a] bg-[#141821] p-5 shadow-2xl max-md:w-[calc(100%-2rem)]"
+          >
+            <h2 className="text-sm font-semibold text-gray-100">
+              归档选中的 {batchArchiveConfirm.targets.length} 个会话？
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-gray-400">
+              将把选中的会话移入「已归档」分组：消息保留、可随时恢复。已归档的会话
+              保持不变；正在工作的会话会跳过。
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                onClick={() => setBatchArchiveConfirm(null)}
+                className="rounded-lg border border-[#2a2f3a] px-4 py-1.5 text-xs text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100"
+              >
+                取消
+              </button>
+              <button
+                onClick={() => {
+                  const targets = batchArchiveConfirm.targets;
+                  setBatchArchiveConfirm(null);
+                  runBulkCleanup("archive", true, targets);
+                }}
+                disabled={bulkBusy}
+                className="rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-60"
+              >
+                {bulkBusy ? "处理中…" : "归档"}
               </button>
             </div>
           </div>

@@ -640,6 +640,9 @@ pub async fn sync_trash_list(state: State<'_, AppState>) -> Result<TrashDto, Str
 pub struct ImportedDto {
     pub channel: String,
     pub chat_id: String,
+    /// 新建会话行的主键（行身份）：revive 用它核验，迟到的完成信号不再
+    /// 应用到已删除 / 已换代的身份（r47 P1-4）。
+    pub session_id: i64,
     pub messages: usize,
 }
 
@@ -648,6 +651,7 @@ impl From<rclaw_sync::Imported> for ImportedDto {
         ImportedDto {
             channel: imported.channel,
             chat_id: imported.chat_id,
+            session_id: imported.session_id,
             messages: imported.messages,
         }
     }
@@ -660,13 +664,27 @@ pub async fn sync_trash_restore(
     id: String,
 ) -> Result<ImportedDto, String> {
     let engine = handle(&state)?;
-    run_blocking("恢复会话", move || {
+    let imported = run_blocking("恢复会话", move || {
         engine
             .trash_restore(&id)
             .map(ImportedDto::from)
             .map_err(|e| format!("恢复会话失败: {e}"))
     })
-    .await
+    .await?;
+    // 恢复成功即向运行时申请开门（r53 P1-2）：守卫已释放时直接开门——包括
+    // 非桌面通道（恢复回调链对非桌面会话不发起 revive，微信等通道的续聊
+    // 靠这一步）；清理占位中的恢复被拒（false）时 UI 已有「清理中」提示，
+    // 用户重试即可。之后的 UI revive 是同一语义的二次确认（幂等）。
+    if let Some(lifecycle) = state.session_lifecycle() {
+        let _ = lifecycle
+            .revive_session_desktop(
+                &imported.channel,
+                &imported.chat_id,
+                Some(imported.session_id),
+            )
+            .await;
+    }
+    Ok(imported)
 }
 
 #[tauri::command]

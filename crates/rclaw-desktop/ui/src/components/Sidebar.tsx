@@ -5,12 +5,19 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import type { BotEntry, ChatMeta, GroupRoom, SyncSessionMark, UsageSnapshot } from "../lib/api";
+import type {
+  BotEntry,
+  ChatsBulkChatRef,
+  ChatMeta,
+  GroupRoom,
+  SyncSessionMark,
+  UsageSnapshot,
+} from "../lib/api";
 import { useBackClose } from "../lib/backNav";
 import { syncTitle } from "../lib/syncUi";
 import { SyncMarkTags } from "./SyncBits";
 import ScrollingTitle from "./ScrollingTitle";
-import { ActivityIcon, BotIcon, GlobeIcon, ImportIcon, PlusIcon, SearchIcon, UsersIcon } from "./NavIcons";
+import { ActivityIcon, BotIcon, GlobeIcon, ImportIcon, PlusIcon, SearchIcon, SweepIcon, UsersIcon } from "./NavIcons";
 
 export interface SidebarProps {
   compact: boolean;
@@ -85,6 +92,31 @@ export interface SidebarProps {
   onArchive: (chatId: string, recordId: number | undefined) => void;
   onRestore: (chatId: string, recordId: number | undefined) => void;
   onDeleteChat: (chatId: string, title: string, recordId: number | undefined) => void;
+  /** 打开「清空 / 归档全部会话」确认框（对话框与执行在 App 持有）。 */
+  onBulkCleanup: () => void;
+  /** 批量勾选删除：把多选模式里勾中的会话清单交给 App（弹确认框并执行）。
+   *  置顶与普通都可以勾选，勾选即意图。 */
+  onBatchDelete: (targets: ChatsBulkChatRef[]) => void;
+  /** 批量勾选归档：同上，动作是归档（可恢复）。 */
+  onBatchArchive: (targets: ChatsBulkChatRef[]) => void;
+  /** 批量多选状态（在 App 持有：compact 抽屉关闭会卸载本组件，提升后未处理的
+   *  选择在重开抽屉后仍可继续）。 */
+  bulkSelect: {
+    mode: boolean;
+    /** 勾选集：Map 存储（合法导入的会话 ID 可能是 `__proto__`/`constructor`
+     *  等原型属性名，普通对象存不了/会误读）。 */
+    selected: Map<string, number>;
+    /** 选择轮次：手动「取消」/重新「批量管理…」各 +1；批量请求发起时捕获，
+     *  回执只收敛同轮的选择（旧回执不清掉新一轮对同一行的重新勾选）。 */
+    round: number;
+  };
+  /** 函数式更新：update 基于【最新】的模式+勾选计算，与 App 的回执收敛、
+   *  用户勾选互不覆盖（整对象快照写入会在交错时丢失更新）。 */
+  onBulkSelectChange: (update: (prev: {
+    mode: boolean;
+    selected: Map<string, number>;
+    round: number;
+  }) => { mode: boolean; selected: Map<string, number>; round: number }) => void;
   onNewChat: () => void;
   onNewLocalChat: () => void;
   onImportBundle: (file: File) => void;
@@ -140,6 +172,11 @@ export default function Sidebar({
   onArchive,
   onRestore,
   onDeleteChat,
+  onBulkCleanup,
+  onBatchDelete,
+  onBatchArchive,
+  bulkSelect,
+  onBulkSelectChange,
   onNewChat,
   onNewLocalChat,
   onImportBundle,
@@ -167,6 +204,70 @@ export default function Sidebar({
   /** 本次编辑在 App 的跨挂载代次 token：retry 时带回，App 据此拒绝覆盖更新的编辑。 */
   const editToken = useRef<number | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+  // 批量勾选删除：多选模式与勾选集合在 App 持有（compact 抽屉关闭会卸载本组件，
+  // 状态提升后才不会丢）。勾选按 (chat_id, record_id) 身份记录——同键重建的新行
+  // 不继承旧勾选。正在工作的会话禁勾（后端也会跳过）。勾中的会话全部消失（删除
+  // 完成）时自动退出；部分存活（忙碌跳过）时修剪掉已消失的条目、保持模式。
+  const selectableChats = useMemo(
+    () => chats.filter((c) => c.record_id !== undefined),
+    [chats],
+  );
+  // 按当下身份修剪的勾选集：同键换代 / 已删除的条目不计入计数、按钮与提交清单
+  // （三个消费点用同一份数据，不会出现「计数 2、实际可提交 1」或旧主键入参）。
+  // busyByChat 是普通对象（既有结构）：合规导入的会话 ID 可能撞上
+  // Object.prototype 属性名（`constructor` 等），继承来的成员不算忙碌——
+  // 只认可自有布尔值，且各处判定统一走这里。
+  const isBusy = (chatId: string) =>
+    Object.prototype.hasOwnProperty.call(busyByChat, chatId) &&
+    busyByChat[chatId] === true;
+  // 勾选集用 Map 存储：合规导入允许的会话 ID 含 `constructor`、`__proto__` 等
+  // 与 Object.prototype 属性同名的键，普通对象会把继承成员误读成忙碌/勾选态、
+  // `__proto__` 键也写不进自有属性；Map 对任意键安全。
+  const liveSelected = useMemo(() => {
+    const live = new Map<string, number>();
+    for (const [chatId, recordId] of bulkSelect.selected) {
+      if (selectableChats.some((c) => c.chat_id === chatId && c.record_id === recordId)) {
+        live.set(chatId, recordId);
+      }
+    }
+    return live;
+  }, [bulkSelect.selected, selectableChats]);
+  const selectedCount = liveSelected.size;
+  // 身份修剪 + 全部失效退出走同一函数式入口（与回执收敛、用户勾选互不覆盖）。
+  // 无可修剪且不退出时返回原对象让 React 跳过重渲，避免 effect 循环。
+  useEffect(() => {
+    if (!bulkSelect.mode) return;
+    onBulkSelectChange((prev) => {
+      const pruned = new Map<string, number>();
+      for (const [chatId, recordId] of prev.selected) {
+        if (selectableChats.some((c) => c.chat_id === chatId && c.record_id === recordId)) {
+          pruned.set(chatId, recordId);
+        }
+      }
+      const allGone = prev.selected.size > 0 && pruned.size === 0;
+      if (!allGone && pruned.size === prev.selected.size) {
+        return prev;
+      }
+      return { mode: prev.mode && !allGone, selected: pruned, round: prev.round };
+    });
+  }, [bulkSelect, bulkSelect.mode, bulkSelect.selected, selectableChats, onBulkSelectChange]);
+  // 单行勾选按 onChange 传入的【点击后的新值】确定意图：true = 本次点击把行勾上
+  // → 选中意图（加入并带回多选模式；回执自动退出后用户重新勾选也照常带回）；
+  // false = 本次点击把行取消 → 取消意图（按行身份移除；回执已先行移除则 bail-out
+  // no-op，绝不反向把条目加回来）。
+  const toggleSelect = (chat: ChatMeta, checked: boolean) => {
+    onBulkSelectChange((prev) => {
+      const next = new Map(prev.selected);
+      if (checked) {
+        if (next.get(chat.chat_id) === chat.record_id) return prev;
+        next.set(chat.chat_id, chat.record_id as number);
+        return { mode: true, selected: next, round: prev.round };
+      }
+      if (next.get(chat.chat_id) !== chat.record_id) return prev;
+      next.delete(chat.chat_id);
+      return { ...prev, selected: next };
+    });
+  };
   // 右键 / 长按菜单的「重命名」由 App 发起（菜单在 App 层渲染）：请求到达即进入
   // 对应行的编辑态。依赖整个请求对象：同一行连续重命名（nonce 递增）也会重新进入。
   useEffect(() => {
@@ -337,9 +438,21 @@ export default function Sidebar({
 
   const chatRow = (chat: ChatMeta) => {
     const title = syncTitle(chat.title || chat.chat_id, syncMarks[chat.chat_id]);
-    const busy = !!busyByChat[chat.chat_id];
+    const busy = isBusy(chat.chat_id);
     return (
       <div key={chat.chat_id} data-chat-row className={rowClass(activeId === chat.chat_id)}>
+        {bulkSelect.mode && chat.record_id !== undefined && (
+          <input
+            type="checkbox"
+            checked={bulkSelect.selected.get(chat.chat_id) === chat.record_id}
+            onChange={(e) => toggleSelect(chat, e.currentTarget.checked)}
+            onClick={(e) => e.stopPropagation()}
+            disabled={busy}
+            title={busy ? "Agent 工作中，跳过" : undefined}
+            aria-label={`选择会话 ${title}`}
+            className="ml-2.5 h-3.5 w-3.5 shrink-0 accent-indigo-500 disabled:opacity-40"
+          />
+        )}
         {renamingId !== chat.chat_id &&
           (busy ? (
             <span
@@ -511,6 +624,20 @@ export default function Sidebar({
   const showBots = shown(botChats) > 0;
   const showRooms = query ? visibleRooms.length > 0 : rooms.length > 0;
   const showArchived = shown(archived) > 0;
+  // 多选操作条「全选」的作用范围：与逐行复选框【实际渲染】的可操作范围一致——
+  // 分组按当前展开状态过滤，搜索命中自动展开；折叠分组里未显示的行看不见、也
+  // 不可操作，不进全选（否则确认框数量与界面对不上，折叠行会被悄悄纳入清单）。
+  const rendered = (list: ChatMeta[], key: GroupKey) =>
+    collapsedGroups[key] && !query ? [] : visible(list);
+  const visibleSelectable = [
+    ...rendered(pinned, "pinned"),
+    ...rendered(recent, "recent"),
+    ...rendered(botChats, "bots"),
+    ...(archivedOpen || query ? visible(archived) : []),
+  ].filter((c) => c.record_id !== undefined && !isBusy(c.chat_id));
+  const scopeAllSelected =
+    visibleSelectable.length > 0 &&
+    visibleSelectable.every((c) => liveSelected.get(c.chat_id) === c.record_id);
 
   if (collapsed && !compact) {
     return (
@@ -532,6 +659,14 @@ export default function Sidebar({
           className="flex h-9 w-9 items-center justify-center rounded-lg text-gray-400 transition hover:bg-[#1a1f29] hover:text-gray-200"
         >
           <SearchIcon />
+        </button>
+        <button
+          onClick={onBulkCleanup}
+          title="清空 / 归档全部会话"
+          aria-label="清空 / 归档全部会话"
+          className="flex h-9 w-9 items-center justify-center rounded-lg text-gray-400 transition hover:bg-[#1a1f29] hover:text-gray-200"
+        >
+          <SweepIcon />
         </button>
         <button
           onClick={onOpenActivity}
@@ -770,7 +905,7 @@ export default function Sidebar({
           </button>
         </div>
       )}
-      <div className={`px-3 pb-1 ${compact ? "flex items-center gap-1.5" : ""}`}>
+      <div className="flex items-center gap-1.5 px-3 pb-1">
         <input
           ref={searchRef}
           value={search}
@@ -783,10 +918,22 @@ export default function Sidebar({
             }
           }}
           placeholder="搜索会话"
-          className={`rounded-lg border border-[#2a2f3a] bg-[#141821] px-2.5 text-xs text-gray-200 outline-none transition focus:border-indigo-500/50 ${
-            compact ? "h-11 min-w-0 flex-1" : "w-full py-1.5"
+          className={`min-w-0 flex-1 rounded-lg border border-[#2a2f3a] bg-[#141821] px-2.5 text-xs text-gray-200 outline-none transition focus:border-indigo-500/50 ${
+            compact ? "h-11" : "py-1.5"
           }`}
         />
+        <button
+          onClick={onBulkCleanup}
+          title="清空 / 归档全部会话"
+          aria-label="清空 / 归档全部会话"
+          className={
+            compact
+              ? "flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#2a2f3a] text-gray-300 transition active:bg-[#1a1f29]"
+              : "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-gray-400 transition hover:bg-[#1a1f29] hover:text-gray-200"
+          }
+        >
+          <SweepIcon />
+        </button>
         {compact && (
           <button
             onClick={onOpenActivity}
@@ -817,6 +964,103 @@ export default function Sidebar({
           </button>
         )}
       </div>
+      {bulkSelect.mode ? (
+        // 多选模式的操作条：勾选数量 / 全选 / 归档 / 删除 / 取消。归档与删除分别
+        // 交给 App 弹确认框（归档可恢复；删除走回收站、多端传播）。
+        // 「全选」只覆盖【当前搜索范围内】非忙碌的持久化行——与逐行复选框的
+        // 可操作范围一致，不会把未显示的行或忙碌行偷偷卷进清单；范围内为空时
+        // 不改变选择（含其他搜索范围里已勾选的）。
+        <div className="flex items-center gap-2 px-3 pb-1 text-[11px]">
+          <span className="text-gray-400">已选 {selectedCount}</span>
+          <button
+            onClick={() => {
+              // 范围为空：不改变选择（其他搜索范围里已勾选的保留）。
+              if (visibleSelectable.length === 0) {
+                return;
+              }
+              onBulkSelectChange((prev) => {
+                if (scopeAllSelected) {
+                  // 只取消当前范围内的勾选；其他搜索范围里已勾选的保留。
+                  const next = new Map(prev.selected);
+                  for (const c of visibleSelectable) next.delete(c.chat_id);
+                  return { ...prev, selected: next };
+                }
+                // 全选是明确的加入意图：若期间回执把最后一项清空并自动退出了
+                // 多选模式，这里把模式一并带回（与单行勾选同一口径；条仍可见，
+                // 新勾选不会落成隐藏选择，重新进入多选也就不会清掉它）。
+                const next = new Map(prev.selected);
+                for (const c of visibleSelectable) {
+                  next.set(c.chat_id, c.record_id as number);
+                }
+                return { mode: true, selected: next, round: prev.round };
+              });
+            }}
+            disabled={visibleSelectable.length === 0}
+            className="rounded px-1 py-0.5 text-gray-500 transition hover:text-gray-300 disabled:opacity-40"
+          >
+            {scopeAllSelected ? "全不选" : "全选"}
+          </button>
+          <span className="flex-1" />
+          <button
+            onClick={() => {
+              const targets = [...liveSelected].map(([chat_id, record_id]) => ({
+                chat_id,
+                record_id,
+              }));
+              onBatchArchive(targets);
+            }}
+            disabled={selectedCount === 0}
+            className="rounded-md border border-indigo-500/50 bg-indigo-500/10 px-2.5 py-1 font-medium text-indigo-200 transition hover:bg-indigo-500/20 disabled:opacity-40"
+          >
+            归档（{selectedCount}）
+          </button>
+          <button
+            onClick={() => {
+              const targets = [...liveSelected].map(([chat_id, record_id]) => ({
+                chat_id,
+                record_id,
+              }));
+              onBatchDelete(targets);
+            }}
+            disabled={selectedCount === 0}
+            className="rounded-md bg-red-600/90 px-2.5 py-1 font-medium text-white transition hover:bg-red-500 disabled:opacity-40"
+          >
+            删除（{selectedCount}）
+          </button>
+          <button
+            onClick={() => {
+              // 手动取消 = 结束本轮：轮次 +1，让旧请求的迟到回执不再清掉
+              // 之后新一轮的选择（回执只收敛发起时的同一轮）。
+              onBulkSelectChange((prev) => ({
+                mode: false,
+                selected: new Map<string, number>(),
+                round: prev.round + 1,
+              }));
+            }}
+            className="rounded px-1 py-0.5 text-gray-500 transition hover:text-gray-300"
+          >
+            取消
+          </button>
+        </div>
+      ) : (
+        selectableChats.length > 0 && (
+          <div className="px-3 pb-1 text-right">
+            <button
+              onClick={() => {
+                // 重新进入 = 开启新一轮（同「取消」，旧回执不跨轮收敛）。
+                onBulkSelectChange((prev) => ({
+                  mode: true,
+                  selected: new Map<string, number>(),
+                  round: prev.round + 1,
+                }));
+              }}
+              className="rounded px-1.5 py-0.5 text-[11px] text-gray-500 transition hover:text-gray-300"
+            >
+              批量管理…
+            </button>
+          </div>
+        )
+      )}
       <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-2">
         {showPinned && (
           <>
@@ -863,6 +1107,17 @@ export default function Sidebar({
               <div className="space-y-0.5">
                 {visible(archived).map((chat) => (
                   <div key={chat.chat_id} className={rowClass(false)}>
+                    {bulkSelect.mode && chat.record_id !== undefined && (
+                      <input
+                        type="checkbox"
+                        checked={bulkSelect.selected.get(chat.chat_id) === chat.record_id}
+                        onChange={(e) => toggleSelect(chat, e.currentTarget.checked)}
+                        onClick={(e) => e.stopPropagation()}
+                        disabled={isBusy(chat.chat_id)}
+                        aria-label={`选择会话 ${chat.title || chat.chat_id}`}
+                        className="ml-2.5 h-3.5 w-3.5 shrink-0 accent-indigo-500 disabled:opacity-40"
+                      />
+                    )}
                     <div className="min-w-0 flex-1 px-2 py-1.5">
                       <ScrollingTitle
                         text={chat.title || chat.chat_id}

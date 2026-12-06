@@ -104,6 +104,16 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
     }
 
     if let Some(command) = RuntimeCommand::parse(&msg.content) {
+        // 命令准入核验（/cancel 的控制语义除外——它允许处理缺行会话）：
+        // route 预检与本写入之间，「删除 + 同键导入」可能完整走完，预检结果
+        // 不构成授权。行域标记是内存判定（删除路径全量登记，含批量级联换代
+        // 分支），绑定旧行/未绑定的消息在此拒绝并给终止回执。
+        if command != RuntimeCommand::Cancel
+            && manager.deleted_blocks(&msg.channel, &msg.chat_id, msg.expected_record_id())
+        {
+            manager.reject_deleted_detached(msg);
+            return DispatchOutcome::Handled;
+        }
         if command.requires_privilege(&msg.content) && !is_privileged(msg) {
             tracing::warn!(
                 "拒绝非特权会话 {}:{} 的运行时命令 {}",
@@ -112,11 +122,12 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
                 msg.content.trim()
             );
             manager
-                .send_command_reply(
+                .send_command_reply_ref(
                     &msg.channel,
                     &msg.chat_id,
                     "权限不足：该命令会影响全部会话或工作区，只能在本机（cli / desktop）或已授权的管理员会话中执行。"
                         .to_string(),
+                    msg.client_ref(),
                 )
                 .await;
             return DispatchOutcome::Handled;
@@ -129,26 +140,72 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
             RuntimeCommand::Context => manager.handle_context(&msg.channel, &msg.chat_id),
             RuntimeCommand::Skills => manager.handle_skills_command(&msg.content),
             RuntimeCommand::Tools => render_tools(manager.tools.schemas()),
-            RuntimeCommand::Clear => manager.handle_clear(&msg.content).await,
+            RuntimeCommand::Clear => {
+                // 回复带原提交的 client_ref：/clear 的成功与失败文本都是该
+                // 提交的终态，迟到不得误结算新提交。
+                let response = manager.handle_clear(&msg.content).await;
+                manager
+                    .send_command_reply_ref(&msg.channel, &msg.chat_id, response, msg.client_ref())
+                    .await;
+                return DispatchOutcome::Handled;
+            }
             RuntimeCommand::Log => manager.handle_log(&msg.channel, &msg.content),
             RuntimeCommand::Compact => {
                 // 手动压缩要调一次摘要 LLM（十几秒到一分钟）：不能在路由任务上 await，
                 // 否则期间所有会话的入站消息都排队。放到独立任务，结果经 outbound 回送。
+                // 行主键随任务走：任务启动时（实际工作前）再核验一次——派发与
+                // 执行之间可能发生「删除 + 同键导入」。
                 let manager = manager.clone();
                 let channel = msg.channel.clone();
                 let chat_id = msg.chat_id.clone();
+                let expected_row = msg.expected_record_id();
+                let command_msg = msg.clone();
                 tokio::spawn(async move {
-                    let response = manager.handle_compact(&channel, &chat_id).await;
+                    if let Some(expected) = expected_row {
+                        // 库核验放阻塞池（不占 worker 线程等连接）；失配/缺行/
+                        // 读失败一律 fail-closed——【只】发带原 client_ref 的终止
+                        // 回执（isBulkReject 口径结算忙碌），不再补发无关联的
+                        // 命令回复（迟到的普通回复会被桌面误当当前提交收尾）。
+                        let session = manager.session.clone();
+                        let ch = channel.clone();
+                        let id = chat_id.clone();
+                        let row =
+                            tokio::task::spawn_blocking(move || session.session_row_id(&ch, &id))
+                                .await;
+                        let stale = match row {
+                            Ok(Ok(Some(actual))) => actual != expected,
+                            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => true,
+                        };
+                        if stale {
+                            manager.reject_deleted_detached(&command_msg);
+                            return;
+                        }
+                    }
+                    let response = manager
+                        .handle_compact(&channel, &chat_id, expected_row)
+                        .await;
+                    // 回复带原提交的 client_ref：迟到的压缩回复（含失配中止）
+                    // 不会误结算换代后新提交的忙碌态。
                     manager
-                        .send_command_reply(&channel, &chat_id, response)
+                        .send_command_reply_ref(
+                            &channel,
+                            &chat_id,
+                            response,
+                            command_msg.client_ref(),
+                        )
                         .await;
                 });
                 return DispatchOutcome::Handled;
             }
             RuntimeCommand::Rewind => {
-                manager
+                // 回复带原提交的 client_ref（同 /clear 口径）。
+                let response = manager
                     .handle_rewind(&msg.channel, &msg.chat_id, &msg.content)
-                    .await
+                    .await;
+                manager
+                    .send_command_reply_ref(&msg.channel, &msg.chat_id, response, msg.client_ref())
+                    .await;
+                return DispatchOutcome::Handled;
             }
             RuntimeCommand::Fork => {
                 // fork 只读源会话 + 新建会话（不动源历史），运行中的 turn 不受影响；
@@ -157,23 +214,41 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
                 let channel = msg.channel.clone();
                 let chat_id = msg.chat_id.clone();
                 let content = msg.content.clone();
+                let command_msg = msg.clone();
                 tokio::spawn(async move {
                     let response = manager.handle_fork(&channel, &chat_id, &content).await;
+                    // 回复带原提交的 client_ref（异步完成的终态同样归属提交）。
                     manager
-                        .send_command_reply(&channel, &chat_id, response)
+                        .send_command_reply_ref(
+                            &channel,
+                            &chat_id,
+                            response,
+                            command_msg.client_ref(),
+                        )
                         .await;
                 });
                 return DispatchOutcome::Handled;
             }
             RuntimeCommand::Goal => {
                 match manager
-                    .handle_goal(&msg.channel, &msg.chat_id, &msg.content)
+                    .handle_goal(
+                        &msg.channel,
+                        &msg.chat_id,
+                        &msg.content,
+                        msg.expected_record_id(),
+                    )
                     .await
                 {
                     // 查询 / 清除 / 超长 / 写库失败：只回执，不进入 turn。
                     GoalCommandOutcome::Reply(text) => {
+                        // 回复带原提交的 client_ref（同 compact 口径）。
                         manager
-                            .send_command_reply(&msg.channel, &msg.chat_id, text)
+                            .send_command_reply_ref(
+                                &msg.channel,
+                                &msg.chat_id,
+                                text,
+                                msg.client_ref(),
+                            )
                             .await;
                         return DispatchOutcome::Handled;
                     }
@@ -207,10 +282,16 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
                 let channel = msg.channel.clone();
                 let chat_id = msg.chat_id.clone();
                 let content = msg.content.clone();
+                let command_msg = msg.clone();
                 tokio::spawn(async move {
                     let response = manager.handle_export(&channel, &chat_id, &content).await;
                     manager
-                        .send_command_reply(&channel, &chat_id, response)
+                        .send_command_reply_ref(
+                            &channel,
+                            &chat_id,
+                            response,
+                            command_msg.client_ref(),
+                        )
                         .await;
                 });
                 return DispatchOutcome::Handled;
@@ -221,17 +302,24 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
                 let channel = msg.channel.clone();
                 let chat_id = msg.chat_id.clone();
                 let content = msg.content.clone();
+                let command_msg = msg.clone();
                 tokio::spawn(async move {
                     let response = manager.handle_sync(&content).await;
                     manager
-                        .send_command_reply(&channel, &chat_id, response)
+                        .send_command_reply_ref(
+                            &channel,
+                            &chat_id,
+                            response,
+                            command_msg.client_ref(),
+                        )
                         .await;
                 });
                 return DispatchOutcome::Handled;
             }
         };
+        // 兜底出口（Rewind 之外的未来命令）同样带原提交关联。
         manager
-            .send_command_reply(&msg.channel, &msg.chat_id, response)
+            .send_command_reply_ref(&msg.channel, &msg.chat_id, response, msg.client_ref())
             .await;
         return DispatchOutcome::Handled;
     }
@@ -264,11 +352,12 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
             trimmed
         );
         manager
-            .send_command_reply(
+            .send_command_reply_ref(
                 &msg.channel,
                 &msg.chat_id,
                 "权限不足：该命令会修改全局模型或搜索配置，只能在本机（cli / desktop）或已授权的管理员会话中执行。"
                     .to_string(),
+                msg.client_ref(),
             )
             .await;
         return DispatchOutcome::Handled;
@@ -281,8 +370,11 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
         msg.channel,
         msg.chat_id
     );
+    // 回复带原提交的 client_ref（r43 P1-4）：registry 的斜杠命令回复（含
+    // /search、/searchfallback、用法提示）都是该提交的终态，迟到不得误结算
+    // 新提交。
     manager
-        .send_command_reply(&msg.channel, &msg.chat_id, response)
+        .send_command_reply_ref(&msg.channel, &msg.chat_id, response, msg.client_ref())
         .await;
     DispatchOutcome::Handled
 }

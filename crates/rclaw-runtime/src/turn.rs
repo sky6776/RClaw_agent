@@ -117,7 +117,7 @@ mod history;
 mod sync;
 use gate::QuiescenceGate;
 use history::HistoryLoader;
-pub use sync::{MergeGuard, SyncControl};
+pub use sync::{CleanupGuard, MergeGuard, SyncControl};
 
 pub(crate) use effect::{
     shell_command_attempts_media_publisher, shell_command_runs_media_publisher,
@@ -886,10 +886,15 @@ enum Spawned {
     /// 消息有了去处：启动了新 turn，或交给了同 key 的活动 turn（含队列满被丢弃的情况）。
     Yes,
     /// 静默门被生命周期操作持有，现在无法启动：稍后重投（见 [`TurnManager::park`]）。
-    GateHeld,
+    /// 携带【挡停时刻】的未绑定门代（r60 P1-3）——park 入队沿用同一代次，
+    /// 挡停与入队之间的门代推进不会把旧输入标成新代。
+    GateHeld(u64),
     /// 多端同步正在往这个会话合入消息，会改历史的 turn 现在不能开始：稍后重投
-    /// （见 [`TurnManager::park`]）。
-    Merging,
+    /// （见 [`TurnManager::park`]）。携带【挡停时刻】的未绑定门代（同上）。
+    Merging(u64),
+    /// 会话已确认删除：消息直接丢弃（不投递、不重投）。见
+    /// [`TurnManager::forget_session`] / [`TurnManager::revive_session`]。
+    Discarded,
 }
 
 /// `/compact` 登记进 active map 时使用的 `cron_job_id`（见 [`TurnManager::compact_active_key`]）。
@@ -1116,6 +1121,23 @@ pub trait TurnObserver: Send + Sync {
     }
 }
 
+/// 会话确认删除后丢弃消息时的终止回执文案：与批量清空的拒绝回执同前缀，
+/// 前端按 isBulkReject 结算终态（记录失败序号、解除忙碌）。
+const DELETED_REJECT_TEXT: &str = "⏳ 系统正在执行清理 / 维护操作，这条消息没能投递，请稍后重试。";
+
+/// 删除丢弃回执的在途任务计数与上限（出站积压时不无限生成等待发送的任务）。
+static DELETED_REJECT_INFLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+const DELETED_REJECT_INFLIGHT_MAX: usize = 64;
+
+/// 占用回执名额的守卫：任务被取消 / panic 时 Drop 归还名额。
+struct RejectSlotGuard;
+impl Drop for RejectSlotGuard {
+    fn drop(&mut self) {
+        DELETED_REJECT_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub struct TurnManager {
     /// `(channel, chat_id, cron_job_id) → 活动 turn`。普通消息同一会话至多一个活动 turn；
     /// 不同 Cron job 即使回复目标相同，也使用独立活动 turn。
@@ -1164,6 +1186,14 @@ pub struct TurnManager {
 
     /// 多端同步的合入登记与等它结束的消息（见 [`sync::MergeState`]）。没有同步引擎时恒为空。
     merges: Mutex<sync::MergeState>,
+    /// 批量清理的过限消息结算（每会话至多一个在途任务；见 [`sync`] 的
+    /// `settle_expired` 与 [`sync::PendingReject`]）。值 = 该会话尚未随回执发出的
+    /// 用户消息条数与最新提交标识：等待期间后续周期的过限项累加进来，由在途任务
+    /// 空闲后的同一条回执一并覆盖（回执带上最新的提交标识）。防止长时间空闲等待
+    /// 期间每个周期都堆一个重复结算任务/回执。
+    reject_inflight: Mutex<HashMap<(String, String), sync::PendingReject>>,
+    /// 超限兜底提示的在途会话（每会话至多一个；Drop 释放）。
+    overflow_hints: Mutex<HashSet<(String, String)>>,
     /// 多端同步的控制入口（每实例最多安装一次；None = 宿主没有接入多端同步）。
     sync: OnceLock<Arc<dyn SyncControl>>,
 }
@@ -1237,6 +1267,8 @@ impl TurnManager {
             gate,
             effect_ledger: Mutex::new(HashMap::new()),
             merges: Mutex::new(sync::MergeState::default()),
+            reject_inflight: Mutex::new(HashMap::new()),
+            overflow_hints: Mutex::new(HashSet::new()),
             sync: OnceLock::new(),
         }
     }
@@ -1581,18 +1613,63 @@ impl TurnManager {
         let msg = match workflow_command_expansion(&msg) {
             WorkflowExpansion::NotWorkflow => msg,
             WorkflowExpansion::Usage => {
-                let _ = self
-                    .outbound_tx
-                    .send(BusMessage::new(
-                        msg.channel.clone(),
-                        msg.chat_id.clone(),
-                        "用法：/workflow <请求>  —— 设计并运行一个动态工作流。",
-                    ))
-                    .await;
+                // 用法提示也是该提交的终态（r43 P1-4）：走命令回复出口带上原
+                // 提交的 client_ref（迟到不误结算新提交），会话忙碌时按
+                // intermediate 投递（不提前解除忙碌态）。
+                self.send_command_reply_ref(
+                    &msg.channel,
+                    &msg.chat_id,
+                    "用法：/workflow <请求>  —— 设计并运行一个动态工作流。".to_string(),
+                    msg.client_ref(),
+                )
+                .await;
                 return;
             }
             WorkflowExpansion::Expanded(model) => msg.expand_model_content(model),
         };
+
+        // 会话已确认删除（行域标记）：先于 dispatch 丢弃——按键级副作用
+        // （/goal 等）也不得越权。绑定换代后新行的消息不受该标记影响。
+        let prekey = TurnKey::from_msg(&msg);
+        // 【/cancel 豁免】：停止是控制语义（停止命令处理缺行会话、墓碑键上
+        // 的新 turn），不得被删除状态拦截——否则绑定新行的 turn 能启动却
+        // 无法停止。dispatch 的 Cancel 分支有同样的例外。
+        if msg.content.trim() != "/cancel"
+            && self.deleted_blocks(&prekey.channel, &prekey.chat_id, msg.expected_record_id())
+        {
+            self.reject_deleted_detached(&msg);
+            return;
+        }
+        // 行身份（桌面发送携带 expected_record_id）在【任何会话级副作用之前】
+        // 对库复核：记录已删除 / 同键换行（导入、恢复、同步建行）都会让身份失配
+        // ——失配即终止回执后丢弃，`/goal` 等按键副作用与插队写入不得越权。
+        // 读库放 blocking 线程（串行路由不持运行时锁等待连接）；失败按
+        // fail-closed 处理（身份无法验证就不放行，回执让用户可重发）。
+        let expected = msg.expected_record_id();
+        if let Some(expected) = expected {
+            let session = self.session.clone();
+            let channel = msg.channel.clone();
+            let chat_id = msg.chat_id.clone();
+            let row =
+                tokio::task::spawn_blocking(move || session.session_row_id(&channel, &chat_id))
+                    .await;
+            match row {
+                Ok(Ok(Some(actual))) if actual != expected => {
+                    self.reject_deleted_detached(&msg);
+                    return;
+                }
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                    tracing::warn!(
+                        "路由前行主键复核失败/缺行，按失配丢弃 ({}:{})",
+                        msg.channel,
+                        msg.chat_id
+                    );
+                    self.reject_deleted_detached(&msg);
+                    return;
+                }
+                Ok(Ok(Some(_))) => {}
+            }
+        }
 
         // `/goal <目标>` 设定成功后由 `dispatch` 返回 [`commands::DispatchOutcome::StartTurn`]：
         // 命令的副作用（写 kv + 回执）已完成，但这条消息本身要作为 turn 输入继续路由，
@@ -1600,21 +1677,43 @@ impl TurnManager {
         let msg = match commands::dispatch(self, &msg).await {
             commands::DispatchOutcome::NotHandled => msg,
             commands::DispatchOutcome::Handled => return,
-            commands::DispatchOutcome::StartTurn(msg) => *msg,
+            commands::DispatchOutcome::StartTurn(mut msg) => {
+                // 展开出的 turn 输入可能丢失附带身份：把核验过的行主键补回去，
+                // 让 spawn_turn 的锁内二次核验仍然有效。
+                if msg.expected_record_id().is_none() {
+                    if let Some(expected) = expected {
+                        *msg = msg.with_expected_record_id(expected);
+                    }
+                }
+                *msg
+            }
         };
 
         let key = TurnKey::from_msg(&msg);
 
+        // 会话已确认删除（行域标记按绑定行判定）：终止回执（结算已接受的发送）
+        // 后丢弃——排在停放项后面的静默丢弃同样会让忙碌悬挂。
+        // 【/cancel 同前检豁免】。
+        if msg.content.trim() != "/cancel"
+            && self.deleted_blocks(&key.channel, &key.chat_id, msg.expected_record_id())
+        {
+            self.reject_deleted_detached(&msg);
+            return;
+        }
         // 这个会话有消息启动不了 turn、还在等重投：后到的排在它们后面，不能抢先。
         if self.queue_behind_parked(&msg) {
             return;
         }
         match self.offer(&key, &msg) {
             Spawned::Yes => {}
+            // 会话已确认删除 / 行身份失配：终止回执（结算已接受的发送）后丢弃。
+            Spawned::Discarded => self.reject_deleted_detached(&msg),
             // 合入是毫秒级的，拿着静默门的操作（多端同步装技能、分叉、技能整理）多半也
             // 很短：不当场回「请稍后重试」、也不把定时任务的消息丢掉，交给重投任务稍后
             // 再试，不占路由循环。等过上限还启动不了才回复忙（见 `park`）。
-            Spawned::Merging | Spawned::GateHeld => self.park(msg),
+            Spawned::Merging(gate_generation) | Spawned::GateHeld(gate_generation) => {
+                self.park(msg, gate_generation)
+            }
         }
     }
 
@@ -1633,6 +1732,24 @@ impl TurnManager {
         // 避免把消息投给已结束的 turn 或在 spawn_turn 的双重检查里丢失。
         loop {
             if let Some(tx) = self.active_event_tx(key) {
+                // 行身份核验（插队【接受】边界）：绑定旧行的消息不得插入同键
+                // 换代后的新 turn——先按行域标记内存判定，再对【实际行】核读
+                // （连续换代 R1→R2→R3 的旧墓碑会被覆盖，内存判定拦不住；阻塞
+                // 读为 P2-2 记录在案的有意取舍）。
+                if self.deleted_blocks(&key.channel, &key.chat_id, msg.expected_record_id()) {
+                    return Spawned::Discarded;
+                }
+                if let Some(expected) = msg.expected_record_id() {
+                    match self.session.session_row_id(&key.channel, &key.chat_id) {
+                        Ok(Some(actual)) if actual != expected => {
+                            return Spawned::Discarded;
+                        }
+                        Ok(None) | Err(_) => {
+                            return Spawned::Discarded;
+                        }
+                        Ok(Some(_)) => {}
+                    }
+                }
                 // 用 clone 投递：通道关闭时 msg 仍完整，可在清理 stale 条目后继续使用。
                 match tx.try_send(Interjection::AppendMessage(msg.clone())) {
                     Ok(()) => return Spawned::Yes,
@@ -1663,39 +1780,6 @@ impl TurnManager {
                 // 2) 无活动 turn → 启动新 turn 任务。
                 return self.spawn_turn(msg.clone());
             };
-        }
-    }
-
-    /// 消息等过了上限还是启动不了 turn——静默门一直被生命周期操作持有，或者多端同步的
-    /// 合入一直没结束：回送短暂提示（非用户来源的丢弃）。
-    async fn reject_busy(&self, msg: BusMessage) {
-        if msg.source() == MessageSource::User {
-            let _ = self
-                .outbound_tx
-                .send(BusMessage::new(
-                    msg.channel,
-                    msg.chat_id,
-                    "⏳ 系统正在执行清理 / 维护操作，请稍后重试。",
-                ))
-                .await;
-        } else {
-            tracing::warn!(
-                "等过上限仍启动不了 turn（静默门被生命周期操作持有，或同步合入没结束），\
-                 非用户来源的消息被丢弃 ({}:{})",
-                msg.channel,
-                msg.chat_id
-            );
-            // 被丢弃的交接消息：按失败通知等待方，而不是挂到超时。
-            if let Some(router) = &self.bot_router {
-                router.notify(
-                    &msg.channel,
-                    &msg.chat_id,
-                    msg.handoff_id(),
-                    crate::bots::HandoffOutcome::Failed(
-                        "系统正在执行清理 / 维护操作，交接未投递".into(),
-                    ),
-                );
-            }
         }
     }
 
@@ -1765,16 +1849,37 @@ impl TurnManager {
     /// 普通消息仍按自己的键开新 turn：落库前再查一次本会话有无【其它】活动 turn，有则放弃
     /// （历史未改动）。残余窗口（复查与 append 之间）由 store 的锚点校验兜底：即便 boundary
     /// 落在 turn 之后，也只是该 turn 的内存视图比库里长，不会损坏历史。
-    async fn handle_compact(&self, channel: &str, chat_id: &str) -> String {
+    async fn handle_compact(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_row: Option<i64>,
+    ) -> String {
         if !self.gate.try_begin_turn() {
             return "⏳ 系统正在执行清理 / 维护操作，/compact 已中止，请稍后重试。".to_string();
+        }
+        // 行主键在【取底本之前】对库核验（快照与水位是后续全部副作用的底本，
+        // 底本必须来自预期行）：失配 / 缺行 / 读失败一律中止并给用户可见回执
+        // （终态回执已由 worker 的失配分支结算，这里不再叠加）。
+        if let Some(expected) = expected_row {
+            match self.session.session_row_id(channel, chat_id) {
+                Ok(Some(actual)) if actual != expected => {
+                    self.gate.end_turn();
+                    return "会话记录已变化，压缩未执行。".to_string();
+                }
+                Ok(None) | Err(_) => {
+                    self.gate.end_turn();
+                    return "会话记录已变化，压缩未执行。".to_string();
+                }
+                Ok(Some(_)) => {}
+            }
         }
         let own_key = Self::compact_active_key(channel, chat_id);
         let cancel = CancellationToken::new();
         let (event_tx, event_rx) = mpsc::channel(1);
         {
             let mut active = self.active.lock().expect("active map 锁未被毒化");
-            if self.merge_registered(channel, chat_id) {
+            if self.merge_registered(channel, chat_id).0 {
                 self.gate.end_turn();
                 return "⏳ 该会话正在合入同步消息，/compact 已中止，请稍后重试。".to_string();
             }
@@ -1825,14 +1930,23 @@ impl TurnManager {
             .unwrap_or_else(|| self.provider.clone());
         // 摘要计划的底本与落库守卫的水位来自**同一读快照**：摘要期间任何新行写入
         // （用户新消息 / 别的进程 / 同步合并）都会让落库放弃，而不是拿过期计划覆盖新状态。
-        let (full, plan_watermark) = match self.session.load_active_with_watermark(channel, chat_id)
-        {
-            Ok((history, Some(watermark))) => (fold_compaction_view(history), watermark),
-            Ok((_, None)) => {
-                return "会话不存在（或已被删除），无法压缩。".to_string();
-            }
-            Err(e) => return format!("读取会话历史失败：{e}"),
-        };
+        // 底本读取【带行核验】（r43 P1-3）：入口核验与本读取之间可能发生
+        // 「删除 + 同键导入」，底本必须仍来自预期行——行主键与底本在同一读
+        // 快照里核对，失配 / 缺行 / 读失败一律中止，不拿重建行的内容当底本。
+        let (full, plan_watermark) =
+            match self
+                .session
+                .load_active_with_watermark_checked(channel, chat_id, expected_row)
+            {
+                Ok((history, Some(watermark), true)) => (fold_compaction_view(history), watermark),
+                Ok((_, _, false)) => {
+                    return "会话记录已变化，压缩未执行。".to_string();
+                }
+                Ok((_, None, true)) => {
+                    return "会话不存在（或已被删除），无法压缩。".to_string();
+                }
+                Err(e) => return format!("读取会话历史失败：{e}"),
+            };
         // 手动压缩是用户明确的「立刻腾出上下文」：尾窗按最小保留条数
         // （`compression_tail_min_floor`，默认 8）保留，而不是自动压缩的
         // `compression_keep_recent`（默认 80）。否则压完仍是最近 80 条原文，环形用量
@@ -2170,8 +2284,20 @@ impl TurnManager {
     ///
     /// 例外：`/goal <文本>` 设定成功走 [`Self::send_goal_receipt`]——回执后必然尝试一次
     /// turn，空闲会话用本方法会把忙碌态提前解除，必须强制 intermediate。
-    async fn send_command_reply(&self, channel: &str, chat_id: &str, response: String) {
+    ///
+    /// `client_ref` 为提交关联标识：命令的终态 / 失败回复归属到触发它的那次提交
+    /// （桌面按 client_ref 结算，迟到的回复不再误结算当前提交）。
+    async fn send_command_reply_ref(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        response: String,
+        client_ref: Option<&str>,
+    ) {
         let mut reply = BusMessage::new(channel.to_string(), chat_id.to_string(), response);
+        if let Some(client_ref) = client_ref {
+            reply = reply.with_client_ref(client_ref.to_string());
+        }
         if self.turn_pending_delivery(channel, chat_id) {
             reply = reply.with_intermediate();
         }
@@ -2311,7 +2437,27 @@ impl TurnManager {
     ///
     /// 返回 [`GoalCommandOutcome::Set`] 时目标已落库，调用方必须把同一条消息展开为
     /// 模型指令继续交给 turn 路由（`/goal <文本>` 设定后立即开工，不需要用户补发）。
-    async fn handle_goal(&self, channel: &str, chat_id: &str, content: &str) -> GoalCommandOutcome {
+    async fn handle_goal(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        content: &str,
+        expected_row: Option<i64>,
+    ) -> GoalCommandOutcome {
+        // 按键写入（目标 KV）前对行主键核验：route 预检与本写入之间可能发生
+        // 「删除 + 同键导入」，预检结果不构成授权；失配/缺行/读失败 → 拒绝回复
+        // （不写 KV）。
+        if let Some(expected) = expected_row {
+            match self.session.session_row_id(channel, chat_id) {
+                Ok(Some(actual)) if actual != expected => {
+                    return GoalCommandOutcome::Reply("会话记录已变化，目标未写入。".to_string());
+                }
+                Ok(None) | Err(_) => {
+                    return GoalCommandOutcome::Reply("会话记录已变化，目标未写入。".to_string());
+                }
+                Ok(Some(_)) => {}
+            }
+        }
         let journal = self.session.journal();
         let key = Self::goal_key(channel, chat_id);
         match parse_goal_command(content) {
@@ -2328,8 +2474,28 @@ impl TurnManager {
                 _ => "当前会话未设定目标。用法：/goal <目标文本> 设定；/goal 查看现状；/goal clear 收尾。".to_string(),
             }),
             GoalCommand::Clear => {
+                // 行主键守卫删除（r43 P1-3）：会话行核验与 KV 删除在同一写事务
+                // 里——入口核验与提交之间的「删除 + 同键导入」会让删除被拒，
+                // 旧命令不会清掉重建行的目标。无行绑定的提交退回无条件删除；
+                // 存储错误沿用原语义（忽略，幂等回执）。
+                let deleted = match expected_row {
+                    Some(expected) => {
+                        // 存储错误沿用原语义（按已删处理，幂等回执）。
+                        self.session
+                            .kv_delete_goal_guarded(channel, chat_id, expected, &key)
+                            .unwrap_or(true)
+                    }
+                    None => {
+                        let _ = journal.kv_delete(&key);
+                        true
+                    }
+                };
+                if !deleted {
+                    return GoalCommandOutcome::Reply(
+                        "会话记录已变化，目标未清除。".to_string(),
+                    );
+                }
                 // 未设定时也按成功回执（幂等，不制造错误噪音）。
-                let _ = journal.kv_delete(&key);
                 GoalCommandOutcome::Reply("✅ 会话目标已清除。".to_string())
             }
             GoalCommand::Set(objective) => {
@@ -2344,8 +2510,17 @@ impl TurnManager {
                     "objective": objective,
                     "created_at": chrono::Utc::now().timestamp_millis(),
                 });
-                match journal.kv_set(&key, &payload) {
-                    Ok(()) => GoalCommandOutcome::Set {
+                // 行主键守卫写入（r43 P1-3）：会话行核验与 KV 写入在同一写事务
+                // 里——入口核验、解析命令与构造写入值之间的「删除 + 同键导入」
+                // 会让写入被拒，旧命令不会落到重建行的目标位上。无行绑定的提交
+                // 退回无条件写入。
+                let written = if let Some(expected) = expected_row {
+                    self.session.kv_set_goal_guarded(channel, chat_id, expected, &key, &payload)
+                } else {
+                    journal.kv_set(&key, &payload).map(|_| true)
+                };
+                match written {
+                    Ok(true) => GoalCommandOutcome::Set {
                         receipt: format!(
                             "🎯 会话目标已设定：{objective}\n\n此后本会话每次回复都会收到该目标提醒，\
                              在目标达成前请持续朝它工作并按证据核对；每次成功收尾系统会用一次小审计\
@@ -2353,6 +2528,11 @@ impl TurnManager {
                         ),
                         objective: objective.to_string(),
                     },
+                    Ok(false) => {
+                        GoalCommandOutcome::Reply(
+                            "会话记录已变化，目标未写入。".to_string(),
+                        )
+                    }
                     Err(error) => {
                         GoalCommandOutcome::Reply(format!("⚠️ 目标写入失败: {error}"))
                     }
@@ -2887,7 +3067,30 @@ impl TurnManager {
     /// 「永久删除」指的是逻辑层面：删除事务一提交，任何连接都读不到旧数据。物理残留
     /// （WAL 文件里被覆盖前的旧页）由 store 的 `VACUUM` + TRUNCATE checkpoint 尽力清掉，
     /// 它们失败只影响磁盘痕迹，不改变「已清空」的结论（见 `SessionStore::clear_all_sessions`）。
-    async fn handle_clear(&self, content: &str) -> String {
+    /// 结算点最终枚举（r51 P1-1/P1-2）：对【仍存活】的 (键, 行) 做【墓碑
+    /// 修正】——清除自指 / 行未知墓碑、保留指向已删旧行的墓碑（拦绑定
+    /// 旧行）。清空成功与失败两路共用；调用点持静默门、占位守卫未释放。
+    ///
+    /// 门的打开交给显式新身份入口（导入 / 回收站恢复 / Bot 重开 / 与智能体
+    /// 对话的 revive）——这些入口的 revive 失败（清理占位中）会给用户可见
+    /// 提示；门保持关闭期间，停放的旧无绑定消息由既有重投任务按删除准入
+    /// 拒绝并给终止回执（与 parked 的拒绝口径一致）。
+    ///
+    /// 固有边界（无绑定通道无入站身份凭据，另行立项）：显式 revive 开门
+    /// 时点之前已入站、尚未路由的无绑定旧消息，会在门开后被投递到同键
+    /// 换代行——这是无凭据通道无法在运行时单侧闭合的窗口。
+    async fn settle_live_rows_at_clear_end(self: &Arc<Self>) {
+        let session = self.session.clone();
+        let rows = tokio::task::spawn_blocking(move || session.list_sessions(None)).await;
+        let Ok(Ok(summaries)) = rows else {
+            return; // 枚举失败：保持既有登记（防重建优先）。
+        };
+        for s in summaries {
+            self.settle_live_row_tombstone(&s.channel, &s.chat_id, s.row_id);
+        }
+    }
+
+    async fn handle_clear(self: &Arc<Self>, content: &str) -> String {
         // 这台设备在同步空间里时，清空必须说明范围（docs/multi-device-sync.md §7.5）：只清
         // 本机并退出同步空间，还是连同其他设备一起清。没接入同步、没加入过空间时行为不变。
         // 「在不在」可能要读一次磁盘上的配对状态：放到阻塞线程上问。问不出来就不清——
@@ -2960,21 +3163,204 @@ impl TurnManager {
                 );
             }
         }
-        // 同步侧先做（退出同步空间，或把会话删除传给其他设备）：它失败就什么都不清。
-        // 记忆的删除在这里只留副本、登记清理意图（不可发布），等本地清空成功后才提交。
-        let (mut sync_note, memory_clear) = match (&control, scope) {
-            (Some(control), Some(scope)) => {
-                match self.prepare_clear(control.clone(), scope).await {
-                    Ok(result) => result,
-                    Err(reply) => return reply,
-                }
-            }
-            _ => (String::new(), None),
-        };
+        // 登记先于【一切删除动作】（含 /clear all 的同步侧预删 prepare_clear）：
+        // 预删会把已发布行物理删掉，之后 list_sessions 就取不到它们了。
         let session = self.session.clone();
         let layout = self.layout.clone();
         let all_scope = matches!(scope, Some(sync::ClearScope::All));
         let slash = self.slash.clone();
+        // 结算条目：(channel, chat_id, 预删纪元, 登记前快照)。【预删纪元】=
+        // 该登记发生在同步预删之前——登记的行就是随后被预删物理删除的行；
+        // 本地失败 / 中止结算时，这类条目在已删键上保留；预删后导入的换代
+        // 行（纪元=false）仍存活，按快照恢复（r47 P1-2：按「键」跳过会把
+        // 存活的换代行当成已删封禁）。
+        let mut cleared_marks: Vec<(String, String, bool, sync::MarkSnapshot)> =
+            Vec::new();
+        // 清理占位守卫（r45 P1-2）：登记键在清空进行期间 revive 不开门；
+        // 活到 handle_clear 结束（Drop 只计数注销 cleanups，不占门）。
+        let mut clear_cleanup_guards: Vec<sync::ClearCleanupGuard> = Vec::new();
+        // 行域登记（持静默门，【先于一切删除动作】——含 /clear all 的同步侧
+        // 预删）：把每个 (会话键, 行主键) 记为已删并关闭未绑定首发门。晚登记
+        // 已删并关闭未绑定首发门——门释放后残留的停放/重投消息不会再重建任何
+        // 已清会话。删除失败时标记随恢复路径解除（sessionRevive / 列表重现。
+        // 列表重现走 refreshChats 的换代 → bump → revive 链路）。
+        {
+            let rows = tokio::task::spawn_blocking({
+                let session = session.clone();
+                move || session.list_sessions(None)
+            })
+            .await;
+            match rows {
+                Ok(Ok(summaries)) => {
+                    for s in summaries {
+                        // mark 原子返回【登记后的完整状态】（行值, 门, 新版本）：
+                        // 整体保存，不与更早的快照拼接（r42 报告的 P1-4）。
+                        // mark 与占位单锁合成（r47 P1-3）：占位在 mark 的同一
+                        // 持锁内生效，revive 无锁间窗口。
+                        let (marked, guard) = self.mark_session_deleted_with_cleanup(
+                            &s.channel,
+                            &s.chat_id,
+                            Some(s.row_id),
+                            true,
+                        );
+                        clear_cleanup_guards.push(guard);
+                        cleared_marks.push((s.channel, s.chat_id, true, marked));
+                    }
+                }
+                Ok(Err(e)) => {
+                    // 枚举失败 = 无法拿到全部 (键, 行) 清单：【中止全清】——
+                    // 继续删除会让未登记行脱离准入保护（导入并发建行也不参加
+                    // 静默门）。先撤销本轮已登记的键（按快照精确恢复）。
+                    for (channel, chat_id, _era, prior) in &cleared_marks {
+                        // 首次枚举失败发生在任何预删之前：全部按快照恢复。
+                        self.restore_deleted_mark(channel, chat_id, *prior);
+                    }
+                    return format!(
+                        "⚠️ 清空前的会话清单读取失败，/clear 已中止：{e}\n\n请重试：{retry}"
+                    );
+                }
+                Err(e) => {
+                    for (channel, chat_id, _era, prior) in &cleared_marks {
+                        // 首次枚举失败发生在任何预删之前：全部按快照恢复。
+                        self.restore_deleted_mark(channel, chat_id, *prior);
+                    }
+                    return format!("⚠️ 清空任务执行异常，/clear 已中止: {e}\n\n请重试：{retry}");
+                }
+            }
+        }
+        // 同步侧先做（退出同步空间，或把会话删除传给其他设备）：它失败就什么都不清。
+        // 记忆的删除在这里只留副本、登记清理意图（不可发布），等本地清空成功后才提交。
+        // 【失败也要结算登记】：prepare_clear(All) 已经物理删除了部分已发布行——
+        // 直接 return 会让本轮预登记（假墓碑 + 关门）封禁仍然存活的行。预删成功
+        // 的部分按「已删」保留登记；未删的行按登记前快照恢复。
+        let (mut sync_note, memory_clear, sync_deleted_keys) = match (&control, scope) {
+            (Some(control), Some(scope)) => {
+                match self.prepare_clear(control.clone(), scope).await {
+                    Ok(result) => result,
+                    Err(clear_error) => {
+                        // 结算口径与同步侧实际提交对齐（r43 P1-1）：任务异常
+                        // 时无法确证删行进度，保守保留全部登记（防重建优先）；
+                        // 其余情形按错误携带的已删键结算——已删键保留登记
+                        // （物理删除生效、无回退），未删键按登记前快照恢复。
+                        // 已删键中不在首次登记里的（枚举之间建行后被预删，
+                        // r49 P1-1）：补登记——引擎错误携带【被删行主键】，写
+                        // Some(被删行)（不用行未知：绑定其它行不受拦，r51 实测
+                        // 回归）。防重建不依赖枚举覆盖面。
+                        for (c, id, row) in &clear_error.deleted_keys {
+                            if cleared_marks
+                                .iter()
+                                .any(|(ch, id2, _, _)| ch == c && id2 == id)
+                            {
+                                continue;
+                            }
+                            let (_, guard) =
+                                self.mark_session_deleted_with_cleanup(c, id, *row, true);
+                            clear_cleanup_guards.push(guard);
+                        }
+                        for (channel, chat_id, era, prior) in &cleared_marks {
+                            if clear_error.progress_unknown {
+                                continue; // 保守：全部保留。
+                            }
+                            let key_deleted = clear_error
+                                .deleted_keys
+                                .iter()
+                                .any(|(c, id, _)| c == channel && id == chat_id);
+                            if *era && key_deleted {
+                                // 预删纪元：该行物理删除已提交，登记保留。
+                                continue;
+                            }
+                            // 存活换代行的门由显式新身份入口打开（r53 P1-2
+                            // /P1-5：结算点自动开门会放行旧无绑定消息）；
+                            // 结算点枚举随后修正墓碑。
+                            self.restore_deleted_mark(channel, chat_id, *prior);
+                        }
+                        // 结算点最终枚举（r51 P1-1/P1-2）：仍存活的行统一
+                        // 存活行结算（清自指/未知墓碑、开门、停放的无绑定
+                        // 旧消息按源拒绝）。
+                        self.settle_live_rows_at_clear_end().await;
+                        return clear_error.message;
+                    }
+                }
+            }
+            _ => (String::new(), None, Vec::new()),
+        };
+        // 同步预删的键统一补登记（r51 P1-1）：预删删除的是「预删时刻该键的
+        // 现行行」——它可能不在两次枚举里（枚举之间建行）、也可能与首轮登记
+        // 的行不同（登记后被换代再预删）。引擎回传【被删行主键】，登记写
+        // Some(被删行)：绑定旧行拦、绑定其它行（预删后导入的换代行）不受拦
+        // （行未知墓碑会连绑定发送一起拦，r51 实测回归）；未绑定门保持关闭；
+        // 结算中该键的登记一律保留（era=true：这批行确实被预删物理删除）。
+        // 补登记前已入站的绑定消息由 route 实际行核读 / 桌面 presend 快照对
+        // 拒绝（行已不在库中）。
+        for (channel, chat_id, row) in &sync_deleted_keys {
+            let (marked, guard) =
+                self.mark_session_deleted_with_cleanup(channel, chat_id, *row, true);
+            clear_cleanup_guards.push(guard);
+            cleared_marks.push((channel.clone(), chat_id.clone(), true, marked));
+        }
+        // 二次 list_sessions：枚举与预删之间由并发导入建行的键补登记（导入不
+        // 参加静默门，会脱离准入保护）。已预删的键不在列表里，不重复登记。
+        {
+            let rows2 = tokio::task::spawn_blocking({
+                let session = session.clone();
+                move || session.list_sessions(None)
+            })
+            .await;
+            match rows2 {
+                Ok(Ok(summaries2)) => {
+                    for s in summaries2 {
+                        // 行身份去重（r45 P1-1）：同键【同行】才算已登记——
+                        // 预删提交后同键导入的换代行（行主键不同）必须重新
+                        // 登记，否则 R1 的已删结果替代 R2 的登记，R2 被整表
+                        // 删除后首发门保持开放，无绑定输入可按键重建。同键
+                        // 同行（本轮未见预删的正常存活行）不重复登记，避免
+                        // 无谓推进版本。
+                        // 行感知原子登记（r47 P1-1）：比对【活登记】的行值——
+                        // 同键同行已登记 → None（不推进版本）；换代行重新登记。
+                        // mark 与占位单锁合成（r47 P1-3）。原子返回值整体保存
+                        // （r43 P1-2），纪元=false（预删之后的登记）。
+                        if let Some((marked, guard)) =
+                            self.mark_session_deleted_row_aware_with_cleanup(
+                                &s.channel, &s.chat_id, s.row_id, true,
+                            )
+                        {
+                            clear_cleanup_guards.push(guard);
+                            cleared_marks.push((s.channel, s.chat_id, false, marked));
+                        }
+                    }
+                }
+                _ => {
+                    // 二次复核失败 = 无法确证枚举与预删之间导入建行的清单：
+                    // 【中止全清】——继续会让未登记的新行被整表删除。结算口径
+                    // 与本地失败一致：同步预删已提交的键保留登记，其余恢复。
+                    // 残余窗口：二次清单返回之后、整表删除提交之前导入的行仍
+                    // 可被删而不登记（闭合需要 store 级事务内核枚举，与 compact/
+                    // goal 的口径同属文档化取舍）。
+                    for (channel, chat_id, era, prior) in &cleared_marks {
+                        let key_deleted = sync_deleted_keys
+                            .iter()
+                            .any(|(c, id, _)| c == channel && id == chat_id);
+                        if *era && key_deleted {
+                            continue; // 预删纪元 + 已预删：登记保留。
+                        }
+                        // 存活换代行的门由显式新身份入口打开（r53 P1-2/P1-5）；
+                        // 结算点枚举随后修正墓碑。
+                        self.restore_deleted_mark(channel, chat_id, *prior);
+                    }
+                    // 结算点最终枚举（r51 P1-1/P1-2）：中止后仍存活的行统一
+                    // 存活行结算。
+                    self.settle_live_rows_at_clear_end().await;
+                    let propagated = if all_scope {
+                        "已提交的会话删除仍会同步给其他设备、没有回退。"
+                    } else {
+                        ""
+                    };
+                    return format!(
+                        "⚠️ 清空前复核会话清单失败，/clear 已中止。{propagated}\n\n请重试：{retry}"
+                    );
+                }
+            }
+        }
         // 全清主事务提交、缓存失效与 epoch 推进必须和模型 setter 串行：否则
         // 主事务与补删之间的一次提交会写回刚清掉的 KV。VACUUM/记忆清理都在
         // 同一阻塞任务内，持锁到它们结束，避免留下竞态窗口。
@@ -3032,6 +3418,24 @@ impl TurnManager {
         if sessions_cleared {
             self.history.reset_runtime_state();
             self.ledger_clear_all();
+        } else {
+            // 删除事务没有提交（安全闸 / 统计失败等）：同步预删已提交的键
+            // 【保留登记】（物理删除确实生效），其余键按登记前快照恢复——
+            // 整键恢复会把已删行的防重建登记一起擦掉。
+            for (channel, chat_id, era, prior) in &cleared_marks {
+                let key_deleted = sync_deleted_keys
+                    .iter()
+                    .any(|(c, id, _)| c == channel && id == chat_id);
+                if *era && key_deleted {
+                    continue; // 预删纪元 + 已预删：登记保留。
+                }
+                // 存活换代行的门由显式新身份入口打开（r53 P1-2/P1-5）；
+                // 结算点枚举随后修正墓碑。
+                self.restore_deleted_mark(channel, chat_id, *prior);
+            }
+            // 结算点最终枚举（r51 P1-1/P1-2）：主事务未提交，仍存活的行统一
+            // 存活行结算。
+            self.settle_live_rows_at_clear_end().await;
         }
         // 本地清空成功之后才把记忆的删除登记为可发送；失败时不登记（重试时再走一遍）。
         // 登记时带上这次清理的操作标识：对不上（期间重新登记或撤销过）就不发布。
@@ -3062,6 +3466,10 @@ impl TurnManager {
                 }
             }
         }
+        // 结算点最终枚举（r51 P1-1/P1-2）：对仍存活的 (键, 行) 做存活行结算
+        // ——成功路覆盖「主事务提交与守卫释放之间导入」的行（清库成功但记忆
+        // 清理未完成期间导入的行也在此被放开）。
+        self.settle_live_rows_at_clear_end().await;
         match cleared {
             Ok(Ok(summary)) => format!("✅ 已清空 agent 本地状态：\n\n{summary}{sync_note}"),
             Ok(Err(failure)) => {
@@ -3323,10 +3731,15 @@ impl TurnManager {
     /// 同步持锁完成 `check + spawn + insert`（spawn 本身不 await），保证 turn 任务的自移除
     /// 不会抢在我们插入前把条目删掉，避免「插入已完成 turn 的僵尸条目」的窄窗口竞争。
     /// 返回 [`Spawned::GateHeld`] 表示静默门被生命周期操作持有、现在无法启动；
-    /// [`Spawned::Merging`] 表示多端同步正在往这个会话合入消息。两种情况调用方都稍后重投。
+    /// [`Spawned::Merging`] 表示多端同步正在往这个会话合入消息。两种情况调用方都稍后重投，
+    /// 变体携带挡停时刻的未绑定门代（r60 P1-3：park 入队共用同一代次）。
     fn spawn_turn(self: &Arc<Self>, msg: BusMessage) -> Spawned {
+        // 静默门拒绝与门代快照同一有效边界（r61 P1-2）：先同锁读代再尝试
+        // 占用静默槽位，拒绝沿用读到的代——读代与拒绝之间的门代推进会让
+        // 条目带【旧代】，重投比对失配按源拒绝（保守拒）。
+        let gate_generation = self.gate_generation_at(&msg.channel, &msg.chat_id);
         if !self.gate.try_begin_turn() {
-            return Spawned::GateHeld;
+            return Spawned::GateHeld(gate_generation);
         }
         let key = TurnKey::from_msg(&msg);
 
@@ -3336,6 +3749,26 @@ impl TurnManager {
             if let Some(existing) = active.get(&key) {
                 let tx = existing.event_tx.clone();
                 drop(active);
+                // 行域核验（快速插队分支同 offer）：绑定旧行 / 未绑定门关闭的
+                // 消息不得插入可能已换代的新 turn——内存判定后再对【实际行】
+                // 核读（连续换代由实际行裁决；此时已释放 active 锁，不持锁等连接）。
+                if self.deleted_blocks(&key.channel, &key.chat_id, msg.expected_record_id()) {
+                    self.gate.end_turn();
+                    return Spawned::Discarded;
+                }
+                if let Some(expected) = msg.expected_record_id() {
+                    match self.session.session_row_id(&key.channel, &key.chat_id) {
+                        Ok(Some(actual)) if actual != expected => {
+                            self.gate.end_turn();
+                            return Spawned::Discarded;
+                        }
+                        Ok(None) | Err(_) => {
+                            self.gate.end_turn();
+                            return Spawned::Discarded;
+                        }
+                        Ok(Some(_)) => {}
+                    }
+                }
                 match tx.try_send(Interjection::AppendMessage(msg.clone())) {
                     Ok(()) => {
                         // 未真正启动新 turn：释放本次占用的槽位。
@@ -3368,13 +3801,57 @@ impl TurnManager {
 
             // 与 run_turn_inner 的 `is_cron` 分支同源：cron 轮次不加载也不持久化会话历史。
             let touches_history = !msg.is_cron_task();
+            // 行身份核验【与登记同一临界区】（r36 被采纳形态，本轮恢复）：route
+            // 预检与本核验之间，「删除 + 同键导入」可能已完整走完——内存标记
+            // 无法表达连续换代（R1→R2→R3 的旧墓碑会被新墓碑覆盖），这里的库读
+            // 按【实际行】裁决一切代次：失配 / 缺行 / 读失败一律丢弃（fail-
+            // closed）。代价是 active 锁内一次索引读（P2-2 记录在案的有意
+            // 取舍：正确性优先于路由延迟）。核验与登记同锁 → 检查-登记间隙
+            // 不可被完整穿越的清理穿过。
+            if let Some(expected) = msg.expected_record_id() {
+                match self.session.session_row_id(&key.channel, &key.chat_id) {
+                    Ok(Some(actual)) if actual != expected => {
+                        drop(active);
+                        self.gate.end_turn();
+                        return Spawned::Discarded;
+                    }
+                    Ok(None) | Err(_) => {
+                        drop(active);
+                        self.gate.end_turn();
+                        return Spawned::Discarded;
+                    }
+                    Ok(Some(_)) => {}
+                }
+            }
+            // 行域标记 / 未绑定门（内存判定，锁内第二道）：绑定旧行或未绑定门
+            // 关闭的同样丢弃。
+            if self.deleted_blocks(&key.channel, &key.chat_id, msg.expected_record_id()) {
+                drop(active);
+                self.gate.end_turn();
+                return Spawned::Discarded;
+            }
+            // 批量清理登记（一键清空/归档全部会话）：该会话可能马上要被归档/删除，
+            // 连不碰历史的 cron 轮次也不放行（清理一侧的忙碌判定覆盖任意活动 turn，
+            // 这项检查与登记同锁序，堵住「检查之后、写入之前刚好启动」的窗口）。
+            // 撞上的消息与撞上合入的同路稍后重投。
+            let (cleanup_hit, gate_generation) =
+                self.cleanup_registered(&key.channel, &key.chat_id);
+            if cleanup_hit {
+                drop(active);
+                self.gate.end_turn();
+                return Spawned::Merging(gate_generation);
+            }
             // 多端同步正在往这个会话合入消息（docs/multi-device-sync.md §7.3）：会改历史的
             // turn 现在不能开始，否则远端消息会夹进本机的一问一答中间。这项检查与下面的登记
             // 在同一次持锁里；合入一侧登记前也在这把锁里确认没有活动 turn（`begin_merge`）。
-            if touches_history && self.merge_registered(&key.channel, &key.chat_id) {
-                drop(active);
-                self.gate.end_turn();
-                return Spawned::Merging;
+            if touches_history {
+                let (merge_hit, gate_generation) =
+                    self.merge_registered(&key.channel, &key.chat_id);
+                if merge_hit {
+                    drop(active);
+                    self.gate.end_turn();
+                    return Spawned::Merging(gate_generation);
+                }
             }
 
             let cancel = CancellationToken::new();
@@ -3412,6 +3889,85 @@ impl TurnManager {
     pub fn forget_session(&self, channel: &str, chat_id: &str) {
         self.history.forget_session(channel, chat_id);
         self.ledger_forget(channel, chat_id);
+    }
+
+    /// 会话确认删除：[`Self::forget_session`] 的缓存清理 + 删除标记。标记让
+    /// 准入丢弃该会话后续到达的消息（停放重投逐条带终止回执出局）——批量
+    /// 删除释放守卫后的自动重投、以及释放后才到达路由的消息，都不会把旧文本
+    /// 写进同键新记录或重建已删会话。普通合入的缓存失效【不得】走这里（见
+    /// 宿主 `session_changed` 的 deleted 分支）。
+    pub fn forget_session_deleted(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        deleted_row: Option<i64>,
+        block_unbound: bool,
+    ) -> (Option<Option<i64>>, bool, u64) {
+        self.history.forget_session(channel, chat_id);
+        self.ledger_forget(channel, chat_id);
+        self.mark_session_deleted(channel, chat_id, deleted_row, block_unbound)
+    }
+
+    /// 删除丢弃的按来源结算（同步；回执经 tokio::spawn 投出，不阻塞路由/重投）：
+    /// 桌面用户消息（带 client_ref）复用批量清空拒绝文案——前端按 isBulkReject
+    /// 结算终态并解除忙碌，client_ref 原样带回；交接消息按失败通知等待方（与
+    /// 过限结算同口径），不挂到超时；定时任务静默丢弃（下一次调度自会因会话
+    /// 不存在而终止）。无关联来源不发用户回执——否则会误结算当前发送。
+    fn reject_deleted_detached(&self, msg: &BusMessage) {
+        if let Some(client_ref) = msg.client_ref() {
+            // 回执任务上限：出站积压时不无限生成等待发送的任务（回执是
+            // 终态提示，丢弃计数 + 日志即可；删除本身已有会话级可见后果）。
+            if DELETED_REJECT_INFLIGHT.load(std::sync::atomic::Ordering::SeqCst)
+                >= DELETED_REJECT_INFLIGHT_MAX
+            {
+                tracing::warn!(
+                    "删除丢弃回执达到在途上限（{DELETED_REJECT_INFLIGHT_MAX}），本条仅记日志"
+                );
+            } else {
+                // 原子占位：检查与递增一次完成，并发调用不会同时越过上限；
+                // 任务被取消 / panic 时守卫的 Drop 归还名额。
+                let prev =
+                    DELETED_REJECT_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if prev >= DELETED_REJECT_INFLIGHT_MAX {
+                    DELETED_REJECT_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    tracing::warn!(
+                        "删除丢弃回执达到在途上限（{DELETED_REJECT_INFLIGHT_MAX}），本条仅记日志"
+                    );
+                    return;
+                }
+                let key = TurnKey::from_msg(msg);
+                let mut receipt = BusMessage::new(key.channel, key.chat_id, DELETED_REJECT_TEXT);
+                receipt = receipt.with_client_ref(client_ref.to_string());
+                let tx = self.outbound_tx.clone();
+                // 守卫在【spawn 外】构造并随 future 移入——运行时关停时任务在
+                // 首次 poll 前被同步丢弃，future 外构造的守卫照样归还名额。
+                let guard = RejectSlotGuard;
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let _ = tx.send(receipt).await;
+                });
+            }
+            return;
+        }
+        if let Some(router) = &self.bot_router {
+            router.notify(
+                &msg.channel,
+                &msg.chat_id,
+                msg.handoff_id(),
+                crate::bots::HandoffOutcome::Failed(DELETED_REJECT_TEXT.into()),
+            );
+        }
+        tracing::debug!(
+            "会话已确认删除，非用户来源消息丢弃 ({}:{})",
+            msg.channel,
+            msg.chat_id
+        );
+    }
+
+    /// 同键新身份入口（导入 / 回收站恢复 /「与智能体对话」重开）打开未绑定首发
+    /// 门：见 [`TurnManager::revive_session`]（实现与本方法同类型、跨文件 impl）。
+    pub fn revive_session_lifecycle(&self, channel: &str, chat_id: &str) {
+        self.revive_session(channel, chat_id);
     }
 
     /// 会话被删除（含同步远端删除）时一并失效会话级模型缓存。

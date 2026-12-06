@@ -129,6 +129,16 @@ pub struct BusMessage {
     /// 普通消息时解除会话忙碌态；工具轮之间的过程文本不会误判为 turn 收尾。
     /// 私有字段 + [`BusMessage::with_intermediate`] 构造，默认 false。
     intermediate: bool,
+    /// 提交关联标识（可选）：桌面通道的发送端为每条提交生成，运行时的拒绝回执
+    /// 原样带回——前端据此把「这条消息被拒」结算到对应的提交上，而不是按会话
+    /// 收尾误清后到提交的忙碌态。私有字段 + [`BusMessage::with_client_ref`] /
+    /// [`BusMessage::client_ref`]，默认 None。
+    client_ref: Option<String>,
+    /// 桌面发送携带的期望行主键（可选）：运行时在实际准入前对库复核——记录已
+    /// 删除 / 同键换行（导入、恢复、同步建行）都会让身份失配，失配即丢弃并发
+    /// 终止回执。停放重投带着同一身份反复过准入，守卫释放后的重投同样拦下。
+    /// 私有字段 + [`BusMessage::with_expected_record_id`]，默认 None。
+    expected_record_id: Option<i64>,
 }
 
 impl BusMessage {
@@ -153,6 +163,8 @@ impl BusMessage {
             handoff_id: None,
             tool_access: ToolAccess::Sandboxed,
             intermediate: false,
+            client_ref: None,
+            expected_record_id: None,
         }
     }
 
@@ -178,6 +190,8 @@ impl BusMessage {
             handoff_id: None,
             tool_access: ToolAccess::Sandboxed,
             intermediate: false,
+            client_ref: None,
+            expected_record_id: None,
         }
     }
 
@@ -205,6 +219,8 @@ impl BusMessage {
             handoff_id: None,
             tool_access: ToolAccess::Sandboxed,
             intermediate: false,
+            client_ref: None,
+            expected_record_id: None,
         }
     }
 
@@ -229,6 +245,8 @@ impl BusMessage {
             handoff_id: None,
             tool_access: ToolAccess::Sandboxed,
             intermediate: false,
+            client_ref: None,
+            expected_record_id: None,
         }
     }
 
@@ -258,6 +276,8 @@ impl BusMessage {
             handoff_id: Some(handoff_id),
             tool_access: ToolAccess::Sandboxed,
             intermediate: false,
+            client_ref: None,
+            expected_record_id: None,
         }
     }
 
@@ -282,6 +302,8 @@ impl BusMessage {
             handoff_id: None,
             tool_access: ToolAccess::Sandboxed,
             intermediate: false,
+            client_ref: None,
+            expected_record_id: None,
         }
     }
 
@@ -370,6 +392,28 @@ impl BusMessage {
     pub fn with_intermediate(mut self) -> Self {
         self.intermediate = true;
         self
+    }
+
+    /// 附带提交关联标识（见 [`Self::client_ref`]）。
+    pub fn with_client_ref(mut self, client_ref: impl Into<String>) -> Self {
+        self.client_ref = Some(client_ref.into());
+        self
+    }
+
+    /// 提交关联标识（见上；None = 无关联，消费方按会话级消息处理）。
+    pub fn client_ref(&self) -> Option<&str> {
+        self.client_ref.as_deref()
+    }
+
+    /// 附带期望行主键（见 [`Self::expected_record_id`]）。
+    pub fn with_expected_record_id(mut self, record_id: i64) -> Self {
+        self.expected_record_id = Some(record_id);
+        self
+    }
+
+    /// 期望行主键（见上；None = 未绑定，消费方按会话键处理）。
+    pub fn expected_record_id(&self) -> Option<i64> {
+        self.expected_record_id
     }
 
     /// 是否中间过程消息（false = turn 的最终回复 / 收尾确认）。

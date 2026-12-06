@@ -429,6 +429,51 @@ impl SessionStore {
         JournalStore::from_db(self.db.clone())
     }
 
+    /// 行主键守卫的 kv 写入：同一写事务里先核验会话行主键（同键删除重建 /
+    /// 行换代 → 拒绝），再写 kv。`/goal <文本>` 的目标写入用它——入口核验
+    /// 与提交之间的「删除 + 同键导入」让写入被拒，旧命令不会落到重建行的
+    /// 目标位上。返回是否写入。
+    pub fn kv_set_goal_guarded(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_row: i64,
+        key: &str,
+        value: &serde_json::Value,
+    ) -> Result<bool> {
+        self.db.transaction(|tx| {
+            let Some(sid) = session_id(tx, channel, chat_id)? else {
+                return Ok(false);
+            };
+            if sid != expected_row {
+                return Ok(false);
+            }
+            self.journal().kv_set_tx(tx, key, value)?;
+            Ok(true)
+        })
+    }
+
+    /// 行主键守卫的 kv 删除（同 [`Self::kv_set_goal_guarded`]）。返回是否
+    /// 删除（会话不在 / 行换代 → false；键本不存在也算删除成功——幂等）。
+    pub fn kv_delete_goal_guarded(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_row: i64,
+        key: &str,
+    ) -> Result<bool> {
+        self.db.transaction(|tx| {
+            let Some(sid) = session_id(tx, channel, chat_id)? else {
+                return Ok(false);
+            };
+            if sid != expected_row {
+                return Ok(false);
+            }
+            self.journal().kv_delete_tx(tx, key)?;
+            Ok(true)
+        })
+    }
+
     /// 底层库句柄（桌面版统计等需要直接查询时使用）。
     pub fn db(&self) -> &Db {
         &self.db
@@ -712,6 +757,42 @@ impl SessionStore {
             Ok((load_active_raw(conn, sid, None)?, Some(watermark)))
         })?;
         Ok((finish_active_view(parse_rows(raw)), watermark))
+    }
+
+    /// 同 [`Self::load_active_with_watermark`]，并要求会话行主键仍为
+    /// `expected_row`：行核验与底本读取在**同一读快照**里（`/compact` 的
+    /// 底本保证来自预期行——入口核验与底本读取之间的「删除 + 同键导入」
+    /// 会让本次读取直接失败，不拿重建行的内容当底本）。`expected_row=None`
+    /// 等价于原方法。第三个返回值为「行核验通过」——`false` = 行主键失配
+    /// （同键已删除重建）。
+    pub fn load_active_with_watermark_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_row: Option<i64>,
+    ) -> Result<(Vec<Message>, Option<SessionWatermark>, bool)> {
+        let (raw, watermark, verified) = self.db.read_snapshot(|conn| {
+            let Some(sid) = session_id(conn, channel, chat_id)? else {
+                return Ok((Vec::new(), None, true));
+            };
+            if let Some(expected) = expected_row {
+                if sid != expected {
+                    return Ok((Vec::new(), None, false));
+                }
+            }
+            let (max_message_id, message_count): (i64, i64) = conn.query_row(
+                "SELECT IFNULL(MAX(id), 0), COUNT(*) FROM message WHERE session_id = ?1",
+                params![sid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let watermark = SessionWatermark {
+                row_id: sid,
+                max_message_id,
+                message_count,
+            };
+            Ok((load_active_raw(conn, sid, None)?, Some(watermark), true))
+        })?;
+        Ok((finish_active_view(parse_rows(raw)), watermark, verified))
     }
 
     /// 会话当前的身份 + 水位。`/compact` 用它判断收益估算期间有没有新行写入或同键重建
@@ -2766,7 +2847,9 @@ pub fn clear_session(store: &SessionStore, channel: &str, chat_id: &str) -> Resu
 }
 
 pub mod raw;
-pub use raw::{session_title_key, MessageOrigin, RawMessageRow, SessionDeleteSync};
+pub use raw::{
+    session_title_key, BulkOutcome, BulkPinGuard, MessageOrigin, RawMessageRow, SessionDeleteSync,
+};
 
 #[cfg(test)]
 mod tests;

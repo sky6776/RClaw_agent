@@ -33,6 +33,9 @@ pub struct BusPayload {
     /// 中间过程消息（工具轮 text / 思考流式增量）：前端据此不解除会话忙碌态、
     /// 思考块做流式合并。
     pub intermediate: bool,
+    /// 提交关联标识（可能为 None）：拒绝回执据此由前端结算到对应提交。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_ref: Option<String>,
 }
 
 /// 前端事件载荷（`agent` 生命周期事件）。
@@ -337,6 +340,7 @@ async fn outbound_bridge(app: tauri::AppHandle, mut rx: mpsc::Receiver<BusMessag
             chat_id: msg.chat_id.clone(),
             content: msg.content.clone(),
             intermediate: msg.is_intermediate(),
+            client_ref: msg.client_ref().map(str::to_string),
         };
         if let Err(e) = app.emit("bus", payload) {
             tracing::warn!("bus 事件推送失败: {e}");
@@ -438,7 +442,13 @@ fn install_command_confirm_hook(app: tauri::AppHandle) {
 }
 
 /// 向 inbound 总线投递一条用户消息 / 斜杠命令（chat_id 决定所属会话）。
-pub async fn send(app: &tauri::AppHandle, chat_id: String, content: String) -> Result<(), String> {
+pub async fn send(
+    app: &tauri::AppHandle,
+    chat_id: String,
+    content: String,
+    client_ref: Option<String>,
+    expected_record_id: Option<i64>,
+) -> Result<(), String> {
     if !is_valid_chat_id(&chat_id) {
         return Err(format!("非法会话 id: {chat_id}"));
     }
@@ -447,6 +457,14 @@ pub async fn send(app: &tauri::AppHandle, chat_id: String, content: String) -> R
         .inbound()
         .map_err(|e| format!("send: {e}"))?;
     let mut msg = BusMessage::new(CHANNEL_DESKTOP.to_string(), chat_id.clone(), content);
+    // 提交关联标识：运行时的拒绝回执原样带回，前端据此结算到对应提交。
+    if let Some(client_ref) = client_ref {
+        msg = msg.with_client_ref(client_ref);
+    }
+    // 期望行主键随消息入站：运行时在实际准入前对库复核（删除/同键换行即丢弃）。
+    if let Some(record_id) = expected_record_id {
+        msg = msg.with_expected_record_id(record_id);
+    }
     // 完全访问模式：工具沙箱对桌面通道消息放开（任意路径免确认）。
     if read_permission_mode(&app.state::<AppState>().home) == PERMISSION_MODE_FULL {
         msg = msg.with_tool_access(ToolAccess::Unrestricted);

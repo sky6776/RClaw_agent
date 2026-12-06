@@ -28,7 +28,9 @@ use rclaw_tools::ToolRegistry;
 
 use crate::options::AgentOptions;
 use crate::slash::SlashRegistry;
-use crate::turn::{ForkChatOutcome, MergeGuard, SyncControl, TurnManager, TurnObserver};
+use crate::turn::{
+    CleanupGuard, ForkChatOutcome, MergeGuard, SyncControl, TurnManager, TurnObserver,
+};
 
 /// agent 主循环：持有 [`TurnManager`]，循环把 inbound 消息路由出去。
 pub struct AgentLoop {
@@ -162,6 +164,116 @@ impl SessionLifecycle {
         self.turn_mgr.forget_session(channel, chat_id);
     }
 
+    /// 同键新身份入口打开未绑定首发门（并清除「未知被删行」登记，见
+    /// [`TurnManager::revive_session`]）。返回是否真的开门（清理占位中的
+    /// 键返回 false）。
+    pub fn revive_session(&self, channel: &str, chat_id: &str) -> bool {
+        self.turn_mgr.revive_session(channel, chat_id)
+    }
+
+    /// 桌面 revive（三段式行身份核验，见
+    /// [`TurnManager::revive_session_desktop`]）。
+    pub async fn revive_session_desktop(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_row: Option<i64>,
+    ) -> bool {
+        self.turn_mgr
+            .revive_session_desktop(channel, chat_id, expected_row)
+            .await
+    }
+
+    /// 会话确认删除：运行期缓存 + 行域登记 + 未绑定首发门（见
+    /// [`TurnManager::forget_session_deleted`]）。仅确认删除的调用点使用；
+    /// 普通合入的缓存失效走 [`Self::forget_session`]。
+    pub fn forget_session_deleted(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        deleted_row: Option<i64>,
+    ) -> (Option<Option<i64>>, bool, u64) {
+        self.turn_mgr
+            .forget_session_deleted(channel, chat_id, deleted_row, true)
+    }
+
+    /// 只登记行域删除（不动缓存、不关首发门）：批量级联发现同键换代时用——
+    /// 旧行身份照样入账拦住绑定旧行的消息，但换代新记录的运行期缓存保留。
+    pub fn mark_session_deleted(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        deleted_row: Option<i64>,
+        block_unbound: bool,
+    ) {
+        self.turn_mgr
+            .mark_session_deleted(channel, chat_id, deleted_row, block_unbound);
+    }
+
+    /// 确证同键换代后推进无绑定门代（见
+    /// [`TurnManager::bump_unbound_gate_generation`]）：门全程未关的换代
+    /// 没有「关→开」转换，靠它让旧停放的未绑定条目在重投比对中失效。
+    pub fn bump_unbound_gate_generation(&self, channel: &str, chat_id: &str) {
+        self.turn_mgr.bump_unbound_gate_generation(channel, chat_id);
+    }
+
+    /// 单删预登记的失败可撤销变体（见
+    /// [`TurnManager::mark_session_deleted_undoable`]）：返回
+    /// (mark 原子返回值, 本次是否作废过延迟申请)。
+    pub fn mark_session_deleted_undoable(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        deleted_row: Option<i64>,
+        block_unbound: bool,
+    ) -> ((Option<Option<i64>>, bool, u64), bool) {
+        self.turn_mgr
+            .mark_session_deleted_undoable(channel, chat_id, deleted_row, block_unbound)
+    }
+
+    /// 按快照恢复登记状态并撤销一次已作废的延迟申请（见
+    /// [`TurnManager::restore_deleted_mark_with_deferred`]）。
+    pub fn restore_deleted_mark_with_deferred(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        snapshot: (Option<Option<i64>>, bool, u64),
+        revoked_deferred: bool,
+    ) -> bool {
+        self.turn_mgr.restore_deleted_mark_with_deferred(
+            channel,
+            chat_id,
+            snapshot,
+            revoked_deferred,
+        )
+    }
+
+    /// 撤销一次删除登记（删除事务失败回滚用，见
+    /// [`TurnManager::clear_session_deleted`]）。
+    pub fn clear_session_deleted(&self, channel: &str, chat_id: &str) {
+        self.turn_mgr.clear_session_deleted(channel, chat_id);
+    }
+
+    /// 登记前快照（见 [`TurnManager::deleted_mark_snapshot`]）。
+    pub fn deleted_mark_snapshot(
+        &self,
+        channel: &str,
+        chat_id: &str,
+    ) -> (Option<Option<i64>>, bool, u64) {
+        self.turn_mgr.deleted_mark_snapshot(channel, chat_id)
+    }
+
+    /// 按快照恢复登记状态（见 [`TurnManager::restore_deleted_mark`]）。
+    pub fn restore_deleted_mark(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        snapshot: (Option<Option<i64>>, bool, u64),
+    ) {
+        self.turn_mgr
+            .restore_deleted_mark(channel, chat_id, snapshot);
+    }
+
     /// 删除会话（含同步远端删除）时一并失效会话级模型缓存。
     pub fn forget_session_model(&self, channel: &str, chat_id: &str) {
         self.turn_mgr.forget_session_model(channel, chat_id);
@@ -173,6 +285,12 @@ impl SessionLifecycle {
     /// turn 时登记并返回守卫，守卫释放即注销；登记期间这个会话上不会启动会改历史的 turn。
     pub fn begin_merge(&self, channel: &str, chat_id: &str) -> Option<MergeGuard> {
         self.turn_mgr.begin_merge(channel, chat_id)
+    }
+
+    /// 批量清理占住一个会话（见 [`TurnManager::begin_cleanup`]）：与合入同一套登记，
+    /// 但任意活动 turn（含 cron）都算忙，登记期间连 cron 也不放行。
+    pub fn begin_cleanup(&self, channel: &str, chat_id: &str) -> Option<CleanupGuard> {
+        self.turn_mgr.begin_cleanup(channel, chat_id)
     }
 
     /// 会话上是否有会改历史的活动 turn（见 [`TurnManager::is_history_busy`]）。与

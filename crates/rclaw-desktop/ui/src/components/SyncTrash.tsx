@@ -44,7 +44,7 @@ export default function SyncTrash({
   quiet: boolean;
   onError: (message: string) => void;
   onNotice: (text: string) => void;
-  onOpenChat: (chatId: string) => void;
+  onOpenChat: (chatId: string, rowId?: number | null) => void;
 }) {
   const [sessions, setSessions] = useState<SyncTrashItem[]>([]);
   const [memory, setMemory] = useState<SyncTrashMemory[]>([]);
@@ -75,7 +75,7 @@ export default function SyncTrash({
       const imported = await api.syncTrashRestore(item.id);
       if (imported.channel === "desktop") {
         // 先通知 App 换代/清草稿/打开，再刷新回收站列表，缩短旧草稿可发送窗口。
-        onOpenChat(imported.chat_id);
+        onOpenChat(imported.chat_id, imported.session_id);
         await load();
       } else {
         await load();

@@ -23,6 +23,9 @@ export interface BusPayload {
   content: string;
   /** 中间过程消息（工具轮 text / 思考流式增量）：不解除忙碌态，思考块流式合并。 */
   intermediate: boolean;
+  /** 提交关联标识（可能缺省）：拒绝回执据此结算到对应提交——只在与当前提交
+   *  匹配时才解除忙碌态并结算工具，否则按过程提示展示。 */
+  client_ref?: string | null;
 }
 
 export interface AgentEvent {
@@ -48,6 +51,23 @@ export interface ChatMeta {
   archived: boolean;
   /** 是否置顶（chat_pin 写入，置顶排在列表最前；跟着会话同步）。 */
   pinned?: boolean;
+}
+
+/** 批量结果里的一条会话引用：chat_id + 操作当时核对的行主键。前端只对「仍是这一
+ *  行」的本地状态做清理，批量期间同键重建的新记录不继承旧回执。 */
+export interface ChatsBulkChatRef {
+  chat_id: string;
+  record_id: number;
+}
+
+/** 一键清空 / 归档全部会话的结果（chats_bulk_cleanup）。archived / deleted 是
+ *  实际处理成功的会话清单，前端据此清理本地转录并切换当前会话。 */
+export interface ChatsBulkReport {
+  archived: ChatsBulkChatRef[];
+  deleted: ChatsBulkChatRef[];
+  skipped_busy: number;
+  skipped_pinned: number;
+  skipped_failed: number;
 }
 
 /** 思考强度的一个选项（label 由后端给出：关闭/低/高/最高）。 */
@@ -1001,6 +1021,9 @@ export interface SyncMemoryRestored {
 export interface SyncImported {
   channel: string;
   chat_id: string;
+  /** 新建会话行的主键（行身份）：revive 用它核验，迟到的完成信号
+   *  不再应用到已删除 / 已换代的身份。 */
+  session_id: number;
   messages: number;
 }
 
@@ -1077,8 +1100,8 @@ export const api = {
   /** 发送对话消息到指定会话；以 `/` 开头即斜杠命令（/search、/context、/cancel…）。
    *  `expectedRecordId` 是提交那一刻的会话行主键：后端在 presend 前拉取后复核，
    *  记录已删除/重建时拒绝投递；占位会话（未落库）传 undefined。 */
-  send: (chatId: string, content: string, expectedRecordId?: number) =>
-    invoke<void>("send_message", { chatId, content, expectedRecordId }),
+  send: (chatId: string, content: string, expectedRecordId?: number, clientRef?: string) =>
+    invoke<void>("send_message", { chatId, content, expectedRecordId, clientRef }),
 
   cancel: (chatId: string) => invoke<void>("cancel", { chatId }),
 
@@ -1207,6 +1230,15 @@ export const api = {
   chatDelete: (chatId: string, purge = false, expectedRecordId?: number) =>
     invoke<void>("chat_delete", { chatId, purge, expectedRecordId }),
 
+  /** 同键新身份入口（导入 / 回收站恢复 /「与智能体对话」重开）打开运行时的
+   *  未绑定首发门并清「未知被删行」登记（已知被删行的登记保留——绑定旧行的
+   *  迟到消息继续被拦；幂等；agent 未启动时报错，调用方静默）。 */
+  sessionRevive: (chatId: string, expectedRow?: number | null) =>
+    invoke<boolean>("session_revive_lifecycle", {
+      chatId,
+      expectedRow: expectedRow ?? null,
+    }),
+
   /** 重命名会话；标题去空白后为空 = 恢复自动派生标题（首条用户消息截断）。 */
   chatRename: (chatId: string, title: string, expectedRecordId?: number) =>
     invoke<void>("chat_rename", { chatId, title, expectedRecordId }),
@@ -1219,6 +1251,22 @@ export const api = {
    *  行主键必传：本地空占位不可置顶，同键重建时后端拒绝旧确认。 */
   chatPin: (chatId: string, pinned: boolean, expectedRecordId: number) =>
     invoke<void>("chat_pin", { chatId, pinned, expectedRecordId }),
+
+  /** 一键清空 / 归档全部会话（侧栏入口，前端先弹确认框）。action = "archive"
+   *  归档全部未归档会话（可恢复）；action = "delete" 删除全部会话（含已归档），
+   *  走单会话删除同一条管线（回收站 / 多端传播）。includePinned=false 时置顶
+   *  会话保持不动；正在工作的会话由后端跳过并计入 skippedBusy。
+   *  targets 传用户多选勾选的会话清单（显式清单模式）：只处理勾选的会话，置顶
+   *  与普通以勾选为准（includePinned 被忽略，不做置顶守卫）。 */
+  chatsBulkCleanup: (
+    action: "archive" | "delete",
+    includePinned: boolean,
+    targets?: ChatsBulkChatRef[],
+  ) =>
+    invoke<ChatsBulkReport>(
+      "chats_bulk_cleanup",
+      targets ? { action, includePinned, targets } : { action, includePinned },
+    ),
 
   /** 导出完整聊天记录为文档（fmt: "md" / "docx" 含图片 / "html" 折叠块+轮次导航
    *  含图片）：后端读全量 transcript 落盘 output/exports/，返回工作区相对路径；

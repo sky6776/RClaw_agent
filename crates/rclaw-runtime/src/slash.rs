@@ -561,9 +561,31 @@ impl SlashRegistry {
         })
     }
 
-    /// 会话删除/清空后丢弃进程内缓存；持久化 kv 由 SessionStore 一并清理。
+    /// 会话删除/清空后丢弃进程内缓存并删除持久化 kv。与基线一致：缓存失效、
+    /// revision 推进与 kv 删除在**同一把** `config_mutation` 锁内完成——若分两段，
+    /// 两段之间并发保存的同键模型设置会被随后的 kv_delete 删掉，而缓存还留着它。
     pub fn forget_session_model(&self, channel: &str, chat_id: &str) {
         let _guard = self.config_mutation.lock();
+        self.forget_session_model_cached_only_locked(channel, chat_id);
+        let key = session_model_key(channel, chat_id);
+        if let Some(store) = self.session_store.as_ref() {
+            if let Err(error) = store.journal().kv_delete(&key) {
+                tracing::warn!(%error, "删除会话模型 kv 失败");
+            }
+        }
+    }
+
+    /// 只丢弃进程内缓存并推进 revision，不动持久化 kv。批量清空的级联用：删除事务
+    /// 已把模型 kv 随会话一并删除，逐键 `kv_delete` 是无条件的——批量期间同键重建
+    /// 的新记录可能刚写了自己的模型选择，再删一次会误删。
+    pub fn forget_session_model_cached_only(&self, channel: &str, chat_id: &str) {
+        let _guard = self.config_mutation.lock();
+        self.forget_session_model_cached_only_locked(channel, chat_id);
+    }
+
+    /// [`Self::forget_session_model_cached_only`] 的持锁版（调用方已持
+    /// `config_mutation`）。
+    fn forget_session_model_cached_only_locked(&self, channel: &str, chat_id: &str) {
         let key = session_model_key(channel, chat_id);
         if let Ok(mut cache) = self.session_models.lock() {
             cache.remove(&key);
@@ -573,11 +595,6 @@ impl SlashRegistry {
         let current = self.session_revision(&key);
         if let Ok(mut revisions) = self.session_revisions.lock() {
             revisions.insert(key.clone(), current + 1);
-        }
-        if let Some(store) = self.session_store.as_ref() {
-            if let Err(error) = store.journal().kv_delete(&key) {
-                tracing::warn!(%error, "删除会话模型 kv 失败");
-            }
         }
     }
 

@@ -191,6 +191,18 @@ export function ActivityIcon() {
   );
 }
 
+/** 清空 / 归档全部会话（侧栏批量入口）：垃圾箱线条图标。 */
+export function SweepIcon() {
+  return (
+    <svg {...base}>
+      <path d="M3 4.2h10" />
+      <path d="M6.2 4.2V2.9c0-.4.3-.7.7-.7h2.2c.4 0 .7.3.7.7v1.3" />
+      <path d="M4.6 4.2l.5 8.2c0 .4.4.8.8.8h4.2c.4 0 .8-.4.8-.8l.5-8.2" />
+      <path d="M6.6 6.8v3.6M9.4 6.8v3.6" />
+    </svg>
+  );
+}
+
 export type IconRenderer = () => ReactNode;
 
 export function GlobeIcon() {

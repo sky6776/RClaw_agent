@@ -758,6 +758,7 @@ pub async fn send_message(
     chat_id: String,
     content: String,
     expected_record_id: Option<i64>,
+    client_ref: Option<String>,
 ) -> Result<(), String> {
     // typed `/cancel`（精确匹配）走同一条命令时也要撤销在途待投递（后端兜底；前端已把
     // typed `/cancel` 路由到停止入口）。`/cancellation` 之类的正文不算。
@@ -767,6 +768,33 @@ pub async fn send_message(
     // 用户「停止」可能早于内容入队：先登记待投递，presend 结束再复核是否已被取消
     // （否则 /cancel 会被 runtime 当成「没有正在运行的任务」，原消息随后照常发出）。
     let token = state.pending_sends.begin(&chat_id);
+    // 发送前行主键快照：空主键首发（expected=None）在 presend 等待期间，会话可能
+    // 被批量清空删除、同键被导入/同步重建（库内快照能取到前端尚未观察到的会话）。
+    // 用 presend 前后两次【行主键】快照定性：有→无 = 等待期间被删（拒绝重建）；
+    // 有→有但主键不同 = 同键换行（拒绝投旧文本）；无→* = 从未存在（真首发，或
+    // 等待期间被同步/导入建行——按空主键放行，交运行时建行或追加）。有主键路径
+    // 的原等值校验不变。
+    let session_store = state.session();
+    let row_before = match session_store.as_ref() {
+        Some(session) => {
+            let chat = chat_id.clone();
+            let session = session.clone();
+            match run_blocking("校验会话记录", move || {
+                session
+                    .session_row_id(CHANNEL_DESKTOP, &chat)
+                    .map_err(|e| format!("校验会话记录失败：{e}"))
+            })
+            .await
+            {
+                Ok(row) => row,
+                Err(e) => {
+                    state.pending_sends.end(&chat_id, token);
+                    return Err(e);
+                }
+            }
+        }
+        None => None,
+    };
     // 多端同步：这个会话在别的设备上刚写的内容先拉下来，尽量不分叉。不是每次发送都拉：
     // 同步没开或暂停、会话不参与同步、五秒内刚拉过、斜杠命令、上次访问存储失败都直接
     // 跳过；真要拉的时候最多等 `presend_pull_wait_ms`（默认 1.5 秒），到点照常发送。
@@ -777,6 +805,48 @@ pub async fn send_message(
         state.pending_sends.end(&chat_id, token);
         return Err("发送已取消（消息未发送）".to_string());
     }
+    // 空主键首发的投递前复核（快照口径见上方注释）：有→无 = 等待期间被删；有→有
+    // 但主键不同 = 同键换行——两种都拒绝，不让普通 turn 的首条/追加写入重建已删
+    // 会话或污染换行后的新记录。
+    let mut row_now_flat: Option<i64> = None;
+    if expected_record_id.is_none() {
+        if let Some(session) = session_store.as_ref() {
+            let chat = chat_id.clone();
+            let session = session.clone();
+            let row_now = match run_blocking("校验会话记录", move || {
+                session
+                    .session_row_id(CHANNEL_DESKTOP, &chat)
+                    .map_err(|e| format!("校验会话记录失败：{e}"))
+            })
+            .await
+            {
+                Ok(row) => row,
+                Err(e) => {
+                    state.pending_sends.end(&chat_id, token);
+                    return Err(e);
+                }
+            };
+            row_now_flat = row_now;
+            match (row_before, row_now) {
+                (Some(before), Some(now)) if before != now => {
+                    state.pending_sends.end(&chat_id, token);
+                    return Err("会话记录已变化，消息未发送".to_string());
+                }
+                (Some(_), None) => {
+                    state.pending_sends.end(&chat_id, token);
+                    return Err("会话记录已删除，消息未发送".to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    // 随消息入站的行身份：有主键用绑定值；空主键用快照二读到的行（无→有 =
+    // 等待期间被同步/导入建行，按该行续发并交运行时准入复核）；都没有 = 真首发。
+    let carried_record_id = if expected_record_id.is_none() {
+        row_now_flat
+    } else {
+        expected_record_id
+    };
     // 等待（presend / 改名）期间同键记录可能被删除或重建：按提交时的记录主键复核，
     // 不把消息投到替代记录上。占位会话（expected=None）不受此限——首条消息会创建记录。
     if let (Some(expected), Some(session)) = (expected_record_id, state.session()) {
@@ -800,7 +870,20 @@ pub async fn send_message(
             return Err("会话记录已变化，消息未发送".to_string());
         }
     }
-    let result = agent::send(&app, chat_id.clone(), content).await;
+    // 最后一次异步复核（行主键快照 / 等值校验）是可等待阶段，等待中的「停止」
+    // 要在交给入站队列之前重新结算，否则取消标记被越过、消息照常发出。
+    if !state.pending_sends.still_wanted(&chat_id, token) {
+        state.pending_sends.end(&chat_id, token);
+        return Err("发送已取消（消息未发送）".to_string());
+    }
+    let result = agent::send(
+        &app,
+        chat_id.clone(),
+        content,
+        client_ref,
+        carried_record_id,
+    )
+    .await;
     state.pending_sends.end(&chat_id, token);
     result
 }
@@ -815,7 +898,7 @@ pub async fn cancel(
     // 还在 presend 里排队的待投递：runtime 此时还没有 turn，/cancel 管不到它，
     // 必须先按会话撤销（见 `PendingSends`）。
     state.pending_sends.cancel(&chat_id);
-    agent::send(&app, chat_id, "/cancel".to_string()).await
+    agent::send(&app, chat_id, "/cancel".to_string(), None, None).await
 }
 
 // ---------------------------------------------------------------------------
@@ -2518,6 +2601,25 @@ fn set_session_archived(
         .map_err(|e| format!("更新会话归档状态失败: {e}"))
 }
 
+/// 同键新身份入口（导入 / 回收站恢复 /「与智能体对话」重开）解除运行时删除标记：
+/// 恢复该会话的正常准入（见 [`rclaw_runtime::SessionLifecycle::revive_session`]）。
+/// 幂等：未登记过删除时是空操作。
+/// 返回是否真的开门：false = 清理占位中 / 行身份核验未过（r47 P1-3/P1-5/
+/// P2-1）。三段式在运行时内完成——占位检查+版本快照 → 阻塞池读行 →
+/// 复核后开门；读取期间清空完成登记/删除/开门 → 复核失败幂等 false。
+/// UI 据此不把该键标成可发送。
+#[tauri::command]
+pub async fn session_revive_lifecycle(
+    state: State<'_, AppState>,
+    chat_id: String,
+    expected_row: Option<i64>,
+) -> Result<bool, String> {
+    let lifecycle = state.session_lifecycle().ok_or("agent 尚未启动")?;
+    Ok(lifecycle
+        .revive_session_desktop(CHANNEL_DESKTOP, &chat_id, expected_row)
+        .await)
+}
+
 /// 删除会话：删掉会话记录（消息、文件 checkpoint、用量锚点、自定义标题一并级联），
 /// 再清掉 agent loop 里该会话的运行期状态（内存 usage 锚点、压缩防抖 / 冷却 / 地板）——
 /// 库与内存一起归零，不给同名会话留下旧历史形态的判断。
@@ -2547,28 +2649,70 @@ pub async fn chat_delete(
         // 看不见，它随后仍会在被删会话上开 turn（新会话、只有本轮历史）。正常 UI 流程里
         // 发送与删除同一会话不会并发；这里不为它持锁跨越整段删除（锁也挡不住队列里的
         // 消息），接受这一窗口。
-        if lifecycle.is_session_busy(CHANNEL_DESKTOP, &chat_id) {
-            return Err("该会话还有正在进行的回复，请先 /cancel 或等它结束再删除".into());
-        }
-        // 经同步引擎删：已经发布过的会话要先占住（同步正往里合入内容时最多等两秒）、
-        // 导出到回收站，再连同「删除」一起登记进待发队列。同步没开时它就是普通的删除。
-        // 自定义标题在同一个事务里随会话清掉。
-        // 记录级前置条件在删除事务内核对：确认框打开后同 chat_id 可能已重建
-        // （同步恢复/导入），旧确认不能删到新记录。
-        match expected_record_id {
-            Some(expected) => engine
-                .delete_session_checked(CHANNEL_DESKTOP, &chat_id, purge, expected)
-                .map_err(|e| format!("删除会话失败: {e}"))?,
-            None => engine
-                .delete_session(CHANNEL_DESKTOP, &chat_id, purge)
-                .map_err(|e| format!("删除会话失败: {e}"))?,
+        // 生命周期守卫（与批量同原语）：busy 判定 / 行域登记 / 删除占同一段
+        // 准入互斥——空闲检查与登记之间的「已入站未 spawn」消息窗口关死
+        // （cleanup 登记期间 spawn_turn 连停不下来的 cron 都不放行）。
+        let Some(guard) = lifecycle.begin_cleanup(CHANNEL_DESKTOP, &chat_id) else {
+            return Err("该会话还有正在进行的回复或等待重投的消息，请先停止再删除".into());
         };
+        // 行域登记先于删除：删除意图已确认，并发到达的绑定旧行/未绑定消息被
+        // 准入拦下（守卫持有期间 spawn 全拦，登记先落定无窗口）。mark 原子返回
+        // 【登记后的完整状态】（行值, 门, 新版本）——失败回滚用整个返回值恢复，
+        // 版本比对恰好匹配本登记（r42 报告的 P1-3：登记前版本必然被推进后的
+        // 版本比对拒掉）。
         lifecycle.forget_session(CHANNEL_DESKTOP, &chat_id);
-        Ok(())
+        // 单删预登记用失败可撤销变体（r60 P1-1）：None（未知行）作废延迟
+        // 开门申请——事务失败回滚时按撤销信息恢复申请（版本守卫保护并发
+        // 的新申请）。缓存清理与 mark 拆开两步，语义与 forget_session_deleted
+        // 的组合等价。
+        let (marked, revoked_deferred) = lifecycle.mark_session_deleted_undoable(
+            CHANNEL_DESKTOP,
+            &chat_id,
+            expected_record_id,
+            true,
+        );
+        // 经同步引擎删。守卫已由本调用持有：走 bulk-checked 的 caller-holds
+        // 变体，引擎不再重复申请同键占用（否则自等两秒必报忙）。记录级前置
+        // 条件在删除事务内核对：确认框打开后同 chat_id 可能已重建（同步恢复/
+        // 导入），旧确认不能删到新记录。删除失败按快照回滚登记——假墓碑
+        // 会封禁仍然存在的会话。
+        let outcome = engine
+            .delete_session_bulk_checked_opt(
+                CHANNEL_DESKTOP,
+                &chat_id,
+                purge,
+                expected_record_id,
+                rclaw_store::session::BulkPinGuard::Ignore,
+                true,
+            )
+            .map_err(|e| format!("删除会话失败: {e}"))
+            .and_then(|outcome| match outcome {
+                rclaw_store::session::BulkOutcome::Applied => Ok(()),
+                // 带行绑定的 Missing = 确认后同键重建（保留原「记录已变化」
+                // 语义）；无行绑定的 Missing = 未落库占位本就无行——幂等成功
+                //（原 delete_session 的 Ok(false) 语义，前端据此摘除占位）。
+                rclaw_store::session::BulkOutcome::Missing if expected_record_id.is_some() => {
+                    Err("会话记录已变化，请刷新列表后再试".to_string())
+                }
+                rclaw_store::session::BulkOutcome::Missing => Ok(()),
+                other => Err(format!("删除会话失败: {other:?}")),
+            });
+        if outcome.is_err() {
+            lifecycle.restore_deleted_mark_with_deferred(
+                CHANNEL_DESKTOP,
+                &chat_id,
+                marked,
+                revoked_deferred,
+            );
+        }
+        drop(guard);
+        outcome
     })
     .await?;
+    // 模型级联只清缓存（与批量口径一致）：删除事务已把模型 KV 随会话删掉；
+    // 无条件的按键 kv_delete 会误删同键重建记录刚写入的模型选择。
     if let Some(slash) = state.slash() {
-        slash.forget_session_model(CHANNEL_DESKTOP, &cascade_chat_id);
+        slash.forget_session_model_cached_only(CHANNEL_DESKTOP, &cascade_chat_id);
     }
     // 级联清掉源自该会话的后台执行记录（仅终态；活任务保留，完成后可被「清除历史」清走）。
     // agent 未启动时不存在执行记录，跳过。
@@ -2581,6 +2725,318 @@ pub async fn chat_delete(
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 多会话：一键清空 / 归档全部会话（侧栏批量入口）
+// ---------------------------------------------------------------------------
+
+/// 批量结果里的一条会话引用：chat_id + 操作当时核对的行主键。前端只对「仍是这
+/// 一行」的本地状态做清理，同键重建出来的新记录不继承旧回执的级联。也用作
+/// 显式清单模式的入参（用户多选勾删；行主键做删除事务内的一致性校验）。
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ChatsBulkChatRef {
+    pub chat_id: String,
+    pub record_id: i64,
+}
+
+/// 一键清空 / 归档全部会话的结果报告。
+#[derive(Debug, Serialize)]
+pub struct ChatsBulkReport {
+    /// 本次实际归档的会话（action = "archive"）。
+    pub archived: Vec<ChatsBulkChatRef>,
+    /// 本次实际删除的会话（action = "delete"）。
+    pub deleted: Vec<ChatsBulkChatRef>,
+    /// 因「正在工作中」跳过的会话数。前端按运行态禁用了批量里的这些会话，这里是
+    /// 后端兜底（确认框开着时对方刚好开跑等）。
+    pub skipped_busy: usize,
+    /// 因「默认不动置顶」跳过的会话数：入口快照之后刚被置顶（同进程操作或同步
+    /// 合入），由写事务内置顶守卫拦下。确认框不勾「同时处理置顶」时快照里已置顶
+    /// 的会话在入口就被排除，不计入这里。
+    pub skipped_pinned: usize,
+    /// 因记录已变化（快照之后同 chat_id 被同步重建等，事务内行主键校验不匹配）
+    /// 或其他写入失败跳过的会话数；失败原因写日志。
+    pub skipped_failed: usize,
+}
+
+/// 一键清空 / 归档全部会话（侧栏入口，前端先弹确认框），也支持**显式清单模式**
+/// （会话列表多选勾删：`targets` 传用户勾选的会话清单）。
+///
+/// - `action = "archive"`：把未归档会话移入「已归档」分组（`archived_at` 标记，
+///   消息不动、可恢复）。已归档的会话保持不变。
+/// - `action = "delete"`：删除会话（全量模式含已归档的）。走单会话删除同一条管线
+///   （`chat_delete` → 同步引擎）：参与多端同步的会话删除会传播到其他设备，各端按
+///   回收站保留天数留档；批量不提供 purge（「彻底删除」），要逐个删。
+/// - `targets = None`（全量模式）：作用于全部会话。`include_pinned = false`（默认）
+///   时置顶会话保持不动——确认框的置顶询问默认不勾选；置顶核对在每条的写事务里
+///   再做一次（[`BulkPinGuard::NotPinned`]），快照之后刚被置顶的会话同样不动，
+///   计入 `skipped_pinned`。
+/// - `targets = Some(…)`（显式清单模式）：只作用于用户勾选的清单——置顶与普通都
+///   可以勾，勾选即意图，置顶守卫按 [`BulkPinGuard::Ignore`] 执行（不做「默认不动
+///   置顶」的过滤与守卫，`include_pinned` 在此模式被忽略）。
+/// - 正在工作的会话（活动 turn 未结束）一律跳过：单会话删除/归档此时在前端禁用，
+///   批量也不能为一个会话中断整批，跳过数写进报告由前端提示。
+///
+/// 全量模式的会话清单来自命令入口当场读的库内快照；每条在写入前一刻重核忙碌，
+/// 归档/删除的行主键与置顶核对都放进同一写事务。逐条独立：一条失败只跳过它自己。
+#[tauri::command]
+pub async fn chats_bulk_cleanup(
+    state: State<'_, AppState>,
+    action: String,
+    include_pinned: bool,
+    targets: Option<Vec<ChatsBulkChatRef>>,
+) -> Result<ChatsBulkReport, String> {
+    if action != "archive" && action != "delete" {
+        return Err(format!("未知的批量操作: {action}"));
+    }
+    let session = state.session().ok_or("agent 尚未启动")?;
+    let lifecycle = state.session_lifecycle().ok_or("agent 尚未启动")?;
+    let delete_mode = action == "delete";
+    // 删除走同步引擎（回收站 / 删除登记 / 传播），与单会话删除同一条管线；归档
+    // 只动 archived_at 标记，不需要引擎。
+    let engine = if delete_mode {
+        Some(state.sync().ok_or("agent 尚未启动")?)
+    } else {
+        None
+    };
+    // 目标清单：显式勾选模式 = 用户多选的清单（校验 id 形态、跳过群编排内部会话），
+    // 置顶/普通以勾选为准；全量模式 = 入口当场读的库内快照 + 入口预筛（grp- / 置顶
+    // 默认排除 / 归档模式排除已归档）。
+    let (worklist, pin_guard) = if let Some(targets) = targets {
+        let mut worklist: Vec<(String, i64)> = Vec::new();
+        for target in targets {
+            if !is_valid_chat_id(&target.chat_id) || target.chat_id.starts_with("grp-") {
+                continue;
+            }
+            worklist.push((target.chat_id, target.record_id));
+        }
+        (worklist, rclaw_store::session::BulkPinGuard::Ignore)
+    } else {
+        let snapshot_session = session.clone();
+        let (pins, summaries) = run_blocking("读取会话列表", move || {
+            let (_titles, pins, summaries, _derived) = snapshot_session
+                .session_list_snapshot(CHANNEL_DESKTOP)
+                .map_err(|e| format!("读取会话列表失败: {e}"))?;
+            Ok((pins, summaries))
+        })
+        .await?;
+        let mut worklist: Vec<(String, i64)> = Vec::new();
+        for summary in summaries {
+            // Bot Mode：群成员会话（grp-…）是编排内部会话，不进用户会话列表，
+            // 批量操作也不碰它们（与 chat_list 同一过滤）。
+            if summary.chat_id.starts_with("grp-") {
+                continue;
+            }
+            // 入口预筛：置顶会话默认不动（确认框默认不勾「同时处理置顶」）。
+            if !include_pinned && pins.contains_key(&summary.chat_id) {
+                continue;
+            }
+            // 归档只作用于未归档的会话；已归档的保持不变（先于忙碌判定：已归档且
+            // 还有活动 turn 的记录不属于本次目标，不算「跳过正在工作」）。
+            if !delete_mode && summary.archived {
+                continue;
+            }
+            worklist.push((summary.chat_id, summary.row_id));
+        }
+        let pin_guard = if include_pinned {
+            rclaw_store::session::BulkPinGuard::Ignore
+        } else {
+            rclaw_store::session::BulkPinGuard::NotPinned
+        };
+        (worklist, pin_guard)
+    };
+    let mut report = ChatsBulkReport {
+        archived: Vec::new(),
+        deleted: Vec::new(),
+        skipped_busy: 0,
+        skipped_pinned: 0,
+        skipped_failed: 0,
+    };
+    let runtime = state.agent_runtime();
+    let slash = state.slash();
+
+    // 逐条：占住会话（清理守卫）→ 写入 → 复核 → 级联 → 立即释放守卫再处理下一条
+    // （已完成的目标不拿着登记等排在后面的目标：守卫挂着时该会话的发送会先排队，
+    // 每键重投队列有长度上限）。begin_cleanup 与合入同一套登记与锁序，但 busy 判定
+    // 覆盖任意活动 turn（含不碰历史的 cron——会话马上要被归档/删除，任何轮次都别
+    // 再启动），且登记期间 spawn_turn 连 cron 也不放行：忙碌判定与登记在同一把
+    // active 锁里完成，「检查之后、写入之前刚好启动」的窗口从机制上堵死。引擎侧对
+    // 同一登记的重复申请必失败（hold_session 空等两秒），故删除走
+    // caller_holds_runtime_guard 路径。
+    for (chat_id, record_id) in worklist {
+        let Some(guard) = lifecycle.begin_cleanup(CHANNEL_DESKTOP, &chat_id) else {
+            // 有任何活动 turn（含 cron）/ 已有合入登记 / 有消息在等重投 / 静默门被持有。
+            report.skipped_busy += 1;
+            continue;
+        };
+        // 写入（阻塞任务；守卫已挡住新 turn / 合入）。
+        let write = {
+            let session = session.clone();
+            let engine = engine.clone();
+            let chat_id = chat_id.clone();
+            run_blocking("批量清空/归档会话", move || {
+                if delete_mode {
+                    engine
+                        .as_ref()
+                        .ok_or_else(|| "内部错误：删除模式缺少同步引擎".to_string())?
+                        .delete_session_bulk_checked(
+                            CHANNEL_DESKTOP,
+                            &chat_id,
+                            false,
+                            record_id,
+                            pin_guard,
+                            true,
+                        )
+                        .map_err(|e| format!("批量删除会话 {chat_id} 失败: {e}"))
+                } else {
+                    session
+                        .set_archived_bulk_checked(
+                            CHANNEL_DESKTOP,
+                            &chat_id,
+                            true,
+                            Some(record_id),
+                            pin_guard,
+                        )
+                        .map_err(|e| format!("批量归档会话 {chat_id} 失败: {e}"))
+                }
+            })
+            .await
+        };
+        let outcome = match write {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                drop(guard);
+                tracing::warn!("{e}");
+                report.skipped_failed += 1;
+                continue;
+            }
+        };
+        match outcome {
+            rclaw_store::session::BulkOutcome::Applied => {
+                let entry = ChatsBulkChatRef {
+                    chat_id: chat_id.clone(),
+                    record_id: record_id,
+                };
+                if delete_mode {
+                    report.deleted.push(entry.clone());
+                } else {
+                    report.archived.push(entry.clone());
+                }
+                // 级联（与单会话删除/归档同语义）：运行期状态、会话级模型缓存、后台
+                // 执行记录（终态；归档也清）。复核仍在这条守卫内做——守卫挡得住
+                // 遵守登记的同键重建；会话包导入/回收站恢复不走登记，靠行主键复核
+                // 兜底。复核失败只跳过该条并写日志，不影响回执与其它条目。活任务
+                // 保留——完成后成为终态记录，可被清除按钮清走。
+                let identity = match state.session() {
+                    Some(verify) => {
+                        let chat_id = chat_id.clone();
+                        run_blocking("复核会话记录", move || {
+                            verify
+                                .session_row_id(CHANNEL_DESKTOP, &chat_id)
+                                .map_err(|e| format!("复核会话记录失败: {e}"))
+                        })
+                        .await
+                        .ok()
+                    }
+                    // agent 已停：不存在执行记录，级联无事可做。
+                    None => None,
+                };
+                let identity_ok = match identity {
+                    Some(current) => {
+                        if delete_mode {
+                            // 删除成功 = 行已不在；还在 = 被同键重建，新记录不继承
+                            // 旧回执。
+                            current.is_none()
+                        } else {
+                            // 归档不换行：行主键仍是那一行才级联。
+                            current == Some(entry.record_id)
+                        }
+                    }
+                    None => false,
+                };
+                if !identity_ok {
+                    // 级联复核发现同键换代（或复核出错）：删除模式照样登记
+                    // 【行域】删除标记（被删行 = 回执里的行主键）——拦住绑定
+                    // 旧行的迟到消息。【复核出错（identity=None）时保守关闭首发
+                    // 门】：无法确证替换行可接收该代提交；确证换代（读到 R2）
+                    // 只登记行域（新行可接收其代提交，门保持开放，其 sessionRevive
+                    // 另行开门）。归档不换行，仅记日志（原语义）。
+                    if delete_mode {
+                        let close_gate = identity.is_none();
+                        lifecycle.mark_session_deleted(
+                            CHANNEL_DESKTOP,
+                            &chat_id,
+                            Some(entry.record_id),
+                            close_gate,
+                        );
+                        if !close_gate {
+                            // 确证换代（读到存活行）：推进该键无绑定门代
+                            // （r59 P1-4）——门全程未关，「关→开」不会发生；
+                            // 停放的旧输入（入队于旧行时代）据此在重投比对中
+                            // 失效，不跨行投递。复核出错分支关门，旧输入由
+                            // 删除准入拒绝、换代复活按「关→开」推进门代。
+                            lifecycle.bump_unbound_gate_generation(CHANNEL_DESKTOP, &chat_id);
+                        }
+                    }
+                    tracing::warn!(
+                        "批量{}会话 {chat_id} 的级联复核未通过（记录已重建），跳过级联",
+                        if delete_mode { "删除" } else { "归档" }
+                    );
+                } else {
+                    if delete_mode {
+                        lifecycle.forget_session_deleted(
+                            CHANNEL_DESKTOP,
+                            &chat_id,
+                            Some(entry.record_id),
+                        );
+                        if let Some(slash) = &slash {
+                            // 内存版：删除事务已把模型 kv 随会话删掉，无条件的
+                            // kv_delete 会误删同键重建记录刚写入的模型选择。
+                            slash.forget_session_model_cached_only(CHANNEL_DESKTOP, &chat_id);
+                        }
+                    }
+                    if let Some(runtime) = &runtime {
+                        let removed = runtime
+                            .forget_session_executions(CHANNEL_DESKTOP, &chat_id)
+                            .await;
+                        if removed > 0 {
+                            tracing::info!(
+                                "批量操作已级联清除会话 {chat_id} 的 {removed} 条后台执行记录"
+                            );
+                        }
+                    }
+                }
+                drop(guard);
+            }
+            rclaw_store::session::BulkOutcome::Missing => {
+                // 快照之后记录消失或已重建：幂等跳过，与「记录已变化」同账。
+                drop(guard);
+                report.skipped_failed += 1;
+            }
+            rclaw_store::session::BulkOutcome::PinBlocked => {
+                // 写事务内核对时已置顶：按「默认不动置顶」跳过。
+                drop(guard);
+                report.skipped_pinned += 1;
+            }
+            rclaw_store::session::BulkOutcome::AlreadyApplied => {
+                // 入口快照之后用户已自己归档（同一行，事务内不改写既有 archived_at）：
+                // 目标状态已达成，不算应用也不算跳过。
+                drop(guard);
+            }
+            other => {
+                // Superseded：引擎的重试分支在内部消化它，不应浮到这里；防御性
+                // 处理为按条跳过。
+                drop(guard);
+                tracing::warn!("批量会话 {chat_id} 返回了未预期的结果: {other:?}");
+                report.skipped_failed += 1;
+            }
+        }
+    }
+    // 归档标记的变化要告诉同步引擎去发布（删除路径在引擎里逐会话通知过了）。
+    if !delete_mode {
+        notify_sync_local_change(&state);
+    }
+    Ok(report)
 }
 
 // ---------------------------------------------------------------------------
@@ -6735,7 +7191,7 @@ pub async fn group_cancel(
 ) -> Result<(), String> {
     let cancelled = state.group_runs.cancel(&id);
     if let Some(chat) = state.group_runs.current_chat(&id) {
-        let _ = crate::agent::send(&app, chat, "/cancel".to_string()).await;
+        let _ = crate::agent::send(&app, chat, "/cancel".to_string(), None, None).await;
     }
     if cancelled {
         Ok(())

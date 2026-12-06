@@ -65,13 +65,36 @@ fn item_path(paths: &SyncPaths, id: &str) -> Result<PathBuf> {
 
 /// 把一个会话导出到回收站。会话不存在或是空的返回 `None`。在库锁之外读写文件。
 pub fn stash(ctx: &Ctx, channel: &str, chat_id: &str) -> Result<Option<String>> {
-    let exists = db::read(ctx.db(), |conn| {
-        Ok(raw::find_session(conn, channel, chat_id)?.is_some())
+    stash_checked(ctx, channel, chat_id, None)
+}
+
+/// 同 [`Self::stash`]，但要求会话行主键仍为 `expected_row`（r55 P2-1）：
+/// 行不在（可能已被并发删除）或换代 → `Ok(None)`（不导出、不写回收站
+/// 文件）；导出期换代由 [`bundle::export_session_checked`] 在同一写事务
+/// 里拦截。随后的删除事务也按同一行核对，整条删除不计入进度。
+pub fn stash_checked(
+    ctx: &Ctx,
+    channel: &str,
+    chat_id: &str,
+    expected_row: Option<i64>,
+) -> Result<Option<String>> {
+    let current = db::read(ctx.db(), |conn| {
+        Ok(raw::find_session(conn, channel, chat_id)?)
     })?;
-    if !exists {
+    let Some(current) = current else {
         return Ok(None);
+    };
+    if let Some(expected) = expected_row {
+        if current != expected {
+            return Ok(None);
+        }
     }
-    let text = bundle::export_session(&ctx.env, channel, chat_id)?;
+    // 换代 / 缺行（r57 P2-1）：Ok(None) 直通——不导出、不写回收站文件，
+    // 随后的删除事务按行核对 → 整条按跳过语义不计入进度，不中断预删。
+    let text = match bundle::export_session_checked(&ctx.env, channel, chat_id, expected_row)? {
+        Some(text) => text,
+        None => return Ok(None),
+    };
     let messages = text
         .lines()
         .filter(|line| !line.trim().is_empty())

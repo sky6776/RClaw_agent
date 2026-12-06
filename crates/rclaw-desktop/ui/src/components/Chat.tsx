@@ -106,8 +106,10 @@ interface Props {
   queue: QueueItem[];
   /** 排队入队（agent 运行期间点发送）。 */
   onQueueEnqueue: (text: string) => void;
-  /** 从队列移除一条（删除 / 编辑回填 / 立即投递前）。 */
+  /** 从队列移除一条（删除 / 编辑回填）。 */
   onQueueRemove: (id: number) => void;
+  /** 「立即」投递一条：App 侧凭条目的记录身份凭据核对后代发（与自动出队同一口径）。 */
+  onQueueSendNow: (item: QueueItem) => void;
   /** 当前会话上下文用量（App 每 5s 轮询 usage_snapshot）：底部环形按钮实时显示占比。 */
   usage?: UsageSnapshot | null;
   /** 前景覆盖层（设置/活动/群聊）打开：关闭并注销所有内部弹层，避免返回键先关
@@ -120,6 +122,12 @@ interface Props {
 export interface QueueItem {
   id: number;
   text: string;
+  /** 入队时捕获的记录身份凭据：代次（chatEpochLiveRef 同步值）+ 已知行主键
+   *  （undefined = 当时记录未落库，属首发排队）。出队与「立即」凭它投递：
+   *  代次不符 = 记录已换代/删除（旧身份整桶作废）；行主键原样交后端复核，
+   *  行已删即拒绝，不会按无主键首发放行重建。 */
+  epoch: number;
+  recordId?: number;
 }
 
 /** 消息选择模式操作按钮样式。 */
@@ -677,6 +685,7 @@ export default function Chat({
   queue,
   onQueueEnqueue,
   onQueueRemove,
+  onQueueSendNow,
   fontScale,
   onFontScale,
   usage,
@@ -1601,10 +1610,10 @@ export default function Chat({
     scrollListToBottom(); // 回到底部跟随新回复
   };
 
-  /** 「立即」发送排队消息：绕过 busy 直接投递（运行时把消息作为插队并入当前 turn）。 */
+  /** 「立即」发送排队消息：绕过 busy 直接投递（运行时把消息作为插队并入当前 turn）。
+   *  身份核对与代发在 App 侧完成——与自动出队同一凭据口径，不在这里绕过检查。 */
   const sendQueuedNow = (item: QueueItem) => {
-    onQueueRemove(item.id);
-    onSend(item.text);
+    onQueueSendNow(item);
   };
 
   /** 编辑排队消息：回填输入框并从队列移除。 */
