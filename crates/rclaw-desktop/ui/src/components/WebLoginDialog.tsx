@@ -68,7 +68,8 @@ export default function WebLoginDialog({
         )}
         {error && (
           <p className="mb-2 text-[11px] text-gray-500">
-            若窗口没有出现，请确认本机已安装 Chrome/Edge。
+            若窗口没有出现，请重试；连续失败时请确认系统 WebView2
+            运行时可用（Windows 10/11 通常已自带）。
           </p>
         )}
         <div className="flex justify-end">

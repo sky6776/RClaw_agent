@@ -33,6 +33,38 @@ const LEGACY_IDENTITY_URL: &str = "https://yuanbao.tencent.com/api/userinfo/getu
 const AGENT_ID: &str = "naQivTmsDa";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36";
 
+/// 会话 id 缓存（按凭据指纹）：原始包实锤网页端**同一对话复用
+/// conversation_id**（后续消息仍打到 `/api/chat/<同一个 id>`）。此前每条消息
+/// 新建一个会话，服务端按刷量处理 → 真机「请求过于频繁」（新会话创建风控）。
+/// 凭据轮换（新指纹）自然换新 id；服务端拒绝旧会话时由失败路径清除后重建。
+fn conversation_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 取（或首次生成）当前凭据的会话 id。
+fn conversation_id_for(credential: &WebCredential) -> String {
+    let key = credential.fingerprint();
+    let mut guard = conversation_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.get(&key).cloned().unwrap_or_else(|| {
+        let id = util::nanoid_base62(11);
+        guard.insert(key, id.clone());
+        id
+    })
+}
+
+/// 丢弃当前凭据的会话 id（服务端判定会话失效/拒绝后，下一条消息重建）。
+fn clear_conversation_id(credential: &WebCredential) {
+    let key = credential.fingerprint();
+    let mut guard = conversation_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.remove(&key);
+}
+
 pub async fn chat(
     provider: &WebProvider,
     prompt: &WebPrompt,
@@ -52,11 +84,10 @@ pub async fn chat(
     let cookie = credential.require("cookie_chat", "聊天路径 Cookie")?;
     // 会话 id 是客户端生成的 11 位 base62 nanoid（2026-12-04 官网轨迹两条
     // 样本均为 11 位：`/api/chat/0Sbe0JtrSoC`，r6 复核纠正此前误记的 15 位），
-    // 首条消息即建会话，无独立 create 端点。
-    // 旧的固定 UUID 端点（R24-03 冻结采样）发出的是服务端不存在的会话，
-    // 上游回未分类业务错误 → 真机「返回业务错误(protocol_aborted)」。
+    // 首条消息即建会话，无独立 create 端点。**同一对话复用同一 id**（原始包
+    // 后续消息仍打同一路径）；每条消息换新 id 会被按刷量限流。
     // Cookie 按 `/api/chat/` 父路径采样（login.rs P0-02），对任意子会话路径适用。
-    let conversation_id = util::nanoid_base62(11);
+    let conversation_id = conversation_id_for(credential);
     let chat_url = format!("{BASE}/api/chat/{conversation_id}");
     let model = provider.model().vendor_model.as_str();
     let wire = wire_model(model);
@@ -74,14 +105,16 @@ pub async fn chat(
     }
     let display = display_prompt(&payload);
     let body = chat_body(&payload, &display, wire, search, &conversation_id);
+    let body_text = body.to_string();
+    let body_md5 = util::md5_hex(body_text.as_bytes());
 
     provider.check_active()?;
 
     let response = provider
         .client()
         .post(chat_url)
-        .headers(headers(credential, cookie, &conversation_id)?)
-        .body(body.to_string())
+        .headers(headers(credential, cookie, &conversation_id, &body_md5)?)
+        .body(body_text)
         .send_with_cancel(provider.cancel_ref())
         .await?;
     if response.status().as_u16() == 401 {
@@ -122,6 +155,11 @@ pub async fn chat(
     })
     .await?;
 
+    // 业务错误且没有任何增量：会话可能已被服务端丢弃/拒绝——清除缓存 id，
+    // 下一条消息用新会话重试（原始包语义：会话失效由客户端重建）。
+    if state.business_error && state.text.is_empty() {
+        clear_conversation_id(credential);
+    }
     let end = if state.business_error {
         StreamEnd::BusinessError
     } else if state.done {
@@ -139,7 +177,7 @@ pub async fn chat(
         end,
         vendor_stop: state.vendor_stop,
         error: state.error,
-        vendor_code: None,
+        vendor_code: (!state.raw_error.is_empty()).then_some(state.raw_error),
     })
 }
 
@@ -251,6 +289,10 @@ struct StreamState {
     business_error: bool,
     error: Option<WebErrorKind>,
     vendor_stop: Option<String>,
+    /// 错误帧原文（**仅诊断用**，截断 120 字符）：未分类的业务拒绝若不带
+    /// 原文，现场只能看到「返回业务错误(protocol_aborted)」。经
+    /// `WebReply.vendor_code` 进用户文案的括号部分。
+    raw_error: String,
 }
 
 impl StreamState {
@@ -295,6 +337,9 @@ impl StreamState {
                     "元宝错误帧"
                 );
                 self.error = Some(classified.unwrap_or(WebErrorKind::ProtocolAborted));
+                if classified.is_none() {
+                    self.raw_error = message.chars().take(120).collect();
+                }
             }
             "message_revoke" | "message_cutoff" => {
                 self.vendor_stop = Some("content_filter".to_string());
@@ -310,10 +355,20 @@ impl StreamState {
     }
 }
 
+/// 从整段 cookie 里取指定名字的原值（首个命中）。
+fn cookie_value<'a>(cookie: &'a str, name: &str) -> Option<&'a str> {
+    cookie.split(';').find_map(|part| {
+        let part = part.trim();
+        let (key, value) = part.split_once('=')?;
+        (key.trim() == name && !value.trim().is_empty()).then(|| value.trim())
+    })
+}
+
 fn headers(
     credential: &WebCredential,
     cookie: &str,
     conversation_id: &str,
+    body_md5: &str,
 ) -> Result<reqwest::header::HeaderMap> {
     let user_id = credential.get("user_id").unwrap_or("");
     let token = credential.get("token").unwrap_or("");
@@ -322,6 +377,7 @@ fn headers(
         .map(|duration| duration.as_millis().to_string())
         .unwrap_or_else(|_| "0".to_string());
     let agent_ref = format!("{AGENT_ID}/{conversation_id}");
+    let uskey = cookie_value(cookie, "uskey");
     let mut pairs: Vec<(&str, &str)> = vec![
         ("x-device-id", ""),
         ("x-language", "zh-CN"),
@@ -334,7 +390,26 @@ fn headers(
         ("accept-charset", "utf-8"),
         ("x-platform", "win"),
         ("x-source", "web"),
-        ("x-webversion", "2.95.0"),
+        // 原始包头集（yb_chat_now.jsonl 实测）：静态遥测/版本头逐项照抄；
+        // 来源不明的动态令牌（X-Uskey / X-HY* / x-commit-tag）不臆造。
+        ("chat_version", "v1"),
+        ("x-input-type", "text"),
+        ("x-web-third-source", "main"),
+        ("x-ybuitest", "0"),
+        ("x-webdriver", "0"),
+        ("x-os_version", "Windows(10)-Blink"),
+        ("x-exp-params", "enableNewPcStyle=2"),
+        ("x-instance-id", "5"),
+        ("x-event-input-type", "11"),
+        // 原始包：X-Bus-Params-Md5 = MD5(UTF-8 body)。app 侧实锤在 OkHttp
+        // 拦截器（反编译 `gkd.intercept`：`X-Bus-Params-Md5 = nfr.o(body)`，
+        // `nfr.o` = MessageDigest("MD5") 的 hex）。缺失会被网关当非法客户端。
+        ("x-bus-params-md5", body_md5),
+        // 原始包同款：X-Uskey = 会话 uskey（cookie `uskey` 原值，网页端原样
+        // 复制进头）。缺了它上游在参数校验层直接 400。
+        ("x-uskey", uskey.unwrap_or("")),
+        ("x-trid-channel", "undefined"),
+        ("x-webversion", "2.96.0"),
         ("user-agent", UA),
         ("origin", BASE),
         ("x-agentid", &agent_ref),
@@ -401,7 +476,7 @@ pub async fn catalog(
         .map_err(|error| crate::error::transport_error(&error))?;
     let response = client
         .get(format!("{BASE}/api/agent/model/list"))
-        .headers(headers(credential, list_cookie, "startup")?)
+        .headers(headers(credential, list_cookie, "startup", "")?)
         .send_with_cancel(cancel)
         .await?;
     if !response.status().is_success() {
@@ -653,7 +728,7 @@ fn identity_request<'a>(
     Ok((
         client
             .get(url)
-            .headers(headers(credential, cookie, "startup")?),
+            .headers(headers(credential, cookie, "startup", "")?),
         account,
     ))
 }
@@ -1244,5 +1319,51 @@ mod identity_tests {
             "9223372036854775808",
         )
         .unwrap());
+    }
+}
+
+#[cfg(test)]
+mod conversation_tests {
+    use super::*;
+
+    fn credential(user_id: &str) -> WebCredential {
+        WebCredential::new(
+            WebVendor::Yuanbao,
+            [("user_id".to_string(), user_id.to_string())]
+                .into_iter()
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn cookie_value_picks_the_first_non_empty_match() {
+        // X-Uskey 取自 cookie `uskey`（原始包同名头）；解析要能跳过空值与
+        // 相似名（uskey2 / xuskey 不能误命中）。
+        let cookie = "sid=abc; uskey=; uskey2=nope; uskey=DCAx%2Fb%0A; tail=1";
+        assert_eq!(cookie_value(cookie, "uskey"), Some("DCAx%2Fb%0A"));
+        assert_eq!(cookie_value(cookie, "sid"), Some("abc"));
+        assert_eq!(cookie_value(cookie, "missing"), None);
+    }
+
+    #[test]
+    fn conversation_id_is_reused_per_credential_and_rebuilt_after_clear() {
+        // 原始包语义：同一对话复用 conversation_id（后续消息打同一路径）。
+        // 每条消息新建会话会被服务端按刷量处理（真机「请求过于频繁」）。
+        let one = credential("u-conv-test-one");
+        let first = conversation_id_for(&one);
+        assert_eq!(first.len(), 11);
+        assert!(first.chars().all(|ch| ch.is_ascii_alphanumeric()));
+        assert_eq!(conversation_id_for(&one), first);
+        // 不同凭据互不串用。
+        let two = credential("u-conv-test-two");
+        assert_ne!(conversation_id_for(&two), first);
+        // 失效清除后重建新会话。
+        clear_conversation_id(&one);
+        let second = conversation_id_for(&one);
+        assert_eq!(second.len(), 11);
+        assert_ne!(second, first);
+        // 测试卫生：清掉本测试写入的缓存。
+        clear_conversation_id(&one);
+        clear_conversation_id(&two);
     }
 }

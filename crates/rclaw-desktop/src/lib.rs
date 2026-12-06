@@ -51,6 +51,9 @@ mod tool_events;
 pub mod web_commands;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 pub mod web_login;
+/// 桌面（Windows）原生 WebView2 登录窗口：与 Android WebLoginActivity 同构。
+#[cfg(not(target_os = "android"))]
+mod web_login_window;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod wizard;
 

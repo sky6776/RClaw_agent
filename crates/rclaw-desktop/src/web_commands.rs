@@ -838,6 +838,7 @@ async fn reclaim_stale_auth(state: &State<'_, AppState>) -> Result<(), String> {
 /// 打开某厂商的全自动登录窗口（独立可见 CDP + 临时 profile）。
 #[tauri::command]
 pub async fn web_login_start(
+    app: tauri::AppHandle,
     webview: tauri::Webview,
     proof: String,
     state: State<'_, AppState>,
@@ -882,6 +883,7 @@ pub async fn web_login_start(
     }
     let expected_generation = web.generation(vendor);
     match state.web_login.start(
+        &app,
         &state.home,
         vendor,
         expected_generation,

@@ -16,14 +16,72 @@ use std::time::Instant;
 use rclaw_llm::web::login::{self, LoginCapture};
 use rclaw_llm::web::WebVendor;
 use rclaw_runtime::web_models::CaptchaResolution;
-use rclaw_tools::cdp_browser::CdpBrowser;
 #[cfg(not(target_os = "android"))]
 use rclaw_tools::cdp_browser::HeadlessChromiumTransport;
+use rclaw_tools::cdp_browser::{CdpBrowser, CookieRecord};
+
+/// 登录窗口的浏览器实现：桌面首选原生 WebView2（与 Android WebLoginActivity
+/// 同构），WebView2 不可用时回落独立 Chromium+CDP。Android 侧 `LoginSession`
+/// 也带该字段（原生 `:weblogin` 不走它），故枚举跨平台定义、WebView 变体仅在
+/// 桌面存在。
+pub enum LoginBrowser {
+    Cdp(Arc<CdpBrowser>),
+    #[cfg(not(target_os = "android"))]
+    Webview(Arc<crate::web_login_window::WebviewLogin>),
+}
+
+#[allow(dead_code)]
+impl LoginBrowser {
+    pub fn cdp(browser: Arc<CdpBrowser>) -> Self {
+        Self::Cdp(browser)
+    }
+
+    async fn navigate_login_page(&self, url: &str, source: &str) -> Result<(), String> {
+        match self {
+            Self::Cdp(browser) => browser.navigate_login_page(url, source).await,
+            // WebView2 窗口在创建时已用 initialization_script 装了观察脚本并导航。
+            #[cfg(not(target_os = "android"))]
+            Self::Webview(webview) => webview.navigate_login_page(url).await,
+        }
+    }
+
+    async fn current_url(&self) -> Result<String, String> {
+        match self {
+            Self::Cdp(browser) => browser.current_url().await,
+            #[cfg(not(target_os = "android"))]
+            Self::Webview(webview) => webview.current_url(),
+        }
+    }
+
+    async fn evaluate_json(&self, expression: &str) -> Result<String, String> {
+        match self {
+            Self::Cdp(browser) => browser.evaluate_json(expression).await,
+            #[cfg(not(target_os = "android"))]
+            Self::Webview(webview) => webview.evaluate_json(expression).await,
+        }
+    }
+
+    async fn cookies_for_urls(&self, urls: &[&str]) -> Result<Vec<CookieRecord>, String> {
+        match self {
+            Self::Cdp(browser) => browser.cookies_for_urls(urls).await,
+            #[cfg(not(target_os = "android"))]
+            Self::Webview(webview) => webview.cookies_for_urls(urls),
+        }
+    }
+
+    async fn close(&self) -> Result<(), String> {
+        match self {
+            Self::Cdp(browser) => browser.close().await.map(|_| ()),
+            #[cfg(not(target_os = "android"))]
+            Self::Webview(webview) => webview.close(),
+        }
+    }
+}
 
 /// 一个进行中的登录窗口。
 pub struct LoginSession {
     pub vendor: WebVendor,
-    pub browser: Arc<CdpBrowser>,
+    pub browser: Arc<LoginBrowser>,
     pub profile_dir: PathBuf,
     /// running | ready | error
     pub state: String,
@@ -59,7 +117,7 @@ pub(crate) struct ClosingLogin {
 /// 直到 close 成功且目录删除成功才置退净标志。
 #[derive(Clone)]
 struct DesktopCloseJob {
-    browser: Arc<CdpBrowser>,
+    browser: Arc<LoginBrowser>,
     profile_dir: std::path::PathBuf,
     closed_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// 当前在途尝试的独立完成信号（R26-09/R27-07）：None = 无在途尝试；信号
@@ -806,6 +864,7 @@ impl WebLoginSessions {
     /// Android 沿用原生会话 id 作键，但两者都记下 `slot_owner = login:{login_id}`。
     pub fn start(
         self: &Arc<Self>,
+        app: &tauri::AppHandle,
         home: &std::path::Path,
         vendor: WebVendor,
         expected_generation: u64,
@@ -814,7 +873,7 @@ impl WebLoginSessions {
     ) -> Result<String, String> {
         #[cfg(target_os = "android")]
         {
-            let _ = (home, login_id);
+            let _ = (app, home, login_id);
             // 同一时刻只允许一个登录/验证会话（登录与验证码共用宿主占位）。
             if let Ok(guard) = self.android.lock() {
                 if !guard.is_empty() {
@@ -853,14 +912,16 @@ impl WebLoginSessions {
         }
         #[cfg(not(target_os = "android"))]
         {
-            self.start_desktop(home, vendor, expected_generation, login_id, slot_owner)
+            self.start_desktop(app, home, vendor, expected_generation, login_id, slot_owner)
         }
     }
 
-    /// 桌面（Windows）登录窗口：独立可见 CDP + 临时 profile。
+    /// 桌面（Windows）登录窗口：原生 WebView2（首选，与 Android WebLoginActivity
+    /// 同构）；WebView2 运行时缺失/窗口创建失败时回落独立 Chromium+CDP（方案 C）。
     #[cfg(not(target_os = "android"))]
     fn start_desktop(
         self: &Arc<Self>,
+        app: &tauri::AppHandle,
         home: &std::path::Path,
         vendor: WebVendor,
         expected_generation: u64,
@@ -868,7 +929,7 @@ impl WebLoginSessions {
         slot_owner: String,
     ) -> Result<String, String> {
         if !cfg!(target_os = "windows") {
-            let _ = (login_id, slot_owner);
+            let _ = (app, login_id, slot_owner);
             return Err("当前平台尚未接入独立登录窗口（仅支持 Windows / Android）".to_string());
         }
         let mut guard = self.lock();
@@ -880,8 +941,47 @@ impl WebLoginSessions {
         let profile_dir = home
             .join("web-login")
             .join(format!("profile-{}", NowStamp::stamp()));
-        let transport = Arc::new(HeadlessChromiumTransport::for_login(profile_dir.clone()));
-        let browser = Arc::new(CdpBrowser::new(transport));
+
+        let url = vendor.login_url().to_string();
+        // 只在登录页 origin 上安装观察脚本：子帧/中间跳转页不会执行它（R14-05）。
+        let login_origin = tauri::Url::parse(vendor.login_url())
+            .ok()
+            .map(|url| {
+                format!(
+                    "{}://{}{}",
+                    url.scheme(),
+                    url.host_str().unwrap_or_default(),
+                    url.port()
+                        .map(|port| format!(":{port}"))
+                        .unwrap_or_default()
+                )
+            })
+            .unwrap_or_default();
+        let init_script = format!(
+            "if (window === window.top && location.origin === {}) {{ try {{ void ({}); }} catch (e) {{}} }}",
+            serde_json::to_string(&login_origin).unwrap_or_else(|_| "\"\"".to_string()),
+            login::spec(vendor).extract_js
+        );
+        // 方案 W：原生 WebView2 窗口（不依赖本机 Chrome/Edge）。失败回落 CDP。
+        let browser = match crate::web_login_window::WebviewLogin::open(
+            app,
+            &format!("web-login-{id}"),
+            &format!("{} 登录", vendor.label()),
+            &url,
+            &init_script,
+            profile_dir.clone(),
+        ) {
+            Ok(webview) => Arc::new(LoginBrowser::Webview(Arc::new(webview))),
+            Err(error) => {
+                tracing::warn!(
+                    vendor = vendor.id(),
+                    %error,
+                    "WebView2 登录窗口不可用，回落独立 Chromium（需本机 Chrome/Edge）"
+                );
+                let transport = Arc::new(HeadlessChromiumTransport::for_login(profile_dir.clone()));
+                Arc::new(LoginBrowser::cdp(Arc::new(CdpBrowser::new(transport))))
+            }
+        };
         let (startup_tx, startup) = tokio::sync::watch::channel(false);
         let submit = Arc::new(tokio::sync::Mutex::new(()));
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -904,27 +1004,6 @@ impl WebLoginSessions {
         };
         guard.insert(id.clone(), session);
         drop(guard);
-
-        let url = vendor.login_url().to_string();
-        // 只在登录页 origin 上安装观察脚本：子帧/中间跳转页不会执行它（R14-05）。
-        let login_origin = tauri::Url::parse(vendor.login_url())
-            .ok()
-            .map(|url| {
-                format!(
-                    "{}://{}{}",
-                    url.scheme(),
-                    url.host_str().unwrap_or_default(),
-                    url.port()
-                        .map(|port| format!(":{port}"))
-                        .unwrap_or_default()
-                )
-            })
-            .unwrap_or_default();
-        let init_script = format!(
-            "if (window === window.top && location.origin === {}) {{ try {{ void ({}); }} catch (e) {{}} }}",
-            serde_json::to_string(&login_origin).unwrap_or_else(|_| "\"\"".to_string()),
-            login::spec(vendor).extract_js
-        );
         let sessions = self.clone();
         let startup_id = id.clone();
         tauri::async_runtime::spawn(async move {
@@ -1428,7 +1507,7 @@ impl WebLoginSessions {
 fn dispatch_desktop_close(
     jobs: &DesktopCloseJobs,
     session: &str,
-    browser: Arc<CdpBrowser>,
+    browser: Arc<LoginBrowser>,
     profile_dir: std::path::PathBuf,
     closed_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) {
