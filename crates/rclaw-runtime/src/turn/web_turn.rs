@@ -947,6 +947,19 @@ impl TurnManager {
             // 返回（glm.rs 已在发送侧重铸一次；二次失效罕见），不进账号续期
             //（r1-P0-3）。
             && !commit_lease.fingerprint().starts_with("glm-guest:")
+            // r2-P1-b / r3-P1-b：清言 access-only 手机凭据（无 refresh）不进
+            // 续期——refresh_for 会拿「本地缺 refresh_token」配置错误覆盖原始
+            // AuthExpired，终态既不清凭据也不发草稿恢复通知。判据只对清言
+            // 成立：其余可续期厂商（Z.ai）用现有 token 续期、无 refresh 字段，
+            // 加同条件会把它们的续期机会截断（r3 实证回归）。快照按租约
+            // 代际取，避免续期判定读到换代后的材料。
+            && (model.vendor() != rclaw_llm::web::WebVendor::Glm
+                || web
+                    .credential_snapshot(model.vendor())
+                    .filter(|(_, generation)| *generation == commit_lease.generation())
+                    .is_some_and(|(credential, _)| {
+                        credential.get("refresh_token").is_some()
+                    }))
         {
             let expected_generation = commit_lease.generation();
             let expected_fingerprint = commit_lease.fingerprint().to_string();
@@ -1272,6 +1285,11 @@ impl TurnManager {
                 // 明确登录失效（刷新后仍 401）：按原代际清除凭据并通知前端
                 // 重新登录（草稿由前端保留）。代际已变说明是换号/清除，不重复处理。
                 // 执行取消不是「上游判定失效」：取消期间不得据此清除凭据（B5）。
+                // r2-P0-1：游客租约（glm-guest: 前缀）**不得进入清除**——本次
+                // 发送根本没用到槽里的凭据（旧网页凭据/过期无 refresh 手机凭据
+                // 属于账号身份），按游客 401 清掉等于把失败归到账号清除流程；
+                // 空槽还可能推进代际并误弹「清言登录已失效」。游客 401 保留
+                // 原错误结束本轮。
                 if !cancel.is_cancelled()
                     && matches!(
                         error,
@@ -1281,6 +1299,7 @@ impl TurnManager {
                         }
                     )
                     && commit_lease.check()
+                    && !commit_lease.fingerprint().starts_with("glm-guest:")
                 {
                     let vendor = model.vendor();
                     let generation = commit_lease.generation();

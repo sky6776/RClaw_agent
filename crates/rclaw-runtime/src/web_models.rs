@@ -678,8 +678,9 @@ impl WebModels {
     /// 普通会话清言的发送身份（同一把厂商锁内计算，r1-P0-2/3/7）：
     /// - 手机凭据且（有效 或 已知过期但持有 refresh）→ 账号身份；
     /// - 其余（无凭据/旧 web 凭据/过期且缺 refresh）→ 游客身份
-    ///   `glm-guest:<publish_id 前16>`（空凭据 publish_id 哈希固定 → 进程内
-    ///   稳定；重启后变化，旧票按既有规则拒绝）。
+    ///   `glm-guest:<publish_id 前16>`（空凭据 publish_id 哈希固定 → 跨进程、
+    ///   跨安装一致；同值只能证明游客类别，不见证原游客 token/设备——待
+    ///   发送票拒绝跨进程重投是刻意的保守口径，r2-P2）。
     ///
     /// 手机凭据已知过期但持有 refresh 的快照仍是账号身份：轮首 ensure_ready
     /// 先续期（r1-P0-4），到签票/租约时凭据已刷新。
@@ -688,11 +689,9 @@ impl WebModels {
         credential: Option<WebCredential>,
     ) -> (WebCredential, String) {
         debug_assert_eq!(vendor, WebVendor::Glm);
-        let phone_usable = credential.as_ref().is_some_and(|c| {
-            rclaw_llm::web::vendors::glm::is_phone_credential(c)
-                && (!c.expired(now_secs()) || c.get("refresh_token").is_some())
-        });
-        if let Some(credential) = credential.filter(|_| phone_usable) {
+        if let Some(credential) =
+            credential.filter(|credential| Self::phone_credential_usable(vendor, Some(credential)))
+        {
             let fingerprint = account_fingerprint(vendor, &credential);
             return (credential, fingerprint);
         }
@@ -700,6 +699,56 @@ impl WebModels {
         let id = credential_publish_id(vendor, &guest);
         let fingerprint = format!("glm-guest:{}", &id[..16.min(id.len())]);
         (guest, fingerprint)
+    }
+
+    /// Glm「可用 app 手机号账号凭据」判据（按凭据本体判定，锁内/锁外通用）：
+    /// 手机凭据且（未过期 或 持有 refresh）。聊天身份分流
+    ///（[`Self::chat_identity_locked`]）与目录写侧（[`Self::refresh_catalog`]）
+    /// 共用（r2-P1-a：写侧传输凭据与落盘键必须同锁同判据选定）。
+    fn phone_credential_usable(vendor: WebVendor, credential: Option<&WebCredential>) -> bool {
+        vendor == WebVendor::Glm
+            && credential.is_some_and(|credential| {
+                rclaw_llm::web::vendors::glm::is_phone_credential(credential)
+                    && (!credential.expired(now_secs())
+                        || credential.get("refresh_token").is_some())
+            })
+    }
+
+    /// 目录刷新材料（r2-P1-a）：给定厂商与槽内凭据，在同锁内选定传输凭据
+    /// 与落盘键两个产物。与读侧 [`Self::chat_catalog_key`] 同判据——Glm
+    /// 只有可用手机凭据走账号键；旧 web 凭据 / 过期无 refresh 的手机凭据
+    /// 与无凭据一样走固定游客键 `glm-guest`（glm.rs catalog 按游客 token
+    /// 拉取），否则游客目录被写进旧账号键（读侧拿不到），或拿过期账号
+    /// 令牌请求目录（连游客刷新都不发起）。返回 None = 无凭据且非游客
+    /// 厂商（调用方抛 AuthExpired）。
+    fn catalog_refresh_material(
+        vendor: WebVendor,
+        credential: Option<WebCredential>,
+    ) -> Option<(WebCredential, String)> {
+        let glm_guest = || {
+            Some((
+                rclaw_llm::WebCredential::new(WebVendor::Glm, std::collections::BTreeMap::new()),
+                "glm-guest".to_string(),
+            ))
+        };
+        match credential {
+            Some(credential) if vendor == WebVendor::Glm => {
+                if Self::phone_credential_usable(vendor, Some(&credential)) {
+                    let fingerprint = account_fingerprint(vendor, &credential);
+                    Some((credential, fingerprint))
+                } else {
+                    glm_guest()
+                }
+            }
+            Some(credential) => {
+                let fingerprint = account_fingerprint(vendor, &credential);
+                Some((credential, fingerprint))
+            }
+            // 清言游客模式（§33.6）：未登录也拉目录（glm.rs catalog 走游客
+            // token）；指纹用固定合成身份，快照键稳定。
+            None if vendor == WebVendor::Glm => glm_guest(),
+            None => None,
+        }
     }
 
     /// 普通会话闸门：与 [`Self::with_credential_gate`] 同锁序同屏障语义，但
@@ -859,6 +908,15 @@ impl WebModels {
                 .is_some_and(|account| Self::app_account_usable(&account))
     }
 
+    /// 账号作用域（群聊席位/群聊总结/多模型广播派发）的**凭据本体**准入判据
+    ///（r3-P0）：非 Glm 恒可；Glm 要求这份凭据是可用手机账号——glm::chat 对
+    /// 旧网页凭据实际改走游客 token，账号票面授权不得以游客身份外发。供
+    /// 「与租约同一份快照凭据」的派发前复核使用；槽位级布尔用
+    /// [`Self::has_app_account`]。
+    pub fn account_scope_credential_ok(vendor: WebVendor, credential: &WebCredential) -> bool {
+        vendor != WebVendor::Glm || Self::phone_credential_usable(vendor, Some(credential))
+    }
+
     /// 按给定账号指纹解析模型（不取厂商锁：供 [`Self::with_credential_gate`] 闭包使用）。
     pub fn resolve_at_fingerprint(&self, canonical: &str, fingerprint: &str) -> Option<WebModel> {
         // 游客发送指纹（glm-guest:<id>，票据冻结值）映射到固定目录键
@@ -877,9 +935,20 @@ impl WebModels {
             .read()
             .map(|registry| registry.models(vendor, Some(fingerprint)))
             .unwrap_or_else(|_| rclaw_llm::web::catalog::builtin_catalog(vendor));
-        models
+        let found = models
             .into_iter()
-            .find(|model| model.canonical == canonical)
+            .find(|model| model.canonical == canonical);
+        // r3-P1-c：账号态能力契约与 models() 同源（旧存量快照/内置清单同样收敛）。
+        if vendor == WebVendor::Glm && self.has_app_account(vendor) {
+            found.map(|model| {
+                Self::clamp_glm_account_contract(vec![model])
+                    .into_iter()
+                    .next()
+                    .expect("clamp preserves entries")
+            })
+        } else {
+            found
+        }
     }
 
     pub fn generation(&self, vendor: WebVendor) -> u64 {
@@ -1441,10 +1510,36 @@ impl WebModels {
     /// 当前展示的模型清单（live 同账号优先，否则内置 fallback）。
     pub fn models(&self, vendor: WebVendor) -> Vec<WebModel> {
         let fingerprint = self.chat_catalog_key(vendor);
-        self.catalogs
+        let models = self
+            .catalogs
             .read()
             .map(|registry| registry.models(vendor, fingerprint.as_deref()))
-            .unwrap_or_else(|_| rclaw_llm::web::catalog::builtin_catalog(vendor))
+            .unwrap_or_else(|_| rclaw_llm::web::catalog::builtin_catalog(vendor));
+        if vendor == WebVendor::Glm && self.has_app_account(vendor) {
+            Self::clamp_glm_account_contract(models)
+        } else {
+            models
+        }
+    }
+
+    /// 清言账号态的目录能力契约（r3-P1-c）：llj ChatRequestParam 不携带
+    /// selected_model/chat_mode/联网字段——账号态下无论目录来源（live 刷新/
+    /// 回退/旧版存量快照/内置清单），思考档与联网能力一律收敛为「off 档 +
+    /// 无联网」。模型条目列表形状保留：派发忽略所选模型，收缩列表会破坏
+    /// 未决票据的按指纹解析；能力面收敛后用户不再能选中「会被静默忽略」
+    /// 的思考档/联网选项。
+    fn clamp_glm_account_contract(models: Vec<WebModel>) -> Vec<WebModel> {
+        models
+            .into_iter()
+            .map(|mut model| {
+                model.thinking_levels = vec!["off".to_string()];
+                model.web_search = false;
+                // r4-P2：旧版存量快照可能带非 off 的 default_thinking——
+                // normalize_effort(None) 会沿用它，一并在读侧收敛。
+                model.default_thinking = None;
+                model
+            })
+            .collect()
     }
 
     pub fn catalog_is_live(&self, vendor: WebVendor) -> bool {
@@ -1531,26 +1626,13 @@ impl WebModels {
                     message: format!("{} 登录态正在变更，请稍后重试", vendor.label()),
                 });
             }
-            let (credential, fingerprint) = match guard.credential.clone() {
-                Some(credential) => {
-                    let fingerprint = account_fingerprint(vendor, &credential);
-                    (credential, fingerprint)
-                }
-                // 清言游客模式（§33.6）：未登录也拉目录（glm.rs catalog 走
-                // 游客 token）；指纹用固定合成身份，快照键稳定。
-                None if vendor == WebVendor::Glm => (
-                    rclaw_llm::WebCredential::new(
-                        WebVendor::Glm,
-                        std::collections::BTreeMap::new(),
-                    ),
-                    "glm-guest".to_string(),
-                ),
-                None => {
-                    return Err(LlmError::Web {
-                        kind: WebErrorKind::AuthExpired,
-                        message: format!("{} 尚未登录，无法刷新模型列表", vendor.label()),
-                    });
-                }
+            let Some((credential, fingerprint)) =
+                Self::catalog_refresh_material(vendor, guard.credential.clone())
+            else {
+                return Err(LlmError::Web {
+                    kind: WebErrorKind::AuthExpired,
+                    message: format!("{} 尚未登录，无法刷新模型列表", vendor.label()),
+                });
             };
             guard.catalog_seq = guard.catalog_seq.saturating_add(1);
             (credential, fingerprint, guard.generation, guard.catalog_seq)
@@ -2527,6 +2609,54 @@ mod tests {
         let mut credential = WebCredential::new(WebVendor::Glm, fields);
         credential.expires_at = Some(expires_at);
         credential
+    }
+
+    /// r2-P1-a 回归：目录**写侧**材料与读侧 chat_catalog_key 同判据——
+    /// 旧 web 凭据与过期无 refresh 的手机凭据都走固定游客键（此前
+    /// Some(credential) 一律按账号键落盘：游客目录写进旧账号键读不到；
+    /// 过期无 refresh 拿过期令牌请求目录、连游客刷新都不发起）。验证两个
+    /// 产物：用于请求的凭据 + 落盘键。
+    #[test]
+    fn catalog_refresh_material_splits_guest_fallback_states() {
+        let vendor = WebVendor::Glm;
+
+        // 可用手机凭据：账号键 + 同一份凭据透传。
+        let (credential, key) = WebModels::catalog_refresh_material(
+            vendor,
+            Some(phone_credential(now_secs() + 3600, true)),
+        )
+        .unwrap();
+        assert!(key != "glm-guest" && !key.is_empty());
+        assert!(rclaw_llm::web::vendors::glm::is_phone_credential(
+            &credential
+        ));
+
+        // 过期无 refresh：游客键 + 合成空凭据（glm.rs 按游客 token 拉取）。
+        let (credential, key) = WebModels::catalog_refresh_material(
+            vendor,
+            Some(phone_credential(now_secs() - 10, false)),
+        )
+        .unwrap();
+        assert_eq!(key, "glm-guest");
+        assert!(credential.fields.is_empty());
+
+        // 旧 web 凭据：游客键（修复前会落进旧账号键）。
+        let (_, key) =
+            WebModels::catalog_refresh_material(vendor, Some(credential_with_id(vendor))).unwrap();
+        assert_eq!(key, "glm-guest");
+
+        // 无凭据：Glm 游客可拉；非 Glm 返回 None（AuthExpired 路径）。
+        let (_, key) = WebModels::catalog_refresh_material(vendor, None).unwrap();
+        assert_eq!(key, "glm-guest");
+        assert!(WebModels::catalog_refresh_material(WebVendor::Zai, None).is_none());
+
+        // 非 Glm 有凭据照旧账号键。
+        let (_, key) = WebModels::catalog_refresh_material(
+            WebVendor::Zai,
+            Some(credential_with_id(WebVendor::Zai)),
+        )
+        .unwrap();
+        assert!(key != "glm-guest" && !key.is_empty());
     }
 
     /// 方案 B：外发票面指纹按厂商分流——Glm 走聊天身份（游客=

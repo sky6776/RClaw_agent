@@ -139,6 +139,11 @@ export default function GlmPhoneLoginDialog({
     }
   };
 
+  // r2-P1-4：登录提交期间关闭/输入一律禁用——同一文档已发出的登录请求
+  // 仍会落库（后端保存凭据），「点了取消却登录成功」的语义不可撤销；
+  // 提交有 30s 上限，结束（成功关闭 / 失败复位）后恢复交互。
+  const submitting = busy === "login";
+
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4">
       <div
@@ -152,7 +157,8 @@ export default function GlmPhoneLoginDialog({
           <button
             type="button"
             onClick={onClose}
-            className="rounded px-1 text-gray-400 hover:text-gray-200"
+            disabled={submitting}
+            className="rounded px-1 text-gray-400 hover:text-gray-200 disabled:cursor-not-allowed disabled:opacity-40"
             aria-label="关闭"
           >
             ✕
@@ -174,7 +180,8 @@ export default function GlmPhoneLoginDialog({
             placeholder="手机号"
             inputMode="numeric"
             autoComplete="tel"
-            className="min-w-0 flex-1 rounded-md border border-[#2a2f3a] bg-[#0f131b] px-3 py-2 text-sm outline-none focus:border-[#4a5468]"
+            disabled={submitting}
+            className="min-w-0 flex-1 rounded-md border border-[#2a2f3a] bg-[#0f131b] px-3 py-2 text-sm outline-none focus:border-[#4a5468] disabled:cursor-not-allowed disabled:opacity-60"
           />
           <button
             type="button"
@@ -192,13 +199,11 @@ export default function GlmPhoneLoginDialog({
             setCode(event.target.value.replace(/\D/g, ""));
             setError(null);
           }}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") void submitLogin();
-          }}
           placeholder="短信验证码"
           inputMode="numeric"
           autoComplete="one-time-code"
-          className="mb-2 w-full rounded-md border border-[#2a2f3a] bg-[#0f131b] px-3 py-2 text-sm outline-none focus:border-[#4a5468]"
+          disabled={submitting}
+          className="mb-2 w-full rounded-md border border-[#2a2f3a] bg-[#0f131b] px-3 py-2 text-sm outline-none focus:border-[#4a5468] disabled:cursor-not-allowed disabled:opacity-60"
         />
         {error && (
           <p role="alert" className="mb-2 break-all text-[11px] text-red-400">
@@ -209,7 +214,8 @@ export default function GlmPhoneLoginDialog({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md border border-[#2a2f3a] px-3 py-1.5 text-xs text-gray-300 hover:bg-[#1a2030]"
+            disabled={submitting}
+            className="rounded-md border border-[#2a2f3a] px-3 py-1.5 text-xs text-gray-300 hover:bg-[#1a2030] disabled:cursor-not-allowed disabled:opacity-40"
           >
             取消
           </button>

@@ -106,10 +106,13 @@ pub fn spec(vendor: WebVendor) -> LoginSpec {
                 "acw_tc",
             ],
             cookies_all: false,
+            // r2-R-E：采集 URL 对齐现行证据路径——旧版 /api/v1/auths/ 与
+            // /api/v2/chat/completions 是改版前探测路径；发送链路实际引用
+            // backend-api/assistant/stream（抓包/探针实证），acw_tc 在该路径
+            // 生效。域级 cookie 也可由 user/info 采到，这里两者都留。
             cookie_urls: &[
                 "https://chatglm.cn/chatglm/user-api/user/info",
-                "https://chatglm.cn/api/v1/auths/",
-                "https://chatglm.cn/api/v2/chat/completions",
+                "https://chatglm.cn/chatglm/backend-api/assistant/stream",
             ],
         },
         WebVendor::Zai => LoginSpec {

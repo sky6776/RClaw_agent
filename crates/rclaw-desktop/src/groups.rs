@@ -1137,14 +1137,20 @@ async fn run_web_member(
         history.clear();
     }
     // 派发前复核「仍是入轮时那份凭据」：账号指纹 + 持久凭据发布身份。
-    let live_ok = web
-        .credential_snapshot(vendor)
-        .map(|(credential, _)| {
-            rclaw_llm::web::catalog::account_fingerprint(vendor, &credential) == frozen.fingerprint
-                && rclaw_runtime::web_models::credential_publish_id(vendor, &credential)
-                    == frozen.publish_id
-        })
-        .unwrap_or(false);
+    // r2-P0-2：清言账号作用域还要求手机凭据可用——glm::chat 对旧网页凭据
+    // 实际改走游客 token，账号票面授权不得以游客身份外发；不满足按登录态
+    // 变化拒绝。
+    let account_scope_ok = vendor != rclaw_llm::web::WebVendor::Glm || web.has_app_account(vendor);
+    let live_ok = account_scope_ok
+        && web
+            .credential_snapshot(vendor)
+            .map(|(credential, _)| {
+                rclaw_llm::web::catalog::account_fingerprint(vendor, &credential)
+                    == frozen.fingerprint
+                    && rclaw_runtime::web_models::credential_publish_id(vendor, &credential)
+                        == frozen.publish_id
+            })
+            .unwrap_or(false);
     if !live_ok || frozen.fingerprint.is_empty() {
         room.push_activity(
             "needs_confirm",
@@ -1964,13 +1970,21 @@ pub async fn group_summarize(
         RoomMember::Web(member) => {
             let web = web.as_ref().ok_or("免费网页模型未启用")?;
             let vendor = rclaw_llm::web::WebVendor::from_id(&member.vendor).ok_or("未知厂商")?;
-            let (fingerprint, confirmed_generation) = match web.credential_snapshot(vendor) {
-                Some((credential, generation)) => (
-                    rclaw_llm::web::catalog::account_fingerprint(vendor, &credential),
-                    generation,
-                ),
-                None => (String::new(), 0),
-            };
+            let (fingerprint, confirmed_generation, snapshot_ok) =
+                match web.credential_snapshot(vendor) {
+                    Some((credential, generation)) => (
+                        rclaw_llm::web::catalog::account_fingerprint(vendor, &credential),
+                        generation,
+                        // r3-P0-①：总结派发同账号作用域闸门——已存绑定（跨重启/
+                        // 旧确认）不能让旧网页凭据以游客 token 外发房间内容；
+                        // 用与租约同一份快照凭据校验手机来源，不满足按未确认处理。
+                        rclaw_runtime::web_models::WebModels::account_scope_credential_ok(
+                            vendor,
+                            &credential,
+                        ),
+                    ),
+                    None => (String::new(), 0, false),
+                };
             // C2（R3 P1-02）：绑定按「目标席位 + 完整提示词」授权；同厂商的另一个
             // 席位或改名后的席位都不能共用这份确认。
             let summary_scope = format!("{}/summary/{}", room.id, member_id);
@@ -1983,21 +1997,22 @@ pub async fn group_summarize(
                 let empty_digest = rclaw_llm::web::web_history_digest(&empty_history);
                 rclaw_llm::web::web_payload_digest(&empty_digest, &prompt, &[])
             };
-            let confirmed_ok = confirmed
-                .as_ref()
-                .map(|binding| {
-                    binding.get("fingerprint").and_then(|value| value.as_str())
-                        == Some(fingerprint.as_str())
-                        && binding.get("generation").and_then(|value| value.as_u64())
-                            == Some(confirmed_generation)
-                        && binding
-                            .get("payload_digest")
-                            .and_then(|value| value.as_str())
-                            == Some(prompt_digest.as_str())
-                        && binding.get("member_id").and_then(|value| value.as_str())
-                            == Some(member_id)
-                })
-                .unwrap_or(false);
+            let confirmed_ok = snapshot_ok
+                && confirmed
+                    .as_ref()
+                    .map(|binding| {
+                        binding.get("fingerprint").and_then(|value| value.as_str())
+                            == Some(fingerprint.as_str())
+                            && binding.get("generation").and_then(|value| value.as_u64())
+                                == Some(confirmed_generation)
+                            && binding
+                                .get("payload_digest")
+                                .and_then(|value| value.as_str())
+                                == Some(prompt_digest.as_str())
+                            && binding.get("member_id").and_then(|value| value.as_str())
+                                == Some(member_id)
+                    })
+                    .unwrap_or(false);
             if !confirmed_ok {
                 room.push_activity(
                     "needs_confirm",
@@ -2039,7 +2054,16 @@ pub async fn group_summarize(
             let (provider, lease) = web
                 .provider(&model, effort, search, None)
                 .map_err(|error| safe_web_error(&error))?;
-            if lease.generation() != confirmed_generation {
+            // r5-P0 同类预防：确认与派发之间凭据可能轮换——同代际不等于同
+            // 身份，核对实际租约指纹与 provider 凭据本体（旧网页凭据会被
+            // glm::chat 分流到游客 token）。
+            if lease.generation() != confirmed_generation
+                || lease.fingerprint() != fingerprint
+                || !rclaw_runtime::web_models::WebModels::account_scope_credential_ok(
+                    vendor,
+                    provider.credential(),
+                )
+            {
                 drop(lease);
                 return Err("登录态已变化，请重新确认外发".to_string());
             }

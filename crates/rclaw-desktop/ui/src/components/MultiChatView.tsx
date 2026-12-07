@@ -4,6 +4,7 @@ import {
   effortLabel,
   type MultiChatDto,
   type MultiPreviewDto,
+  type WebModelDto,
   type WebVendorDto,
 } from "../lib/api";
 import { useBackClose } from "../lib/backNav";
@@ -44,6 +45,28 @@ function timeLabel(ts: number): string {
   return `${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
+/** 厂商小 logo（r3-UI-D/E）：会话列表/详情头部区分对话归属；轮次未结束时闪烁。 */
+function VendorBadge({
+  vendor,
+  pulse,
+}: {
+  vendor?: WebVendorDto;
+  pulse?: boolean;
+}) {
+  if (!vendor) return null;
+  return (
+    <span
+      title={vendor.label}
+      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[9px] text-white ${
+        pulse ? "animate-pulse" : ""
+      }`}
+      style={{ backgroundColor: vendor.color }}
+    >
+      {vendor.badge}
+    </span>
+  );
+}
+
 export default function MultiChatView({
   onClose,
   onError,
@@ -59,6 +82,12 @@ export default function MultiChatView({
   >([]);
   const [listOpen, setListOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  /** 添加面板选中的模型（r3-UI-C：加时即选档位/联网；加后的「编辑」保留可再调）。 */
+  const [picked, setPicked] = useState<{ vendorId: string; model: WebModelDto } | null>(
+    null,
+  );
+  const [addEffort, setAddEffort] = useState("");
+  const [addSearch, setAddSearch] = useState(false);
   /** 草稿按会话隔离（R24-09）：切页/新建不会把 A 的正文带进 B。 */
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   /** 已确认删除的会话 ID（R25-10）：迟到的详情回执不得把它们加回列表/选中。 */
@@ -536,6 +565,21 @@ export default function MultiChatView({
   useBackClose(edit !== null, () => setEdit(null));
   useBackClose(summaryOpen, () => setSummaryOpen(false));
   useBackClose(addOpen, () => setAddOpen(false));
+  // 面板收起即复位选型（重开时从默认档开始）。
+  useEffect(() => {
+    if (!addOpen) {
+      setPicked(null);
+      setAddEffort("");
+      setAddSearch(false);
+    }
+  }, [addOpen]);
+  // r4-P2：切会话/新建复位选型——选型只对发起时的会话有效，跨会话保留
+  // 会造成「A 会话选的档位被写进 B」的错觉。
+  useEffect(() => {
+    setPicked(null);
+    setAddEffort("");
+    setAddSearch(false);
+  }, [chat?.id]);
   useBackClose(listOpen, () => setListOpen(false));
   useBackClose(activeParticipant !== null, () => {
     setActiveParticipant(null);
@@ -678,16 +722,30 @@ export default function MultiChatView({
     }
   };
 
-  const add = async (vendorId: string, model: string) => {
+  const add = async (
+    vendorId: string,
+    model: string,
+    effort: string | null,
+    search: boolean,
+  ) => {
     // 只写当前**已加载**的会话（R26-07）：详情失败/加载中时旧页面不能把
     // 参与者写进尚未加载的目标会话。
     const target = chat?.id;
     if (!target || target !== chatIdRef.current) return;
     setBusy(true);
     try {
-      const detail = await api.multiChatAddParticipant(target, vendorId, model);
+      const detail = await api.multiChatAddParticipant(
+        target,
+        vendorId,
+        model,
+        effort,
+        search,
+      );
       applyChat(detail);
       setAddOpen(false);
+      setPicked(null);
+      setAddEffort("");
+      setAddSearch(false);
     } catch (error) {
       onError?.(String(error));
     } finally {
@@ -1097,16 +1155,29 @@ export default function MultiChatView({
                 const added = chat?.participants.some(
                   (participant) => participant.model === model.canonical,
                 );
+                const pickedHere = picked?.model.canonical === model.canonical;
                 return (
                   <button
                     key={model.canonical}
                     type="button"
                     disabled={busy || added || !detailReady}
                     onClick={() => {
-                      if (!detailReady) return;
-                      void add(vendor.id, model.canonical);
+                      if (pickedHere) {
+                        setPicked(null);
+                        setAddEffort("");
+                        setAddSearch(false);
+                        return;
+                      }
+                      // r3-UI-C：点选模型（不立即添加），下方先选档位/联网。
+                      setPicked({ vendorId: vendor.id, model });
+                      setAddEffort(model.default_thinking ?? "");
+                      setAddSearch(false);
                     }}
-                    className="mr-1 mb-1 rounded-md border border-[#2a2f3a] px-2 py-1 text-[11px] text-gray-300 hover:bg-[#1a2030] disabled:opacity-40"
+                    className={`mr-1 mb-1 rounded-md border px-2 py-1 text-[11px] text-gray-300 hover:bg-[#1a2030] disabled:opacity-40 ${
+                      pickedHere
+                        ? "border-indigo-400/60 bg-[#1a2030]"
+                        : "border-[#2a2f3a]"
+                    }`}
                   >
                     {model.label}
                     {added ? " ✓" : ""}
@@ -1115,6 +1186,58 @@ export default function MultiChatView({
               })}
             </div>
           ))}
+          {/* r3-UI-C：加时即选档位/联网——加完后的「编辑参与者」保留可再调。 */}
+          {picked && (
+            <div className="mt-1 flex flex-wrap items-center gap-2 rounded-md border border-indigo-400/30 bg-[#12151d] px-2 py-1.5">
+              <span className="max-w-[45%] truncate text-[11px] text-gray-300">
+                {picked.model.label}
+              </span>
+              <label className="flex items-center gap-1 text-[11px] text-gray-400">
+                <input
+                  type="checkbox"
+                  checked={addSearch && picked.model.web_search}
+                  disabled={busy || !detailReady || !picked.model.web_search}
+                  onChange={(event) => setAddSearch(event.target.checked)}
+                />
+                联网搜索（仅在模型声明支持时可用）
+              </label>
+              <select
+                value={addEffort}
+                onChange={(event) => setAddEffort(event.target.value)}
+                disabled={busy || !detailReady || !picked.model.thinking_levels.length}
+                aria-label="思考档位"
+                title={
+                  picked.model.thinking_levels.length
+                    ? undefined
+                    : "该模型的思考强度不可调"
+                }
+                className="rounded border border-[#2a2f3a] bg-[#0f131b] px-1.5 py-0.5 text-[11px] disabled:opacity-40"
+              >
+                <option value="">默认档位</option>
+                {picked.model.thinking_levels.map((level) => (
+                  <option key={level} value={level}>
+                    {effortLabel(level)}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={busy || !detailReady}
+                onClick={() => {
+                  if (!picked) return;
+                  void add(
+                    picked.vendorId,
+                    picked.model.canonical,
+                    addEffort || null,
+                    addSearch && picked.model.web_search,
+                  );
+                }}
+                className="ml-auto rounded-md bg-indigo-500 px-2 py-1 text-[11px] text-white hover:bg-indigo-600 disabled:opacity-40"
+              >
+                添加
+              </button>
+            </div>
+          )}
           {freeModels.length === 0 && (
             <p className="text-xs text-gray-500">模型列表为空，请先在模型菜单登录。</p>
           )}
@@ -1159,6 +1282,10 @@ export default function MultiChatView({
                   onClick={() => openParticipant(participant.id)}
                   className="mb-1 flex items-center gap-1.5 text-left"
                 >
+                  <VendorBadge
+                    vendor={vendors.find((item) => item.id === participant.vendor)}
+                    pulse={streaming}
+                  />
                   <span className="truncate text-xs font-medium">
                     {participant.label}
                   </span>
@@ -1325,6 +1452,7 @@ export default function MultiChatView({
             >
               ←
             </button>
+            <VendorBadge vendor={activeVendor} pulse={activeStreaming} />
             <div className="min-w-0 truncate text-sm">{active.label}</div>
             <button
               type="button"

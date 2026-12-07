@@ -344,9 +344,8 @@ pub const MAX_ERROR_BODY: usize = 4 * 1024;
 pub(crate) async fn error_status(response: reqwest::Response, vendor: &str) -> LlmError {
     let code = response.status().as_u16();
     let body = read_capped_body(response, MAX_ERROR_BODY).await;
-    let classified = safe_error_code(&body)
-        .as_deref()
-        .and_then(super::vendors::util::classify_code);
+    // r4-P0：归类用原文候选（未知值参与分类不透出），显示用码表门槛。
+    let classified = classify_error_candidates(&body);
     let web = |kind: WebErrorKind, message: String| LlmError::Web { kind, message };
     match code {
         401 => web(
@@ -439,11 +438,14 @@ pub async fn read_capped_body(mut response: reqwest::Response, limit: usize) -> 
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// 从上游 JSON 正文里提取白名单安全错误码；提取不到返回 None。
-///
-/// 绝不把正文写进错误链：只允许 `[A-Za-z0-9_.:-]`，长度 ≤ 64。
-fn safe_error_code(body: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+/// 上游 JSON 正文里的错误码候选（**原文**）：顶层 `code`/`error_code`/
+/// `error_type`/`biz_code`/`status` 与嵌套 `error`/`data` 的同名键，按序收集。
+/// 原文只用于本地归类；显示出口另经
+/// [`crate::web::vendors::util::KNOWN_VENDOR_CODES`] 码表门槛。
+fn error_code_candidates(body: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
     let mut candidates: Vec<&serde_json::Value> = Vec::new();
     for key in ["code", "error_code", "error_type", "biz_code", "status"] {
         if let Some(value) = value.get(key) {
@@ -459,22 +461,32 @@ fn safe_error_code(body: &str) -> Option<String> {
             }
         }
     }
-    for candidate in candidates {
-        let text = match candidate {
-            serde_json::Value::String(text) => text.clone(),
-            serde_json::Value::Number(number) => number.to_string(),
-            _ => continue,
-        };
-        let sanitized = text
-            .chars()
-            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '-'))
-            .take(64)
-            .collect::<String>();
-        if !sanitized.is_empty() {
-            return Some(sanitized);
-        }
-    }
-    None
+    candidates
+        .iter()
+        .filter_map(|candidate| match candidate {
+            serde_json::Value::String(text) => Some(text.clone()),
+            serde_json::Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 从上游 JSON 正文里提取**可显示**的错误码；提取不到返回 None。
+///
+/// r4-P0：与非 2xx 链路同治——只放行 [`KNOWN_VENDOR_CODES`] 码表内的完整
+/// 码值；任意未知码值（号码/令牌/验证码形状）不进入错误链与 UI。
+fn safe_error_code(body: &str) -> Option<String> {
+    use crate::web::vendors::util::KNOWN_VENDOR_CODES;
+    error_code_candidates(body)
+        .into_iter()
+        .find(|text| KNOWN_VENDOR_CODES.contains(&text.as_str()))
+}
+
+/// 归类出口：用**原文**候选依次做关键字归类（未知值参与分类但不透出）。
+fn classify_error_candidates(body: &str) -> Option<WebErrorKind> {
+    error_code_candidates(body)
+        .iter()
+        .find_map(|text| crate::web::vendors::util::classify_code(text))
 }
 
 #[cfg(test)]
@@ -544,6 +556,18 @@ mod tests {
             Some("40003".to_string())
         );
         assert_eq!(safe_error_code("<html>secret</html>"), None);
+        // r4-P0：未知码值（含验证码形状的短数字）不进显示出口——只用于归类。
+        assert_eq!(safe_error_code(r#"{"code":"SOME_UNKNOWN_CODE"}"#), None);
+        assert_eq!(safe_error_code(r#"{"code":4321}"#), None);
+        // 已知码值照常显示；未知值仍能参与关键字归类。
+        assert_eq!(
+            classify_error_candidates(r#"{"code":"permission denied"}"#),
+            Some(WebErrorKind::Forbidden)
+        );
+        assert_eq!(
+            classify_error_candidates(r#"{"code":"SOME_UNKNOWN_CODE"}"#),
+            None
+        );
     }
 
     #[test]

@@ -2104,6 +2104,40 @@ fn summary_payload(
                 return Err(format!("{} 未声明联网搜索能力", model.label));
             }
             let vendor = model.vendor();
+            // r4-P0：清言免费总结同账号作用域——预览/确认冻结的账号指纹必须
+            // 与实际发送身份一致；旧网页凭据会被 glm::chat 分流到游客 token
+            //（方案 B 只在普通会话允许游客发送），在生成预览前拒绝。付费
+            // 分支不受清言身份分流影响，照旧。
+            if vendor == WebVendor::Glm && !web.has_app_account(vendor) {
+                return Err(
+                    "清言免费总结需要清言手机号登录（当前登录态无法承载总结外发）".to_string(),
+                );
+            }
+            // r5-P0：凭据准入、账号指纹与代际取**同一把厂商锁内的已发布
+            // 快照**——分开读 has_app_account 缓存与 account_fingerprint/
+            // generation 会在换号/退出的轮换窗口里接受「旧账号指纹＋新代际」
+            // 的组合；屏障期准入直接拒绝（None）。
+            let (account_fingerprint, credential_generation) = web
+                .with_credential_gate(vendor, |published| {
+                    if !WebModels::account_scope_credential_ok(vendor, &published.credential)
+                        || published.fingerprint.is_empty()
+                    {
+                        // r6-P2：文案按厂商区分——只有清言缺的是「手机号登录」，
+                        // 其它厂商缺账号指纹是另一回事，不得误导去登录清言。
+                        if vendor == WebVendor::Glm {
+                            return Err(
+                                "清言免费总结需要清言手机号登录（当前登录态无法承载总结外发）"
+                                    .to_string(),
+                            );
+                        }
+                        return Err(format!(
+                            "{} 的登录态无法承载总结外发，请重新登录后再试",
+                            vendor.label()
+                        ));
+                    }
+                    Ok((published.fingerprint.clone(), published.generation))
+                })
+                .ok_or_else(|| "登录态不可用或正在变更，请稍后重试".to_string())??;
             let effort = model.normalize_effort(summarizer_effort);
             (
                 format!(
@@ -2112,8 +2146,8 @@ fn summary_payload(
                     model.canonical,
                     effort.unwrap_or_default()
                 ),
-                web.account_fingerprint(vendor).unwrap_or_default(),
-                web.generation(vendor),
+                account_fingerprint,
+                credential_generation,
                 format!("免费 · {}", vendor.label()),
                 model.label.clone(),
             )
@@ -2845,6 +2879,22 @@ fn spawn_attempt(
         };
         let account = web.account_fingerprint(vendor).unwrap_or_default();
         let generation = web.generation(vendor);
+        // r2-P0-2：清言账号作用域要求手机凭据可用——glm::chat 对旧网页凭据
+        // 实际改走游客 token，账号票面授权不得以游客身份外发。
+        if vendor == WebVendor::Glm && !web.has_app_account(vendor) {
+            finish_attempt(
+                &store,
+                &app,
+                &chat_id,
+                &round_id,
+                &run_id,
+                &attempt,
+                "needs_login",
+                failure_reason("needs_login"),
+            );
+            maybe_finish_round(&store, &app, &chat_id, &round_id, &run_id);
+            return;
+        }
         let frozen = attempt
             .projection_json
             .as_deref()
@@ -3560,7 +3610,13 @@ pub async fn multi_chat_summarize(
         let (provider, lease) = web
             .provider(&model, effort, payload.summarizer_search, None)
             .map_err(|error| error.to_string())?;
-        if lease.generation() != payload.credential_generation {
+        // r5-P0：确认与派发之间凭据可能轮换——**同代际不等于同身份**。核对
+        // 实际租约的指纹、代际与 provider 凭据本体（旧网页凭据会被 glm::chat
+        // 分流到游客 token，方案 B 只在普通会话允许游客发送）。
+        if lease.generation() != payload.credential_generation
+            || lease.fingerprint() != payload.account_fingerprint
+            || !WebModels::account_scope_credential_ok(model.vendor(), provider.credential())
+        {
             drop(lease);
             return Err("登录态已变化，请重新确认总结".to_string());
         }

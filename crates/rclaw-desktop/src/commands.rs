@@ -8714,6 +8714,15 @@ pub async fn group_egress_preview(
             vendor.label()
         ));
     }
+    // r2-P0-2：群聊保持账号语义；清言旧网页凭据的账号指纹非空，但 glm::chat
+    // 会按 login_source 实际改走游客 token——账号票面授权不得以游客身份外发。
+    // 账号作用域要求手机凭据可用，旧网页凭据在外发预览前拒绝。
+    if vendor == rclaw_llm::web::WebVendor::Glm && !web.has_app_account(vendor) {
+        return Err(format!(
+            "{} 的账号身份无法确认，请重新登录后再试",
+            vendor.label()
+        ));
+    }
     let generation = web.generation(vendor);
     let preview_id = format!(
         "gp-{}-{}",
@@ -8878,6 +8887,14 @@ pub async fn group_confirm_web_egress(
     };
     let fingerprint = rclaw_llm::web::catalog::account_fingerprint(vendor, &credential_snapshot);
     if fingerprint.is_empty() {
+        return Err(format!(
+            "{} 的账号身份无法确认，请重新登录后再试",
+            vendor.label()
+        ));
+    }
+    // r2-P0-2：同预览——清言账号作用域要求手机凭据可用（旧网页凭据实际
+    // 以游客 token 发送）。
+    if vendor == rclaw_llm::web::WebVendor::Glm && !web.has_app_account(vendor) {
         return Err(format!(
             "{} 的账号身份无法确认，请重新登录后再试",
             vendor.label()

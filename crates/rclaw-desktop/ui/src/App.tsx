@@ -3837,7 +3837,11 @@ ${event.payload.command}
                 onImportBundle={importBundle}
                 onOpenBotChat={(name) => openChatChecked(`bot-${name}`)}
                 onOpenGroupCreate={() => setGroupCreateOpen(true)}
-                onOpenMultiChat={() => setMultiOpen(true)}
+                // 窄屏（r4-P1）：抽屉 z 高于对比页，开对比页必须一并关抽屉。
+                onOpenMultiChat={() => {
+                  setDrawerOpen(false);
+                  setMultiOpen(true);
+                }}
                 onManageBots={() => openSettings("bots")}
                 onOpenActivity={() => openActivity("tasks")}
                 onOpenBrowser={() => {
@@ -3902,7 +3906,10 @@ ${event.payload.command}
               onImportBundle={importBundle}
               onOpenBotChat={(name) => openChatChecked(`bot-${name}`)}
               onOpenGroupCreate={() => setGroupCreateOpen(true)}
-                onOpenMultiChat={() => setMultiOpen(true)}
+                onOpenMultiChat={() => {
+                  setDrawerOpen(false);
+                  setMultiOpen(true);
+                }}
               onManageBots={() => openSettings("bots")}
               onOpenActivity={() => openActivity("tasks")}
               loadBots={loadBots}

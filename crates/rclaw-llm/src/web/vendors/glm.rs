@@ -9,10 +9,12 @@
 //! - **WAF 按客户端类别分桶**（§33.6 定案）：app 类（本形状）要求变形时间戳、
 //!   TLS 无要求（rustls 可达）；H5 类（WebView UA+h5 平台）用纯毫秒但硬绑
 //!   Chromium TLS——rustls 不可达；
-//! - **发送/目录走游客 token**：2026-12-05 官网改版后，web 登录签发的 token
-//!   对聊天/续期/目录全部 40102（user/info 身份查询仍可用），而 app 协议
-//!   铸造的游客 token（`user-api/guest/access`，免登录）可正常聊天（探针
-//!   实证 200 SSE）。聊天材料进程级缓存（按凭据指纹），失效自动重铸；
+//! - **发送按身份分流**（方案 B，r2-R-E 更正模块口径）：app 手机验证码
+//!   账号走账号 token（llj 端点，探针 resp_lljdirect.json 实证 200 SSE）；
+//!   无凭据/旧 web 凭据走游客 token（`user-api/guest/access`，免登录）。
+//!   2026-12-05 官网改版后 web 登录签发的 token 对聊天/续期/目录全部
+//!   40102（user/info 身份查询仍可用）。聊天材料进程级缓存（按凭据指纹），
+//!   失效自动重铸；
 //! - `refresh_token` 是根凭据，`access_token` 24h，刷新会轮换 refresh；
 //! - 聊天的 `messages` 只放**当前消息**，历史以 JSON 载荷塞进 text；
 //! - SSE：顶层 `status=init|finish|error`，`parts[].status=init` 是增量、
@@ -277,31 +279,37 @@ impl StreamState {
         //（空对象=无错误，探针 resp_lljdirect.json 三帧全带）——空对象/空串
         // 不是错误，此前按「非 null 即错误」把 llj 每一帧都判成 Forbidden
         //（r30–r32 真机「当前账号无权使用该模型」的真凶）。
-        if let Some(error) = value
-            .get("error")
-            .filter(|error| !error.is_null())
-            .or_else(|| value.get("last_error").filter(|error| !error.is_null()))
-            .filter(|error| {
-                error.as_object().is_some_and(|map| !map.is_empty())
-                    || error.as_str().is_some_and(|text| !text.trim().is_empty())
-            })
-        {
-            let code = error
-                .get("error_code")
-                .and_then(Value::as_str)
-                .or_else(|| error.get("code").and_then(Value::as_str))
-                .unwrap_or("")
-                .to_string();
+        // r2-P0-4：两个字段**各自独立判空**再择取——原 `.or_else` 链会被
+        // `error={}` 短路，同帧非空 `last_error` 被空占位遮住，失败轮次按
+        // 成功落库。缺席/null/空对象/空白串之外的非空形状（数字/布尔/数组）
+        // 一律按真实错误处理。
+        let candidate = real_error_field(value.get("error"))
+            .or_else(|| real_error_field(value.get("last_error")));
+        if let Some(error) = candidate {
+            // r3-P0：显示用码走码表白名单（不合形状=不附码）；**归类**用原文
+            //（原文只进本地白名单归类，内容永不透出）。
+            let (code, classified) = scoped_code(Some(error), value);
             self.business_error = true;
-            self.raw_code = code.clone();
-            self.error = Some(util::classify_code(&code).unwrap_or(WebErrorKind::Forbidden));
+            // r5-P1：本帧既无可显示码也无可归类候选 → 保留既有结果（跨帧
+            // 不降级）；有显示码才更新 raw_code；归类回落到既有分类再回落
+            // Forbidden（本帧带显示码但不可归类时也不把 AuthExpired 降级）。
+            if !code.is_empty() {
+                self.raw_code = code;
+            }
+            self.error = Some(classified.or(self.error).unwrap_or(WebErrorKind::Forbidden));
             return Ok(());
         }
 
         let status = value.get("status").and_then(Value::as_str).unwrap_or("");
         if status == "error" {
+            let (code, classified) = scoped_code(None, value);
             self.business_error = true;
-            self.error.get_or_insert(WebErrorKind::Forbidden);
+            // r2-R-M / r3-P0：status=error 也可读独立的受限码字段；缺码保留
+            // Forbidden 固定分类；message 内容永不透出。跨帧语义同上。
+            if !code.is_empty() {
+                self.raw_code = code;
+            }
+            self.error = Some(classified.or(self.error).unwrap_or(WebErrorKind::Forbidden));
             return Ok(());
         }
         if status == "finish" {
@@ -391,6 +399,52 @@ impl StreamState {
 
 /// 两种回调共用的小别名（避免在方法签名里写两遍完整类型）。
 type Arc2 = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+/// 单个错误字段的真实性判据（r2-P0-4）：缺席 / null / 空对象（llj 空占位）
+/// / 空白串 = 无错误；其余任何非空形状（对象/字符串/数字/布尔/数组）都按
+/// 真实错误处理——未识别的非空形状宁可协议失败，也不静默吞掉。
+fn real_error_field(field: Option<&Value>) -> Option<&Value> {
+    match field {
+        None | Some(Value::Null) => None,
+        Some(value) if value.as_object().is_some_and(|map| map.is_empty()) => None,
+        Some(Value::String(text)) if text.trim().is_empty() => None,
+        Some(value) => Some(value),
+    }
+}
+
+/// 错误帧的码候选（r4-P1）：显示与归类**各自独立**取第一个可用候选——
+/// 缺席/null/错型/空串候选跳过继续找下一键（不遮蔽），嵌套字段优先、顶层
+/// 兜底（嵌套错误无码时仍能读到 `status=error` 帧的顶层码）。返回
+///（显示值【已过 KNOWN_VENDOR_CODES 码表】，归类原文【永不透出】）。
+/// 错误帧的码候选（r4-P1 / r5-P1）：显示与归类**各自独立**取第一个可用
+/// 候选——缺席/null/错型/空串候选跳过继续找（不遮蔽）；嵌套字段优先、顶层
+/// 兜底。显示走 KNOWN_VENDOR_CODES 码表；**归类继续查到首个可识别类别**
+///（不可归类的候选——如 "unknown"——不终止查找，也不让后续有效分类被遮蔽）。
+/// 返回（显示值，本帧归类结果）。
+fn scoped_code(error: Option<&Value>, top: &Value) -> (String, Option<WebErrorKind>) {
+    let mut display = String::new();
+    let mut classified: Option<WebErrorKind> = None;
+    for scope in [error, Some(top)].into_iter().flatten() {
+        for key in ["error_code", "code"] {
+            let Some(value) = scope.get(key) else {
+                continue;
+            };
+            let raw = match value {
+                Value::String(text) if !text.is_empty() => Some(text.clone()),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None, // 缺席/null/错型/空串 → 尝试下一候选
+            };
+            let Some(raw) = raw else { continue };
+            if display.is_empty() {
+                display = util::sanitize_vendor_code(value);
+            }
+            if classified.is_none() {
+                classified = util::classify_code(&raw);
+            }
+        }
+    }
+    (display, classified)
+}
 
 /// 官方 app `kn.l3.b`（2026-12-06 反编译）：毫秒串删掉倒数第 2 位，把剩余
 /// 数字的和 % 10 插回该位——服务端按此格式校验 X-Timestamp（纯毫秒 40012，
@@ -850,6 +904,18 @@ pub async fn phone_login(
         .get("result")
         .filter(|d| !d.is_null())
         .or_else(|| info.get("data").filter(|d| !d.is_null()));
+    // r2-P1-d：手机核实要求**明确非游客**——实测权威字段 `is_guest:false`
+    // 必须在场且为 false；guest 标志缺席时「凭 ID 通过」的兼容语义
+    //（verify_identity_response，旧网页链路沿用）不适用于本路径。
+    if data
+        .and_then(|d| d.get("is_guest"))
+        .and_then(Value::as_bool)
+        != Some(false)
+    {
+        return Err(GlmPhoneLoginError::UnverifiedAccount(
+            "guest_flag_missing".into(),
+        ));
+    }
     if canonical_glm_account_id(data).as_deref() != Some(user_id.as_str()) {
         return Err(GlmPhoneLoginError::UnverifiedAccount("id_mismatch".into()));
     }
@@ -866,16 +932,22 @@ pub async fn phone_login(
     Ok(credential)
 }
 
-/// 掩码号码一致性（`###****####`，前3后4）：长度相等、至少含一个 `*`、
-/// 非 `*` 字符逐位一致。全号/空串/异号都不算一致——掩码是 **token 所属账号**
-/// 的属性，与提交号一致即证明「验证码核对的账号就是返回凭据的账号」。
+/// 掩码号码一致性（r2-P1-d 钉形状）：实测 user/info 掩码是 CN 手机号
+/// `###****####`——总长 11、第 0–2 位与第 7–10 位是**与提交号逐位一致**
+/// 的明文，第 3–6 位恰为 4 个 `*`。全号、全星、星数/位置不符、可见位
+/// 与提交号不一致都拒绝——掩码是 **token 所属账号**的属性，形状+可见位
+/// 一致即证明「验证码核对的账号就是返回凭据的账号」。掩码形状变化时
+/// （新证据）再放宽，不预设兼容。
 fn phone_mask_matches(masked: &str, phone: &str) -> bool {
-    masked.len() == phone.len()
-        && masked.contains('*')
-        && masked
-            .chars()
-            .zip(phone.chars())
-            .all(|(masked_char, digit)| masked_char == '*' || masked_char == digit)
+    masked.len() == 11
+        && phone.len() == 11
+        && masked.chars().enumerate().all(|(index, masked_char)| {
+            if (3..7).contains(&index) {
+                masked_char == '*'
+            } else {
+                masked_char == phone.as_bytes()[index] as char
+            }
+        })
 }
 
 /// 手机登录响应的严格读取：HTTP 非 2xx / 超限 / 非 JSON 一律归分类错误，
@@ -1142,6 +1214,49 @@ pub async fn catalog(
         .and_then(|result| result.get("models"))
         .and_then(Value::as_array)
         .ok_or_else(|| LlmError::BadResponse("智谱清言模型列表缺少 models".to_string()))?;
+    // r2-P1-c：账号分支（llj）的 ChatRequestParam 不携带 selected_model/
+    // chat_mode/联网字段——目录只发布有协议证据的账号默认模型
+    //（result.default.non_vip，探针 resp_phone_catalog.json），不发布思考档
+    // 与联网选择，避免票据展示用户选中的能力、派发时被静默忽略。
+    if account_token.is_some() {
+        // r3-P1-c：default.non_vip 是**必填协议字段**——缺失/错型不硬编码
+        // 回落（只要 models 碰巧含该 id 就会以「证据」名义发布一个未证实
+        // 的默认值），直接按目录协议失败。
+        let default_id = value
+            .get("result")
+            .and_then(|result| result.get("default"))
+            .and_then(|default| default.get("non_vip"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                LlmError::BadResponse("智谱清言账号目录缺少 default.non_vip".to_string())
+            })?;
+        let entry = models
+            .iter()
+            .find(|entry| entry.get("selected_model").and_then(Value::as_str) == Some(default_id));
+        let Some(entry) = entry else {
+            return Err(LlmError::BadResponse(
+                "智谱清言账号目录缺少默认模型".to_string(),
+            ));
+        };
+        let display = entry
+            .get("display_name")
+            .and_then(Value::as_str)
+            .unwrap_or(default_id);
+        return Ok(vec![WebModel {
+            vendor_model: default_id.to_string(),
+            canonical: canonical_id(WebVendor::Glm, default_id),
+            label: format!("清言 · {display}"),
+            vision: false,
+            files: false,
+            // llj 请求固定快速档（无 chat_mode 字段）：不发布思考选择。
+            thinking_levels: vec!["off".into()],
+            default_thinking: None,
+            web_search: false,
+            context_length: 131_072,
+            max_tokens: 8_192,
+        }]);
+    }
     let mut out = Vec::new();
     for entry in models {
         let Some(id) = entry.get("selected_model").and_then(Value::as_str) else {
@@ -1450,6 +1565,295 @@ mod tests {
     }
 
     #[test]
+    fn glm_stream_real_error_beats_empty_placeholder_in_same_frame() {
+        // r2-P0-4 回归：error={} / error="" 是 llj 空占位，同帧非空
+        // last_error 是真实错误——空占位不得遮蔽（原 .or_else 链会被
+        // Some(空) 短路，失败轮次按成功落库）。
+        let on_text: crate::web::OnText = std::sync::Arc::new(|_| {});
+        let on_reasoning: crate::web::OnReasoning = std::sync::Arc::new(|_| {});
+        let frames = [
+            json!({"status": "init", "parts": [], "error": {}, "last_error": {"error_code": "10061"}}),
+            json!({"status": "init", "parts": [], "error": "", "last_error": {"error_code": "10061"}}),
+            json!({"status": "init", "parts": [], "error": {}, "last_error": "session expired"}),
+        ];
+        for frame in &frames {
+            let mut state = StreamState::default();
+            state.apply(frame, &on_text, &on_reasoning).unwrap();
+            assert!(state.business_error, "masked frame: {frame}");
+            assert!(state.error.is_some());
+        }
+
+        // 未识别的非空形状（数字/布尔/数组）也算真实错误（r2-R-M）。
+        for shape in [json!(42), json!(true), json!(["x"])] {
+            let mut state = StreamState::default();
+            state
+                .apply(
+                    &json!({"status": "init", "parts": [], "error": shape}),
+                    &on_text,
+                    &on_reasoning,
+                )
+                .unwrap();
+            assert!(state.business_error, "non-empty shape must fail: {shape}");
+        }
+    }
+
+    #[test]
+    fn glm_stream_vendor_code_is_sanitized_at_adapter_boundary() {
+        // r2-P0-3 回归：数字码与短标识符透传；号码形状/超长/多行/夹带
+        // 其它字符的任意原文一律丢弃（vendor_code 为空，固定文案保留）。
+        let on_text: crate::web::OnText = std::sync::Arc::new(|_| {});
+        let on_reasoning: crate::web::OnReasoning = std::sync::Arc::new(|_| {});
+
+        // 数字型 error_code（此前 as_str 拿不到）。
+        let mut state = StreamState::default();
+        state
+            .apply(
+                &json!({"status": "init", "error": {"error_code": 10061}}),
+                &on_text,
+                &on_reasoning,
+            )
+            .unwrap();
+        assert_eq!(state.raw_code, "10061");
+
+        // 已知字符串标识码照常透传并归类。
+        let mut state = StreamState::default();
+        state
+            .apply(
+                &json!({"status": "init", "error": {"code": "FRONTEND_CAPTCHA_REQUIRED"}}),
+                &on_text,
+                &on_reasoning,
+            )
+            .unwrap();
+        assert_eq!(state.raw_code, "FRONTEND_CAPTCHA_REQUIRED");
+        assert!(matches!(
+            state.error,
+            Some(crate::web::WebErrorKind::Captcha)
+        ));
+
+        let dropped = [
+            "13800138000",               // 11 位纯数字 = 手机号形状
+            "10061",                     // 数字串 ≤10 位可透传（对照组）
+            &"A".repeat(64),             // 超长
+            "line1\nline2",              // 多行原文
+            "token eyJhbGciOi.Jvks.abc", // 夹带空格/点（任意原文）
+        ];
+        for (index, code) in dropped.iter().enumerate() {
+            let mut state = StreamState::default();
+            state
+                .apply(
+                    &json!({"status": "init", "error": {"error_code": code}}),
+                    &on_text,
+                    &on_reasoning,
+                )
+                .unwrap();
+            let expect_passthrough = index == 1;
+            assert_eq!(
+                state.raw_code.is_empty(),
+                !expect_passthrough,
+                "code[{index}]={code} passthrough={}",
+                state.raw_code
+            );
+            // 归类不了保留固定 Forbidden，绝不回显原文。
+            if !expect_passthrough {
+                assert!(matches!(
+                    state.error,
+                    Some(crate::web::WebErrorKind::Forbidden)
+                ));
+            }
+        }
+
+        // status=error 分支：显示码走白名单（非枚举字符串不透传→空），
+        // 但**分类**用原文保留（r3-P0：收紧显示不丢 AuthExpired/限流语义）。
+        let mut state = StreamState::default();
+        state
+            .apply(
+                &json!({"status": "error", "error_code": "rate_limited"}),
+                &on_text,
+                &on_reasoning,
+            )
+            .unwrap();
+        assert!(state.raw_code.is_empty());
+        assert!(matches!(
+            state.error,
+            Some(crate::web::WebErrorKind::RateLimited)
+        ));
+
+        let mut state = StreamState::default();
+        state
+            .apply(&json!({"status": "error"}), &on_text, &on_reasoning)
+            .unwrap();
+        assert!(state.business_error);
+        assert!(state.raw_code.is_empty());
+        assert!(matches!(
+            state.error,
+            Some(crate::web::WebErrorKind::Forbidden)
+        ));
+    }
+
+    #[test]
+    fn glm_stream_rejected_code_never_reaches_user_error() {
+        // r3-P0 端到端：被拒形状的厂商码走完整链（apply → WebReply →
+        // into_outcome → business_message）后，用户可见错误**不含**该值，
+        // 只保留固定分类文案。
+        let on_text: crate::web::OnText = std::sync::Arc::new(|_| {});
+        let on_reasoning: crate::web::OnReasoning = std::sync::Arc::new(|_| {});
+        for code in [
+            "tok abc-123",
+            "13800138000",
+            &"A".repeat(64),
+            "138-0013-8000",
+        ] {
+            let mut state = StreamState::default();
+            state
+                .apply(
+                    &json!({"status": "init", "error": {"error_code": code}}),
+                    &on_text,
+                    &on_reasoning,
+                )
+                .unwrap();
+            let reply = crate::web::WebReply {
+                text: String::new(),
+                reasoning: None,
+                usage: None,
+                end: crate::web::StreamEnd::BusinessError,
+                vendor_stop: None,
+                error: state.error,
+                vendor_code: (!state.raw_code.is_empty()).then_some(state.raw_code),
+            };
+            let message = match reply.into_outcome(WebVendor::Glm) {
+                Err(crate::error::LlmError::Web { message, .. }) => message,
+                other => panic!("expected Web error, got {other:?}"),
+            };
+            assert!(!message.contains("厂商码"), "leaked: {message}");
+            assert!(!message.contains(code), "leaked code text: {message}");
+        }
+
+        // 对照组：已实证形状的码（10061）照常附进最终文案，用于排障。
+        let mut state = StreamState::default();
+        state
+            .apply(
+                &json!({"status": "init", "error": {"error_code": 10061}}),
+                &on_text,
+                &on_reasoning,
+            )
+            .unwrap();
+        let reply = crate::web::WebReply {
+            text: String::new(),
+            reasoning: None,
+            usage: None,
+            end: crate::web::StreamEnd::BusinessError,
+            vendor_stop: None,
+            error: state.error,
+            vendor_code: (!state.raw_code.is_empty()).then_some(state.raw_code),
+        };
+        let message = match reply.into_outcome(WebVendor::Glm) {
+            Err(crate::error::LlmError::Web { message, .. }) => message,
+            other => panic!("expected Web error, got {other:?}"),
+        };
+        assert!(message.contains("10061"), "control code missing: {message}");
+    }
+
+    #[test]
+    fn glm_stream_code_candidates_skip_unusable_and_preserve_prior() {
+        // r4-P1：候选优先级（不遮蔽）与跨帧保留（不降级）。
+        let on_text: crate::web::OnText = std::sync::Arc::new(|_| {});
+        let on_reasoning: crate::web::OnReasoning = std::sync::Arc::new(|_| {});
+
+        // null error_code 不遮蔽同对象里的合法 code。
+        let mut state = StreamState::default();
+        state
+            .apply(
+                &json!({"status": "init", "error": {"error_code": null, "code": "10061"}}),
+                &on_text,
+                &on_reasoning,
+            )
+            .unwrap();
+        assert_eq!(state.raw_code, "10061");
+
+        // 嵌套错误无可用码：顶层 status=error 帧的码仍可读（不被提前返回跳过）。
+        let mut state = StreamState::default();
+        state
+            .apply(
+                &json!({"status": "error", "error": {"detail": 1}, "code": "40012"}),
+                &on_text,
+                &on_reasoning,
+            )
+            .unwrap();
+        assert_eq!(state.raw_code, "40012");
+
+        // 跨帧保留：后到的无码错误帧不降级已识别的显示码与分类。
+        let mut state = StreamState::default();
+        state
+            .apply(
+                &json!({"status": "init", "error": {"error_code": 10061}}),
+                &on_text,
+                &on_reasoning,
+            )
+            .unwrap();
+        assert_eq!(state.raw_code, "10061");
+        state
+            .apply(
+                &json!({"status": "init", "error": {"message": "boom"}}),
+                &on_text,
+                &on_reasoning,
+            )
+            .unwrap();
+        assert_eq!(state.raw_code, "10061");
+
+        // 后到帧带新码：允许更新为更具体的值。
+        state
+            .apply(
+                &json!({"status": "init", "error": {"error_code": "40012"}}),
+                &on_text,
+                &on_reasoning,
+            )
+            .unwrap();
+        assert_eq!(state.raw_code, "40012");
+
+        // r5-P1：同帧不可归类候选（"unknown"）不遮蔽后续可归类候选。
+        let mut state = StreamState::default();
+        state
+            .apply(
+                &json!({"status": "init", "error": {"error_code": "unknown", "code": "rate_limited"}}),
+                &on_text,
+                &on_reasoning,
+            )
+            .unwrap();
+        assert!(state.raw_code.is_empty());
+        assert!(matches!(
+            state.error,
+            Some(crate::web::WebErrorKind::RateLimited)
+        ));
+
+        // r5-P1：跨帧——先识别出 AuthExpired，后到的纯不可归类帧
+        //（raw 非空但无显示码也无可归类）不得把分类降级为 Forbidden。
+        let mut state = StreamState::default();
+        state
+            .apply(
+                &json!({"status": "init", "error": {"error_code": "unauthorized"}}),
+                &on_text,
+                &on_reasoning,
+            )
+            .unwrap();
+        assert!(matches!(
+            state.error,
+            Some(crate::web::WebErrorKind::AuthExpired)
+        ));
+        state
+            .apply(
+                &json!({"status": "init", "error": {"error_code": "unknown"}}),
+                &on_text,
+                &on_reasoning,
+            )
+            .unwrap();
+        assert!(state.raw_code.is_empty());
+        assert!(matches!(
+            state.error,
+            Some(crate::web::WebErrorKind::AuthExpired)
+        ));
+    }
+
+    #[test]
     fn glm_login_headers_use_the_access_tokens_device_identity() {
         // JWT device_id claim 原样进头（§33.6：服务端按绑定值区分大小写，
         // web 签发的用户 token 绑定小写 id——大写化即 401）。
@@ -1668,6 +2072,13 @@ mod tests {
         assert!(!phone_mask_matches("", "13061284531"));
         // 长度不符不通过。
         assert!(!phone_mask_matches("130****453", "13061284531"));
+        // r2-P1-d 形状钉死：全星（失去核对能力）、星数/位置不符、
+        // 多余星都拒绝——只认实测 `###****####`。
+        assert!(!phone_mask_matches("***********", "13061284531"));
+        assert!(!phone_mask_matches("130*****4531", "13061284531"));
+        assert!(!phone_mask_matches("13****44531", "13061284531"));
+        assert!(!phone_mask_matches("130*******31", "13061284531"));
+        assert!(!phone_mask_matches("******4531", "13061284531"));
     }
 
     #[test]

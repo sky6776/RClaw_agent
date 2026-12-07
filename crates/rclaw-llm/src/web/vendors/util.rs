@@ -669,6 +669,37 @@ pub fn classify_code(code: &str) -> Option<crate::web::WebErrorKind> {
     None
 }
 
+/// 已实证的厂商完整码值（显示白名单）：只有这些值可以拼进用户可见错误。
+/// r4-P0：任意未知短数字（含短信验证码形状）与其余任意输入只参与本地分类，
+/// 不透出——显示与归类两个出口共用此门槛。新码值须先有协议/抓包证据再加表
+///（当前证据：glm.md 探针/真机 10061、40003、40004、40012、40102、40103；
+/// zai FRONTEND_CAPTCHA_REQUIRED）。
+pub const KNOWN_VENDOR_CODES: &[&str] = &[
+    "10061",
+    "40003",
+    "40004",
+    "40012",
+    "40102",
+    "40103",
+    "FRONTEND_CAPTCHA_REQUIRED",
+];
+
+/// 厂商码显示过滤（SSE 业务帧与非 2xx 错误链路同治）：整串**精确匹配**已
+/// 实证码表才放行；其余一律空串（= 不附码，保留固定分类文案）。字符串不做
+/// trim、不做字符级删改——边缘空白/夹带字符即拒。
+pub fn sanitize_vendor_code(value: &serde_json::Value) -> String {
+    let text = match value {
+        serde_json::Value::Number(number) => number.to_string(),
+        serde_json::Value::String(text) => text.clone(),
+        _ => return String::new(),
+    };
+    if KNOWN_VENDOR_CODES.contains(&text.as_str()) {
+        text
+    } else {
+        String::new()
+    }
+}
+
 /// 每个上游请求的实际发送入口：构造完成后、发送前与等待期间都优先处理取消。
 ///
 /// 外层 `select!` 只在适配器 future 让出时才有机会观察撤销；请求在构造与
@@ -731,6 +762,44 @@ mod tests {
             Some(crate::web::WebErrorKind::AuthExpired)
         );
         assert_eq!(classify_code(""), None);
+    }
+
+    #[test]
+    fn sanitize_vendor_code_whitelists_proven_shapes() {
+        use serde_json::json;
+        // 已实证形状：短数字码 + 短 ASCII 标识符。
+        assert_eq!(sanitize_vendor_code(&json!(10061)), "10061");
+        assert_eq!(sanitize_vendor_code(&json!("10061")), "10061");
+        assert_eq!(sanitize_vendor_code(&json!(40003)), "40003");
+        assert_eq!(
+            sanitize_vendor_code(&json!("FRONTEND_CAPTCHA_REQUIRED")),
+            "FRONTEND_CAPTCHA_REQUIRED"
+        );
+        // r4-P0：未知码值一律丢弃（含验证码形状的未知短数字）——只认码表。
+        // 敏感/任意形状：手机号形状、超长、多行、夹带其它字符、短不透明
+        // 令牌、带连字符号码、带边缘空白的数字、未知短数字、非字符串/数字
+        // 类型、空串、小数/负数、>10 位数字。
+        for rejected in [
+            json!("13800138000"),
+            json!("A".repeat(64)),
+            json!("line1\nline2"),
+            json!("token ey.ab.cd"),
+            json!("abc123"),
+            json!("138-0013-8000"),
+            json!(" 10061\n"),
+            json!("4321"), // 未知短数字（验证码形状）不在码表
+            json!(true),
+            json!({"k": 1}),
+            json!(""),
+            json!(1.5),
+            json!(-10061),
+            json!(123456789012_i64),
+        ] {
+            assert!(
+                sanitize_vendor_code(&rejected).is_empty(),
+                "must drop: {rejected}"
+            );
+        }
     }
 
     #[test]

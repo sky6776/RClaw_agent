@@ -779,6 +779,27 @@ export default function Sidebar({
           >
             <ImportIcon />
           </button>
+          {/* 多模型对比（设计稿 §25）：会话列表侧栏顶部直达入口（与新建对话同排）。 */}
+          <button
+            onClick={onOpenMultiChat}
+            title="多模型对比（一次广播多个免费网页模型 + 总结）"
+            aria-label="多模型对比"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#2a2f3a] text-gray-300 transition active:bg-[#1a1f29]"
+          >
+            <svg
+              width={18}
+              height={18}
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={1.3}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <rect x="1.8" y="3" width="5.4" height="10" rx="1.2" />
+              <rect x="8.8" y="3" width="5.4" height="10" rx="1.2" />
+            </svg>
+          </button>
         </div>
       )}
       <div className={`px-3 pb-1 ${compact ? "flex items-center gap-1.5" : ""}`}>

@@ -527,29 +527,50 @@ pub async fn web_glm_send_captcha(
     let device = glm_phone_device_id().to_string();
     let key = glm_phone_key(&phone);
     // 冷却检查与占位同一把短锁：一次点击只发一条请求；请求开始即设 60s，
-    // 超时/429/响应丢失也保留倒计时（防重发已送达的短信）。
+    // 超时/429/响应丢失也保留倒计时（防重发已送达的短信）。条目值是
+    // **截止时刻**：上游 429 的 Retry-After 比 60s 长时延长（r2-P1-3）。
     {
         let Ok(mut map) = glm_sms_cooldown().lock() else {
             return Err("entry_unavailable".to_string());
         };
         let now = std::time::Instant::now();
-        // 冷却检查与占位同一把锁；顺手清掉早已到期的条目。
-        map.retain(|_, at| now.duration_since(*at).as_secs() < GLM_SMS_COOLDOWN_SECS * 2);
-        if let Some(at) = map.get(&key) {
-            let elapsed = now.duration_since(*at).as_secs();
-            if elapsed < GLM_SMS_COOLDOWN_SECS {
-                return Err(format!(
-                    "rate_limited:{}",
-                    GLM_SMS_COOLDOWN_SECS.saturating_sub(elapsed)
-                ));
-            }
+        // 冷却检查与占位同一把锁；顺手清掉已到期的条目。
+        map.retain(|_, deadline| *deadline > now);
+        if let Some(deadline) = map.get(&key) {
+            return Err(format!(
+                "rate_limited:{}",
+                deadline.saturating_duration_since(now).as_secs().max(1)
+            ));
         }
         // 占位（请求开始即设 60s；超时/429/响应丢失也保留倒计时）。
-        map.insert(key, now);
+        map.insert(
+            key.clone(),
+            now + std::time::Duration::from_secs(GLM_SMS_COOLDOWN_SECS),
+        );
     }
     match rclaw_llm::web::vendors::glm::send_login_captcha(&phone, &device).await {
         Ok(()) => Ok(GLM_SMS_COOLDOWN_SECS),
-        Err(_error) => Err(glm_phone_error_code(&_error)),
+        Err(error) => {
+            // r2-P1-3：上游 429 明确给出更长 Retry-After 时延长宿主同号锁
+            // 并把剩余秒数回给前端（前端恢复倒计时）；否则占位 60s 先到期
+            // 会立刻重发再吃 429。
+            if let rclaw_llm::web::vendors::glm::GlmPhoneLoginError::RateLimited {
+                retry_after_sec: Some(sec),
+            } = &error
+            {
+                let extend = (*sec as u64).max(GLM_SMS_COOLDOWN_SECS);
+                if extend > GLM_SMS_COOLDOWN_SECS {
+                    if let Ok(mut map) = glm_sms_cooldown().lock() {
+                        map.insert(
+                            key,
+                            std::time::Instant::now() + std::time::Duration::from_secs(extend),
+                        );
+                    }
+                }
+                return Err(format!("rate_limited:{extend}"));
+            }
+            Err(glm_phone_error_code(&error))
+        }
     }
 }
 
@@ -580,15 +601,16 @@ pub async fn web_glm_phone_login(
     let Ok(_permit) = glm_login_gate().try_acquire() else {
         return Err("busy".to_string());
     };
-    let web = models(&state)?;
+    // 守卫错误统一固定码（r2-P1-3：登录命令的裸 `?` 会把内部错误串透传 IPC）。
+    let web = models(&state).map_err(|_| "entry_unavailable".to_string())?;
     let expected_generation = web.generation(WebVendor::Glm);
     let device = glm_phone_device_id().to_string();
     let credential = rclaw_llm::web::vendors::glm::phone_login(&phone, &code, &device)
         .await
         .map_err(|error| glm_phone_error_code(&error))?;
     // 网络返回后复查：入口/文档证明在 await 期间可能失效，不复查不发布。
-    crate::c2_entry::require_entry(&webview)?;
-    require_proof(&webview, &proof)?;
+    crate::c2_entry::require_entry(&webview).map_err(|_| "entry_unavailable".to_string())?;
+    require_proof(&webview, &proof).map_err(|_| "entry_unavailable".to_string())?;
     web.save_login_credential_if(&credential, expected_generation)
         .await
         .map_err(|_| "save_failed".to_string())?;
