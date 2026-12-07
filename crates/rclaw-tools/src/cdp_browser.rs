@@ -3066,6 +3066,8 @@ impl HeadlessChromiumTransport {
         SWEEP_ONCE.call_once(|| {
             std::thread::spawn(sweep_stale_orphans);
         });
+        #[allow(clippy::type_complexity)]
+        #[allow(clippy::too_many_arguments)]
         fn launch_blocking(
             exe: std::path::PathBuf,
             profile: std::path::PathBuf,

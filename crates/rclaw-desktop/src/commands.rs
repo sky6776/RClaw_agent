@@ -4457,7 +4457,7 @@ pub async fn chats_bulk_cleanup(
             rclaw_store::session::BulkOutcome::Applied => {
                 let entry = ChatsBulkChatRef {
                     chat_id: chat_id.clone(),
-                    record_id: record_id,
+                    record_id,
                 };
                 if delete_mode {
                     report.deleted.push(entry.clone());
