@@ -1420,9 +1420,10 @@ impl SlashRegistry {
             .ok_or_else(|| "会话存储未启用".to_string())?;
         let key = format!("web_egress/{channel}/{chat_id}/{}", vendor.id());
         let _guard = self.egress_lock.lock().ok();
-        let Some(mut value) = store.journal().kv_get(&key).ok().flatten() else {
+        let Some(original) = store.journal().kv_get(&key).ok().flatten() else {
             return Ok(());
         };
+        let mut value = original.clone();
         if value.is_null() {
             return Ok(());
         }
@@ -1453,10 +1454,12 @@ impl SlashRegistry {
         if let Some(object) = value.as_object_mut() {
             object.insert("established".into(), serde_json::Value::Bool(true));
         }
-        store
-            .journal()
-            .kv_set(&key, &value)
-            .map_err(|error| format!("保存外发确认状态失败: {error}"))
+        // CAS 写回（同前）：读改之间键被批删/并发改动则失败，不复活旧键。
+        match store.journal().kv_compare_and_set(&key, &original, &value) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("保存外发确认状态失败: 授权状态已变化".to_string()),
+            Err(error) => Err(format!("保存外发确认状态失败: {error}")),
+        }
     }
 
     /// 同账号续期后推进授权代际：只有仍是原授权且代际未变时才 CAS。
@@ -1482,9 +1485,10 @@ impl SlashRegistry {
             Ok(guard) => guard,
             Err(_) => return false,
         };
-        let Some(mut value) = store.journal().kv_get(&key).ok().flatten() else {
+        let Some(original) = store.journal().kv_get(&key).ok().flatten() else {
             return false;
         };
+        let mut value = original.clone();
         if value.is_null() {
             return false;
         }
@@ -1506,7 +1510,12 @@ impl SlashRegistry {
                 );
             }
         }
-        store.journal().kv_set(&key, &value).is_ok()
+        // CAS 写回：读取与写回之间批删可能已把键清掉——按整值比较原子写回，
+        // 键消失 / 被改一律失败，已删除会话的授权键不再被迟到的写入复活。
+        store
+            .journal()
+            .kv_compare_and_set(&key, &original, &value)
+            .unwrap_or(false)
     }
 
     /// 跨重启接管历史授权（R19-03）：持久代际数字在重启后从启动值重新登记，
@@ -1535,9 +1544,10 @@ impl SlashRegistry {
             Ok(guard) => guard,
             Err(_) => return false,
         };
-        let Some(mut value) = store.journal().kv_get(&key).ok().flatten() else {
+        let Some(original) = store.journal().kv_get(&key).ok().flatten() else {
             return false;
         };
+        let mut value = original.clone();
         if value.is_null() {
             return false;
         }
@@ -1555,7 +1565,12 @@ impl SlashRegistry {
         if let Some(object) = value.as_object_mut() {
             object.insert("generation".into(), serde_json::Value::from(new_generation));
         }
-        store.journal().kv_set(&key, &value).is_ok()
+        // CAS 写回：读取与写回之间批删可能已把键清掉——按整值比较原子写回，
+        // 键消失 / 被改一律失败，已删除会话的授权键不再被迟到的写入复活。
+        store
+            .journal()
+            .kv_compare_and_set(&key, &original, &value)
+            .unwrap_or(false)
     }
 
     pub fn web_egress_binding(
@@ -1849,9 +1864,31 @@ impl SlashRegistry {
         })
     }
 
-    /// 会话删除/清空后丢弃进程内缓存；持久化 kv 由 SessionStore 一并清理。
+    /// 会话删除/清空后丢弃进程内缓存并删除持久化 kv。与基线一致：缓存失效、
+    /// revision 推进与 kv 删除在**同一把** `config_mutation` 锁内完成——若分两段，
+    /// 两段之间并发保存的同键模型设置会被随后的 kv_delete 删掉，而缓存还留着它。
     pub fn forget_session_model(&self, channel: &str, chat_id: &str) {
         let _guard = self.config_mutation.lock();
+        self.forget_session_model_cached_only_locked(channel, chat_id);
+        let key = session_model_key(channel, chat_id);
+        if let Some(store) = self.session_store.as_ref() {
+            if let Err(error) = store.journal().kv_delete(&key) {
+                tracing::warn!(%error, "删除会话模型 kv 失败");
+            }
+        }
+    }
+
+    /// 只丢弃进程内缓存并推进 revision，不动持久化 kv。批量清空的级联用：删除事务
+    /// 已把模型 kv 随会话一并删除，逐键 `kv_delete` 是无条件的——批量期间同键重建
+    /// 的新记录可能刚写了自己的模型选择，再删一次会误删。
+    pub fn forget_session_model_cached_only(&self, channel: &str, chat_id: &str) {
+        let _guard = self.config_mutation.lock();
+        self.forget_session_model_cached_only_locked(channel, chat_id);
+    }
+
+    /// [`Self::forget_session_model_cached_only`] 的持锁版（调用方已持
+    /// `config_mutation`）。
+    fn forget_session_model_cached_only_locked(&self, channel: &str, chat_id: &str) {
         let key = session_model_key(channel, chat_id);
         if let Ok(mut cache) = self.session_models.lock() {
             cache.remove(&key);
@@ -1864,14 +1901,6 @@ impl SlashRegistry {
         let current = self.session_revision(&key);
         if let Ok(mut revisions) = self.session_revisions.lock() {
             revisions.insert(key.clone(), current + 1);
-        }
-        if let Some(store) = self.session_store.as_ref() {
-            if let Err(error) = store
-                .journal()
-                .kv_delete(&rclaw_store::session::session_model_key(channel, chat_id))
-            {
-                tracing::warn!(%error, "删除会话模型 kv 失败");
-            }
         }
     }
 

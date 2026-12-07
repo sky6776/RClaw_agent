@@ -203,9 +203,22 @@ impl SessionGate for RuntimeGate {
     }
 
     fn session_changed(&self, channel: &str, chat_id: &str, deleted: bool) {
-        self.0.forget_session(channel, chat_id);
         if deleted {
+            // 确认删除：运行期缓存 + 删除标记（运行时从此丢弃该会话的消息）+
+            // 模型缓存。
+            // 远端删除经同步落地，被删行主键这里不可得：行域标记以 None 登记
+            // （拦下绑定旧行与未绑定的消息；绑定新行的消息由 route 行主键预检
+            // 与同键 revive 放行）。
+            self.0.forget_session_deleted(channel, chat_id, None);
             self.0.forget_session_model(channel, chat_id);
+        } else {
+            // 普通合入：缓存失效 + 解除/改写删除标记——【不得】登记标记，否则
+            // 一次正常续聊就会把仍有效的本地会话变成运行时丢弃键；反过来，合入
+            // 把曾被删除的同键行重新落地（同步建行）时，这里的解除让新行恢复
+            // 正常准入（标记为空时是无害 no-op）。新行主键这里不可得：None = 清
+            // 按键标记，绑定旧行的迟到消息由 route 行主键预检拦下。
+            self.0.forget_session(channel, chat_id);
+            self.0.revive_session(channel, chat_id);
         }
     }
 
@@ -416,6 +429,15 @@ impl SyncControl for Control {
         self.0
             .delete_published_sessions()
             .map_err(|error| error.to_string())
+    }
+
+    fn delete_published_sessions_keys(
+        &self,
+    ) -> std::result::Result<
+        Vec<(String, String, Option<i64>)>,
+        (Vec<(String, String, Option<i64>)>, String),
+    > {
+        self.0.delete_published_sessions_keys()
     }
 
     fn stash_memory_for_clear(&self) -> std::result::Result<(Vec<String>, String), String> {

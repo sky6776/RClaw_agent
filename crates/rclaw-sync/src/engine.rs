@@ -33,6 +33,13 @@ use crate::bundle::{self, ImportOptions, Imported};
 use crate::config::{SyncConfig, SyncPaths};
 use crate::db;
 use crate::error::{Result, SyncError};
+
+/// 行域删除进度三元组：(channel, chat_id, 被删行主键)。
+pub type DeleteProgressKey = (String, String, Option<i64>);
+/// 行域删除进度的结果：成功回传全部已删键；错误携带【已提交删除的部分进度】
+/// + 文案（`delete_published_sessions_keys` 及其全链）。
+pub type DeleteProgressResult =
+    std::result::Result<Vec<DeleteProgressKey>, (Vec<DeleteProgressKey>, String)>;
 use crate::files;
 use crate::pairing::PairingCode;
 use crate::publish;
@@ -1161,6 +1168,58 @@ impl SyncEngine {
         Ok(existed)
     }
 
+    /// 批量清空（一键清空全部会话）的单条删除：语义同 [`Self::delete_session_checked`]，
+    /// 返回结构化结果，并在删除事务内核对置顶守卫（`NotPinned`：入口快照读到的置顶
+    /// 视图与逐条写入之间刚被置顶的会话不删，什么都没改）。
+    ///
+    /// `caller_holds_runtime_guard`：调用方已持该会话的运行时合入守卫
+    /// （`SessionLifecycle::begin_merge`）——引擎跳过自己的 `hold_session`（同一登记
+    /// 重复申请必失败），直接走已占住路径。
+    pub fn delete_session_bulk_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        purge: bool,
+        expected_row_id: i64,
+        pin_guard: rclaw_store::session::BulkPinGuard,
+        caller_holds_runtime_guard: bool,
+    ) -> Result<rclaw_store::session::BulkOutcome> {
+        self.delete_session_bulk_checked_opt(
+            channel,
+            chat_id,
+            purge,
+            Some(expected_row_id),
+            pin_guard,
+            caller_holds_runtime_guard,
+        )
+    }
+
+    /// 同上，但期望行主键可缺省（调用方未绑定行主键的单次删除；登记/守卫语义
+    /// 与带行版本一致）。
+    pub fn delete_session_bulk_checked_opt(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        purge: bool,
+        expected_row_id: Option<i64>,
+        pin_guard: rclaw_store::session::BulkPinGuard,
+        caller_holds_runtime_guard: bool,
+    ) -> Result<rclaw_store::session::BulkOutcome> {
+        let keep_trash = self.config().trash_days > 0;
+        let outcome = local::delete_session_bulk_checked(
+            &self.inner.ctx,
+            channel,
+            chat_id,
+            purge,
+            keep_trash,
+            expected_row_id,
+            pin_guard,
+            caller_holds_runtime_guard,
+        )?;
+        self.notify(Trigger::LocalChange);
+        Ok(outcome)
+    }
+
     /// `/clear confirm all`（§7.5）第一半：把参与同步、已经发布的会话逐个删除并传播出去，
     /// 本机各留一份在回收站。返回登记删除的会话数。其余会话由调用方接着清。
     ///
@@ -1171,16 +1230,37 @@ impl SyncEngine {
     /// 调用方必须保证这期间没有 turn 在跑、合入也进不来（运行时持着静默门调用）：这里不
     /// 逐个去占会话。
     pub fn delete_published_sessions(&self) -> Result<usize> {
+        match self.delete_published_sessions_keys() {
+            Ok(deleted) => Ok(deleted.len()),
+            // 计数口径不关心部分进度：错误包回统一错误类型。
+            Err((_, message)) => Err(SyncError::other(message)),
+        }
+    }
+
+    /// 同上，但回传实际物理删除的 (channel, chat_id) 键集合——/clear all 的
+    /// 行域登记按实际提交结算（部分成功时已删键保留登记、未删键恢复快照）。
+    /// 错误携带【已提交删除的进度】（逐条提交的部分成功不丢）。
+    pub fn delete_published_sessions_keys(&self) -> DeleteProgressResult {
         let config = self.config();
         let keep_trash = config.trash_days > 0;
-        let deleted = local::delete_published(
+        match local::delete_published_keys(
             &self.inner.ctx,
             &config,
             self.inner.sessions_supported,
             keep_trash,
-        )?;
-        self.notify(Trigger::LocalChange);
-        Ok(deleted)
+        ) {
+            Ok(deleted) => {
+                self.notify(Trigger::LocalChange);
+                Ok(deleted)
+            }
+            Err((deleted, message)) => {
+                // 部分提交：已删行的删除同样要传播给其他设备，再带着进度报错。
+                if !deleted.is_empty() {
+                    self.notify(Trigger::LocalChange);
+                }
+                Err((deleted, message))
+            }
+        }
     }
 
     /// `/clear confirm all`（§7.5）第二半的前一步：把本机 `MEMORY.md` 现有的条目在回收站

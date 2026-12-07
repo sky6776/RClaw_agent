@@ -443,6 +443,51 @@ impl SessionStore {
         JournalStore::from_db(self.db.clone())
     }
 
+    /// 行主键守卫的 kv 写入：同一写事务里先核验会话行主键（同键删除重建 /
+    /// 行换代 → 拒绝），再写 kv。`/goal <文本>` 的目标写入用它——入口核验
+    /// 与提交之间的「删除 + 同键导入」让写入被拒，旧命令不会落到重建行的
+    /// 目标位上。返回是否写入。
+    pub fn kv_set_goal_guarded(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_row: i64,
+        key: &str,
+        value: &serde_json::Value,
+    ) -> Result<bool> {
+        self.db.transaction(|tx| {
+            let Some(sid) = session_id(tx, channel, chat_id)? else {
+                return Ok(false);
+            };
+            if sid != expected_row {
+                return Ok(false);
+            }
+            self.journal().kv_set_tx(tx, key, value)?;
+            Ok(true)
+        })
+    }
+
+    /// 行主键守卫的 kv 删除（同 [`Self::kv_set_goal_guarded`]）。返回是否
+    /// 删除（会话不在 / 行换代 → false；键本不存在也算删除成功——幂等）。
+    pub fn kv_delete_goal_guarded(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_row: i64,
+        key: &str,
+    ) -> Result<bool> {
+        self.db.transaction(|tx| {
+            let Some(sid) = session_id(tx, channel, chat_id)? else {
+                return Ok(false);
+            };
+            if sid != expected_row {
+                return Ok(false);
+            }
+            self.journal().kv_delete_tx(tx, key)?;
+            Ok(true)
+        })
+    }
+
     /// 底层库句柄（桌面版统计等需要直接查询时使用）。
     pub fn db(&self) -> &Db {
         &self.db
@@ -747,6 +792,48 @@ impl SessionStore {
             Ok((load_active_raw(conn, sid, None)?, Some(watermark)))
         })?;
         Ok((finish_active_view(parse_rows(raw)), watermark))
+    }
+
+    /// 同 [`Self::load_active_with_watermark`]，并要求会话行主键仍为
+    /// `expected_row`：行核验与底本读取在**同一读快照**里（`/compact` 的
+    /// 底本保证来自预期行——入口核验与底本读取之间的「删除 + 同键导入」
+    /// 会让本次读取直接失败，不拿重建行的内容当底本）。`expected_row=None`
+    /// 等价于原方法。第三个返回值为「行核验通过」——`false` = 行主键失配
+    /// （同键已删除重建）。
+    pub fn load_active_with_watermark_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_row: Option<i64>,
+    ) -> Result<(Vec<Message>, Option<SessionWatermark>, bool)> {
+        let (raw, watermark, verified) = self.db.read_snapshot(|conn| {
+            let Some(sid) = session_id(conn, channel, chat_id)? else {
+                return Ok((Vec::new(), None, true));
+            };
+            if let Some(expected) = expected_row {
+                if sid != expected {
+                    return Ok((Vec::new(), None, false));
+                }
+            }
+            let (max_message_id, message_count): (i64, i64) = conn.query_row(
+                "SELECT IFNULL(MAX(id), 0), COUNT(*) FROM message WHERE session_id = ?1",
+                params![sid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let source_version: i64 = conn.query_row(
+                "SELECT IFNULL(source_version, 0) FROM session WHERE id = ?1",
+                params![sid],
+                |row| row.get(0),
+            )?;
+            let watermark = SessionWatermark {
+                row_id: sid,
+                max_message_id,
+                message_count,
+                source_version,
+            };
+            Ok((load_active_raw(conn, sid, None)?, Some(watermark), true))
+        })?;
+        Ok((finish_active_view(parse_rows(raw)), watermark, verified))
     }
 
     /// 会话当前的身份 + 水位。`/compact` 用它判断收益估算期间有没有新行写入或同键重建
@@ -1536,6 +1623,13 @@ impl SessionStore {
         ))
     }
 
+    /// Web 提交代次当前值（P0-1）：签票时冻结，`create_web_send` 在落库事务内
+    /// 核对仍相等。删除事务（delete_session_tx / 全清）会推进它。
+    pub fn web_commit_epoch(&self, channel: &str, chat_id: &str) -> Result<i64> {
+        self.db
+            .with(|conn| raw::commit_epoch_get_tx(conn, channel, chat_id))
+    }
+
     /// `/clear`：清空全部会话级数据（会话 / 消息 / checkpoint / usage 锚点）并 `VACUUM`。
     /// journal / kv 不受影响。
     ///
@@ -1546,6 +1640,15 @@ impl SessionStore {
     /// `spawn_blocking`。
     pub fn clear_all_sessions(&self) -> Result<()> {
         self.db.transaction(|tx| {
+            // 级联作用域在【删表之前】采样（P1-6）：被清会话的 (channel, chat_id)
+            // 清单，供后面的票据收口与外发授权清理按作用域执行。
+            let scopes: Vec<(String, String)> = {
+                let mut stmt = tx.prepare("SELECT DISTINCT channel, chat_id FROM session")?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?;
+                rows
+            };
             tx.execute_batch(
                 "DELETE FROM tool_call_meta; DELETE FROM file_checkpoint; DELETE FROM message; \
                  DELETE FROM session; DELETE FROM usage_anchor;",
@@ -1560,6 +1663,88 @@ impl SessionStore {
                  OR key LIKE 'session-pin/%' OR key LIKE 'session-pin-pending/%'",
                 [],
             )?;
+            // 与逐条删除（delete_session_tx）同一套级联（P1-6），但**按将被清空的
+            // 会话作用域**：群聊房间的外发授权键走独立 `group` 通道（房间/转录
+            // 存独立文件，不在 session 表）——全前缀清空会把幸存房间的已授权
+            // 发送也撤销回「待确认」。GLOB 元字符按逐条删除同一套转义。
+            let glob_escape = |value: &str| {
+                value
+                    .replace('[', "[[]")
+                    .replace('*', "[*]")
+                    .replace('?', "[?]")
+            };
+            for (channel, chat_id) in &scopes {
+                tx.execute(
+                    "UPDATE pending_turns SET state = 'rejected' \
+                     WHERE channel = ?1 AND chat_id = ?2 AND state IN ('pending', 'claimed')",
+                    params![channel, chat_id],
+                )?;
+                // 提交代次推进（P0-1）：全清也是删除，冻结中的票同样失效。
+                raw::commit_epoch_bump_tx(tx, channel, chat_id)?;
+                // 精确键用【原始 ID】等值匹配（= 不经 GLOB，无元字符问题）；
+                // 前缀键才需要转义后的 GLOB。
+                tx.execute(
+                    "DELETE FROM kv WHERE key GLOB ?1",
+                    params![format!(
+                        "web_egress/{}/{}/{}",
+                        glob_escape(channel),
+                        glob_escape(chat_id),
+                        "*"
+                    )],
+                )?;
+                tx.execute(
+                    "DELETE FROM kv WHERE key = ?1",
+                    params![format!("web_egress_preview/{channel}/{chat_id}")],
+                )?;
+                tx.execute(
+                    "DELETE FROM kv WHERE key GLOB ?1",
+                    params![format!(
+                        "web_egress_preview/{}/{}/{}",
+                        glob_escape(channel),
+                        glob_escape(chat_id),
+                        "*"
+                    )],
+                )?;
+            }
+            // 遗留收口：升级前旧版 /clear 可能留下「普通通道命名空间但已无 session
+            // 行」的孤儿票/授权键——**同时扫授权与预览两个命名空间**（未确认的
+            // 孤儿预览没有对应 web_egress 键），channel 段为 `group`（幸存房间）或
+            // 仍在本次 scopes 里的键保留，其余逐键清除。放在会话删除之后跑
+            // （scopes 已快照，不依赖 session 表）。
+            {
+                let mut orphans: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT key FROM kv WHERE key GLOB 'web_egress/*' \
+                         OR key GLOB 'web_egress_preview/*'",
+                    )?;
+                    let rows = stmt
+                        .query_map([], |row| row.get::<_, String>(0))?
+                        .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?;
+                    rows
+                };
+                orphans.sort();
+                orphans.dedup();
+                for key in orphans {
+                    // 授权键 web_egress/{channel}/{chat_id}/{vendor}；预览键
+                    // web_egress_preview/{channel}/{chat_id}（精确）或
+                    // web_egress_preview/{channel}/{chat_id}/{vendor}（群聊）。
+                    let rest = key
+                        .strip_prefix("web_egress/")
+                        .or_else(|| key.strip_prefix("web_egress_preview/"))
+                        .unwrap_or(&key);
+                    let mut parts = rest.splitn(3, '/');
+                    let (Some(channel), Some(chat_id), _) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    let orphan = channel != "group"
+                        && !scopes.contains(&(channel.to_string(), chat_id.to_string()));
+                    if orphan {
+                        tx.execute("DELETE FROM kv WHERE key = ?1", params![&key])?;
+                    }
+                }
+            }
             raw::on_clear_all_sessions(tx)
         })?;
         if let Err(e) = self.db.vacuum() {
@@ -2957,7 +3142,9 @@ pub fn clear_session(store: &SessionStore, channel: &str, chat_id: &str) -> Resu
 }
 
 pub mod raw;
-pub use raw::{session_title_key, MessageOrigin, RawMessageRow, SessionDeleteSync};
+pub use raw::{
+    session_title_key, BulkOutcome, BulkPinGuard, MessageOrigin, RawMessageRow, SessionDeleteSync,
+};
 
 #[cfg(test)]
 mod tests;

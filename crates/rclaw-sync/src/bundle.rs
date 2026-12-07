@@ -239,6 +239,21 @@ pub fn render_chunks(
 /// 形态装不下它们，导出的只能是个前缀。悄悄给出一个前缀的话，用户以为拿到了完整备份，
 /// 拿它恢复、或者拿它当删除之前唯一的副本，后一段对话就无声无息地没了。
 pub fn export_session(env: &Env, channel: &str, chat_id: &str) -> Result<String> {
+    export_session_checked(env, channel, chat_id, None)?.ok_or_else(|| {
+        SyncError::invalid(format!("会话 {channel}/{chat_id} 不存在或已变化，导出中止"))
+    })
+}
+
+/// 同 [`Self::export_session`]，但要求会话行主键仍为 `expected_row`（r55
+/// P2-1）：核验在导出的**同一写事务**里——预核与导出之间同键换代时返回
+/// `None`（不导出；`expected_row=None` 恒不返回 None）。随后的删除事务
+/// 也按同一行核对，整条删除不计入进度。
+pub fn export_session_checked(
+    env: &Env,
+    channel: &str,
+    chat_id: &str,
+    expected_row: Option<i64>,
+) -> Result<Option<String>> {
     // 旧消息的附件索引可能只有一半（那时还没有 artifact 记录）：导出前把能准确重建的
     // 补上，否则导出的包里会把占位正文当成工具结果全文。
     if let Err(error) = wire::backfill_artifact_refs(env, channel, chat_id) {
@@ -246,10 +261,24 @@ pub fn export_session(env: &Env, channel: &str, chat_id: &str) -> Result<String>
     }
     let export = db::write(env.db(), |tx| {
         let device = db::ensure_device(tx)?;
-        let session_id = raw::find_session(tx, channel, chat_id)?
-            .ok_or_else(|| SyncError::invalid(format!("会话 {channel}/{chat_id} 不存在")))?;
-        collect_branch(tx, env, &device, session_id)
+        let session_id = match raw::find_session(tx, channel, chat_id)? {
+            Some(session_id) => session_id,
+            // 缺行（r57 P2-1）：与换代同口径按条跳过（None），随后的删除
+            // 事务同样核对 → 整条不计入进度。legacy 入口把 None 还原为错误。
+            None => return Ok(None),
+        };
+        if let Some(expected) = expected_row {
+            if session_id != expected {
+                // 同键换代：导出的副本会属于错误的行身份，直接放弃。
+                return Ok(None);
+            }
+        }
+        Ok(Some(collect_branch(tx, env, &device, session_id)?))
     })?;
+    let export = match export {
+        Some(export) => export,
+        None => return Ok(None),
+    };
     if export.skipped > 0 {
         return Err(SyncError::invalid(format!(
             "这个会话里有 {} 条消息用了本版本还不认识的内容格式，导出的会话包只会是前半段。\
@@ -259,7 +288,7 @@ pub fn export_session(env: &Env, channel: &str, chat_id: &str) -> Result<String>
         )));
     }
     let (mut chunks, _) = render_chunks(env, export, ArtifactPolicy::BUNDLE, usize::MAX)?;
-    Ok(chunks.pop().unwrap_or_default())
+    Ok(Some(chunks.pop().unwrap_or_default()))
 }
 
 /// 解析并检查会话包。每条消息都按远端内容的同一套规则检查（§11.3）；消息必须连成一条

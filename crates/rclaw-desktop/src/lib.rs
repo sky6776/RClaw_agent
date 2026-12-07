@@ -16,6 +16,8 @@ mod agent;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod android_status;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
+mod busy_settle;
+#[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod c2_entry;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod c2_guard;
@@ -306,9 +308,11 @@ pub fn run() {
             commands::chat_archive,
             commands::chat_restore,
             commands::chat_delete,
+            commands::session_revive_lifecycle,
             commands::chat_rename,
             commands::chat_record_id,
             commands::chat_pin,
+            commands::chats_bulk_cleanup,
             commands::chat_export_full,
             commands::agents_list,
             commands::agents_clear_history,

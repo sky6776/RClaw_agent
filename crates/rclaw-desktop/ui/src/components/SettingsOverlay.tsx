@@ -133,7 +133,7 @@ export default function SettingsOverlay({
   syncPending: number;
   captureBusy: boolean;
   onError: (message: string) => void;
-  onSyncOpenChat: (chatId: string) => void;
+  onSyncOpenChat: (chatId: string, rowId?: number | null) => void;
   onEditorDirtyChange: (dirty: boolean) => void;
   onRequestLeave: (after: () => void) => void;
   home: string;

@@ -433,6 +433,9 @@ pub fn fork_lineage(
         .map(|(parent, anchor)| (parent.to_string(), anchor)))
 }
 
+/// 删除事务内的封段复核钩子：读到「未封段」→ Ok(true)（允许按未封段
+/// 路径重走）；其他异常 → Err。事务内调用，不得阻塞。
+pub type SealedRecheckHook<'a> = &'a dyn Fn(&Connection) -> Result<bool>;
 impl SessionStore {
     /// 自定义会话标题（没有则 `None`）。
     pub fn session_title(&self, channel: &str, chat_id: &str) -> Result<Option<String>> {
@@ -626,7 +629,9 @@ impl SessionStore {
     }
 
     /// 同 [`Self::delete_session_with`]，但可在事务内校验会话行主键：确认框打开后
-    /// 同 chat_id 被重建（同步恢复/导入）时拒绝删除，避免旧确认删到新记录。
+    /// 同 chat_id 被重建（同步恢复/导入）时拒绝删除，避免旧确认删到新记录。会话不
+    /// 存在或行主键已不一致时返回 `Err`（与历史语义一致——调用方按「记录已变化」
+    /// 提示，而不是当成无事可做）。
     pub fn delete_session_with_checked(
         &self,
         channel: &str,
@@ -634,8 +639,6 @@ impl SessionStore {
         sync: SessionDeleteSync,
         expected_row_id: Option<i64>,
     ) -> Result<bool> {
-        // 先把旧 artifact 目录改名暂存：事务提交后同键恢复写入的新目录不会被清掉；
-        // 删除失败/记录不存在时再改回来。
         let result = self.db.transaction(|tx| {
             if let Some(expected) = expected_row_id {
                 if session_id(tx, channel, chat_id)? != Some(expected) {
@@ -644,65 +647,7 @@ impl SessionStore {
                     ));
                 }
             }
-            tx.execute(
-                "DELETE FROM usage_anchor WHERE channel = ?1 AND chat_id = ?2",
-                params![channel, chat_id],
-            )?;
-            // 会话级 kv（/goal 目标、fork 血缘、标题、会话模型选择、置顶）随会话删除：目标
-            // 活不过它的会话；血缘/标题/置顶留着会让 chat_id 复用时「新会话被当成旧分叉 /
-            // 顶着旧标题 / 顶着旧置顶」。
-            tx.execute(
-                "DELETE FROM kv WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    session_goal_key(channel, chat_id),
-                    fork_lineage_key(channel, chat_id),
-                    session_title_key(channel, chat_id),
-                    session_model_key(channel, chat_id),
-                    session_pin_key(channel, chat_id),
-                    session_pin_pending_key(channel, chat_id)
-                ],
-            )?;
-            // 未完成发送票据随会话一起收口：删除/重建后旧票据不得再写入。
-            tx.execute(
-                "UPDATE pending_turns SET state = 'rejected' \
-                 WHERE channel = ?1 AND chat_id = ?2 AND state IN ('pending', 'claimed')",
-                params![channel, chat_id],
-            )?;
-            // 外发确认/预览是会话级授权，删除即失效（同键重建不继承旧确认）。
-            let escape = |value: &str| {
-                value
-                    .replace('\\', "\\\\")
-                    .replace('%', "\\%")
-                    .replace('_', "\\_")
-            };
-            // 前缀必须带 `/` 边界：删除 room-a 不能连带清掉 room-ab 的授权。
-            let prefix = format!("web_egress/{}/{}/", escape(channel), escape(chat_id));
-            tx.execute(
-                "DELETE FROM kv WHERE key LIKE ?1 ESCAPE '\\'",
-                params![format!("{prefix}%")],
-            )?;
-            let preview = format!("web_egress_preview/{}/{}", escape(channel), escape(chat_id));
-            // 预览键：会话本身一条精确键；群聊按 `{room}/{vendor}` 存储。
-            // 精确键不转义（LIKE 转义只用于前缀匹配）。
-            let preview_exact = format!("web_egress_preview/{}/{}", channel, chat_id);
-            tx.execute("DELETE FROM kv WHERE key = ?1", params![preview_exact])?;
-            tx.execute(
-                "DELETE FROM kv WHERE key LIKE ?1 ESCAPE '\\'",
-                params![format!("{preview}/%")],
-            )?;
-            if let Some(sid) = session_id(tx, channel, chat_id)? {
-                sync_db::on_session_delete(
-                    tx,
-                    sid,
-                    sync != SessionDeleteSync::Local,
-                    sync == SessionDeleteSync::Purge,
-                )?;
-            }
-            let n = tx.execute(
-                "DELETE FROM session WHERE channel = ?1 AND chat_id = ?2",
-                params![channel, chat_id],
-            )?;
-            Ok(n > 0)
+            delete_session_tx(tx, channel, chat_id, sync)
         });
         let existed = result?;
         if existed && expected_row_id.is_none() {
@@ -711,6 +656,118 @@ impl SessionStore {
             remove_artifact_dir(&self.layout, channel, chat_id);
         }
         Ok(existed)
+    }
+
+    /// 同 [`Self::delete_session_with_checked`]，供批量清理（一键清空全部会话）逐条
+    /// 调用：结构化结果 + 写事务内的置顶守卫 + 可选的事务内前置校验钩子。
+    ///
+    /// - `pin_guard = NotPinned` 且会话已被置顶时不删（kv 与会话记录都不动，返回
+    ///   [`BulkOutcome::PinBlocked`]）。入口快照读到的置顶视图与逐条写入之间，置顶
+    ///   可能被同进程操作或同步合入改写，只有删除事务内的核对才算数。
+    /// - `before_delete` 在同一事务内、行主键校验之后执行，返回 `Ok(false)` 表示
+    ///   「事务开启后调用方关注的前置状态已经变化」（如同步侧的封段状态）：删除
+    ///   语句不执行，返回 [`BulkOutcome::Superseded`]，调用方换路径重试。钩子必须
+    ///   **只读**——它在提交语义的事务里运行（返回 `Ok(false)` 不是回滚），返回前
+    ///   事务里也没有其他写语句，所以 `Superseded` 退出时什么都没改；把它放在任何
+    ///   写语句之后、或让钩子自己写库，都会让 `Superseded` 路径带着已提交的副作用
+    ///   返回。
+    /// - 会话不存在或行主键已不一致 → [`BulkOutcome::Missing`]（结构化「无事可做」，
+    ///   与旧 checked 接口的 `Err` 语义有意区分：批量逐条失败按条跳过，不中断整批）。
+    pub fn delete_session_bulk_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        sync: SessionDeleteSync,
+        expected_row_id: Option<i64>,
+        pin_guard: BulkPinGuard,
+        before_delete: Option<SealedRecheckHook<'_>>,
+    ) -> Result<BulkOutcome> {
+        let result = self.db.transaction(|tx| {
+            if pin_blocked(tx, channel, chat_id, pin_guard)? {
+                return Ok(BulkOutcome::PinBlocked);
+            }
+            if let Some(expected) = expected_row_id {
+                if session_id(tx, channel, chat_id)? != Some(expected) {
+                    return Ok(BulkOutcome::Missing);
+                }
+            }
+            if let Some(check) = before_delete {
+                if !check(tx)? {
+                    return Ok(BulkOutcome::Superseded);
+                }
+            }
+            Ok(if delete_session_tx(tx, channel, chat_id, sync)? {
+                BulkOutcome::Applied
+            } else {
+                BulkOutcome::Missing
+            })
+        });
+        let outcome = result?;
+        if outcome == BulkOutcome::Applied && expected_row_id.is_none() {
+            // 无记录前置条件的删除（内部/全清）仍按原路径清理；带前置条件的用户删除
+            // 不删 artifact 目录：同键重建可能已写入新文件，宁可留下无引用目录也不误删。
+            remove_artifact_dir(&self.layout, channel, chat_id);
+        }
+        Ok(outcome)
+    }
+
+    /// 批量归档的单条应用：置顶守卫、行主键校验、当前归档态核对与 `archived_at`
+    /// 更新在同一个 `BEGIN IMMEDIATE` 写事务里完成（另一进程最多拿到 BUSY，不会
+    /// 插在核对与更新之间）。行主键不一致或会话不存在 → [`BulkOutcome::Missing`]；
+    /// 置顶守卫命中 → [`BulkOutcome::PinBlocked`]；会话已处于目标归档状态 →
+    /// [`BulkOutcome::AlreadyApplied`]（不改写既有 `archived_at`，也不算本次应用）。
+    pub fn set_archived_bulk_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        archived: bool,
+        expected_row_id: Option<i64>,
+        pin_guard: BulkPinGuard,
+    ) -> Result<BulkOutcome> {
+        let now = now_ms();
+        self.db.transaction(|tx| {
+            if pin_blocked(tx, channel, chat_id, pin_guard)? {
+                return Ok(BulkOutcome::PinBlocked);
+            }
+            let row: Option<(i64, i64)> = match expected_row_id {
+                Some(expected) => tx
+                    .query_row(
+                        "SELECT id, archived_at IS NOT NULL FROM session WHERE channel = ?1 AND chat_id = ?2",
+                        params![channel, chat_id],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                    .optional()?
+                    .filter(|(id, _)| *id == expected),
+                None => tx
+                    .query_row(
+                        "SELECT id, archived_at IS NOT NULL FROM session WHERE channel = ?1 AND chat_id = ?2",
+                        params![channel, chat_id],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                    .optional()?,
+            };
+            let Some((_id, already_archived)) = row else {
+                return Ok(BulkOutcome::Missing);
+            };
+            if already_archived == i64::from(archived) {
+                return Ok(BulkOutcome::AlreadyApplied);
+            }
+            let n = match expected_row_id {
+                Some(expected) => tx.execute(
+                    "UPDATE session SET archived_at = ?3 WHERE channel = ?1 AND chat_id = ?2 AND id = ?4",
+                    params![channel, chat_id, archived.then_some(now), expected],
+                )?,
+                None => tx.execute(
+                    "UPDATE session SET archived_at = ?3 WHERE channel = ?1 AND chat_id = ?2",
+                    params![channel, chat_id, archived.then_some(now)],
+                )?,
+            };
+            Ok(if n > 0 {
+                BulkOutcome::Applied
+            } else {
+                BulkOutcome::Missing
+            })
+        })
     }
 
     /// 某会话的 artifact 目录（工具结果全文落盘处）。
@@ -833,6 +890,162 @@ fn titles_from_conn(conn: &Connection, channel: &str) -> Result<HashMap<String, 
         out.insert(key[prefix.len()..].to_string(), title);
     }
     Ok(out)
+}
+
+/// 批量清理（一键清空 / 归档全部会话）的逐条置顶守卫：在**写事务内**核对置顶状态，
+/// 与命令入口读的列表快照解耦——快照之后刚被置顶（同进程操作或同步合入）的会话
+/// 不会被误处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkPinGuard {
+    /// 不核对置顶（`include_pinned = true` 或单会话操作）。
+    Ignore,
+    /// 要求会话此刻未置顶；已置顶时拒绝应用，返回 [`BulkOutcome::PinBlocked`]。
+    NotPinned,
+}
+
+/// [`SessionStore::delete_session_bulk_checked`] / [`SessionStore::set_archived_bulk_checked`]
+/// 的单条结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkOutcome {
+    /// 已应用（删除 / 归档成功）。
+    Applied,
+    /// 会话不存在或行主键已不一致（幂等：无事可做，调用方按「记录已变化」跳过）。
+    Missing,
+    /// 置顶守卫命中：会话在事务内核对时已置顶，按「不动置顶」跳过，什么都没改。
+    PinBlocked,
+    /// 会话已处于目标归档状态（批量归档撞上入口快照之后刚被归档的会话）：不改写
+    /// 既有 `archived_at`、不算本次应用，调用方按「无事可做」处理。
+    AlreadyApplied,
+    /// 删除事务内的前置校验（`before_delete`）报告状态已变化：事务回滚、什么都没改，
+    /// 调用方换路径重试（如未封段快速路径撞上刚封段 → 重走回收站分支）。
+    Superseded,
+}
+
+/// 置顶守卫的核对实现：会话此刻置顶（pin kv 值为 JSON `true`）且守卫为
+/// `NotPinned` 时命中。`Ignore` 恒不命中。
+fn pin_blocked(
+    conn: &Connection,
+    channel: &str,
+    chat_id: &str,
+    guard: BulkPinGuard,
+) -> Result<bool> {
+    if !matches!(guard, BulkPinGuard::NotPinned) {
+        return Ok(false);
+    }
+    let pinned = sync_db::kv_get(conn, &session_pin_key(channel, chat_id))?
+        .and_then(|value| serde_json::from_str::<bool>(&value).ok())
+        .unwrap_or(false);
+    Ok(pinned)
+}
+
+/// 删除会话的事务体（[`SessionStore::delete_session_with_checked`] 与批量守卫版
+/// 共用）：级联清理、同步侧登记与删除在同一个事务里。行主键校验由调用方在自己的
+/// 事务闭包里做（旧接口失配返回 `Err`，批量接口失配返回 [`BulkOutcome::Missing`]）。
+/// Web 提交代次的 kv 键（P0-1）：**不随删除级联清理**——它记录「这个会话键
+/// 经历过几次删除」，正是要活过删除本身。
+fn commit_epoch_key(channel: &str, chat_id: &str) -> String {
+    format!("web_commit_epoch/{channel}/{chat_id}")
+}
+
+/// 读取提交代次（无记录 = 0，从未被删除过）。签票时冻结，落库事务内核对。
+pub(crate) fn commit_epoch_get_tx(tx: &Connection, channel: &str, chat_id: &str) -> Result<i64> {
+    let text: Option<String> = tx
+        .query_row(
+            "SELECT value FROM kv WHERE key = ?1",
+            params![commit_epoch_key(channel, chat_id)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(text
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<i64>(text).ok())
+        .unwrap_or(0))
+}
+
+/// 推进提交代次（删除事务内调用）：签票冻结的旧代次随即失配，与落库竞争的
+/// 迟到写入会在同一事务内核验时被拒。
+pub(crate) fn commit_epoch_bump_tx(tx: &Connection, channel: &str, chat_id: &str) -> Result<()> {
+    let next = commit_epoch_get_tx(tx, channel, chat_id)? + 1;
+    tx.execute(
+        "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3)          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![
+            commit_epoch_key(channel, chat_id),
+            serde_json::to_string(&next)?,
+            now_ms()
+        ],
+    )?;
+    Ok(())
+}
+
+fn delete_session_tx(
+    tx: &Connection,
+    channel: &str,
+    chat_id: &str,
+    sync: SessionDeleteSync,
+) -> Result<bool> {
+    tx.execute(
+        "DELETE FROM usage_anchor WHERE channel = ?1 AND chat_id = ?2",
+        params![channel, chat_id],
+    )?;
+    // 会话级 kv（/goal 目标、fork 血缘、标题、会话模型选择、置顶）随会话删除：目标
+    // 活不过它的会话；血缘/标题/置顶留着会让 chat_id 复用时「新会话被当成旧分叉 /
+    // 顶着旧标题 / 顶着旧置顶」。
+    tx.execute(
+        "DELETE FROM kv WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            session_goal_key(channel, chat_id),
+            fork_lineage_key(channel, chat_id),
+            session_title_key(channel, chat_id),
+            session_model_key(channel, chat_id),
+            session_pin_key(channel, chat_id),
+            session_pin_pending_key(channel, chat_id)
+        ],
+    )?;
+    // 未完成发送票据随会话一起收口：删除/重建后旧票据不得再写入。
+    tx.execute(
+        "UPDATE pending_turns SET state = 'rejected' \
+         WHERE channel = ?1 AND chat_id = ?2 AND state IN ('pending', 'claimed')",
+        params![channel, chat_id],
+    )?;
+    // 外发确认/预览是会话级授权，删除即失效（同键重建不继承旧确认）。
+    // 前缀匹配用 GLOB 而不是 LIKE：LIKE 对 ASCII 默认大小写折叠，删除 `Room`
+    // 会连带清掉仍存活的 `room` 的授权；GLOB 区分大小写，通频字符只有 `*` `?`
+    // `[`（会话/通道 id 白名单不含它们，仍转义兜底）。
+    let escape = |value: &str| {
+        value
+            .replace('[', "[[]")
+            .replace('*', "[*]")
+            .replace('?', "[?]")
+    };
+    // 前缀必须带 `/` 边界：删除 room-a 不能连带清掉 room-ab 的授权。
+    let prefix = format!("web_egress/{}/{}/", escape(channel), escape(chat_id));
+    tx.execute(
+        "DELETE FROM kv WHERE key GLOB ?1",
+        params![format!("{prefix}*")],
+    )?;
+    let preview = format!("web_egress_preview/{}/{}", escape(channel), escape(chat_id));
+    // 预览键：会话本身一条精确键；群聊按 `{room}/{vendor}` 存储。
+    let preview_exact = format!("web_egress_preview/{}/{}", channel, chat_id);
+    tx.execute("DELETE FROM kv WHERE key = ?1", params![preview_exact])?;
+    tx.execute(
+        "DELETE FROM kv WHERE key GLOB ?1",
+        params![format!("{preview}/*")],
+    )?;
+    // 提交代次推进（P0-1）：与删除同事务——签票冻结的旧代次即刻失配。
+    commit_epoch_bump_tx(tx, channel, chat_id)?;
+    if let Some(sid) = session_id(tx, channel, chat_id)? {
+        sync_db::on_session_delete(
+            tx,
+            sid,
+            sync != SessionDeleteSync::Local,
+            sync == SessionDeleteSync::Purge,
+        )?;
+    }
+    let n = tx.execute(
+        "DELETE FROM session WHERE channel = ?1 AND chat_id = ?2",
+        params![channel, chat_id],
+    )?;
+    Ok(n > 0)
 }
 
 /// 一个通道下全部置顶（连接级；[`SessionStore::session_pins`] 与列表快照共用）。

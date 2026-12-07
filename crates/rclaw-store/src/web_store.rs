@@ -471,9 +471,20 @@ impl SessionStore {
         content_digest: &str,
         credential_publish_id: &str,
         selection_json: &str,
+        expected_commit_epoch: i64,
         now: i64,
     ) -> Result<i64> {
         self.db().transaction(|tx| {
+            // 提交代次核验（P0-1，与落库同一写事务）：签票冻结的代次被任何删除
+            // 事务推进过 → 拒绝。准入查询（runtime 删除登记快照）与这里的写事务
+            // 之间的删除插窗由这条同事务核验闭合——SQLite 串行化两个事务，
+            // 「查完再删」不再可能穿过。
+            let epoch_now = crate::session::raw::commit_epoch_get_tx(tx, channel, chat_id)?;
+            if epoch_now != expected_commit_epoch {
+                return Err(crate::StoreError::Other(
+                    "会话记录已变化，消息未发送".to_string(),
+                ));
+            }
             // 同一事务内复核「界面按下发送时所在会话行」：期间删除/重建一律拒绝签票；
             // 首发票据（require_absent）还要求该行确实尚不存在（不被别人的新行吞掉）。
             let current: Option<i64> = tx
@@ -2066,6 +2077,7 @@ mod tests {
                 "digest-test",
                 "pub-test",
                 "sel-test",
+                0,
                 100,
             )
             .unwrap();

@@ -191,6 +191,10 @@ pub struct SendTicket {
     /// 点击时冻结的有序媒体描述（§8.19，R15 P1-09）：path/name/MIME/size/sha256
     /// 的规范 JSON。提交时按实际落盘副本重算并比较，任一项不符即拒绝。
     pub media: Option<String>,
+    /// 签票时冻结的提交代次（P0-1）：`web_commit_epoch/{channel}/{chat_id}` 的
+    /// 当前值。批删/清空的删除事务会推进它；`create_web_send` 在落库事务内
+    /// 核对票面代次仍相等才写入——准入查询与落库之间的删除插窗由此闭合。
+    pub commit_epoch: i64,
     pub created_at: i64,
 }
 

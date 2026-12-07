@@ -243,6 +243,12 @@ impl TurnManager {
                         &snapshot_credential,
                     )
                 };
+                // 提交代次（P0-1）：准入后即时读取（CLI/群聊自动发送无票面可
+                // 冻结；删除插窗由准入闸与删除登记拦截，这里记录写入时点的代次）。
+                let commit_epoch = self
+                    .session
+                    .web_commit_epoch(&msg.channel, &msg.chat_id)
+                    .unwrap_or(0);
                 let created = self.session.create_web_send(
                     &msg.channel,
                     &msg.chat_id,
@@ -267,6 +273,7 @@ impl TurnManager {
                         "search": search,
                     })
                     .to_string(),
+                    commit_epoch,
                     now_secs(),
                 );
                 if let Err(error) = created {
@@ -1269,14 +1276,13 @@ impl TurnManager {
                     }
                 }
                 self.observe_terminal(&msg, &reply);
-                let _ = self
-                    .outbound_tx
-                    .send(BusMessage::new(
-                        msg.channel.clone(),
-                        msg.chat_id.clone(),
-                        reply,
-                    ))
-                    .await;
+                let mut reply_msg =
+                    BusMessage::new(msg.channel.clone(), msg.chat_id.clone(), reply);
+                // 终态回执带原提交的 client_ref（r7 P1，同 turn.rs 终局口径）。
+                if let Some(client_ref) = msg.client_ref() {
+                    reply_msg = reply_msg.with_client_ref(client_ref.to_string());
+                }
+                let _ = self.outbound_tx.send(reply_msg).await;
                 // 建立已在答复落库的同一事务里条件置位（A04）：外发通知只是提示，
                 // 结果是持久化的答复；推送失败也由 UI 重新加载时看到。
             }
@@ -1386,14 +1392,17 @@ impl TurnManager {
 
     pub(super) async fn reply_web_error(&self, msg: &BusMessage, text: &str) {
         self.observe_terminal(msg, text);
-        let _ = self
-            .outbound_tx
-            .send(BusMessage::new(
-                msg.channel.clone(),
-                msg.chat_id.clone(),
-                format!("免费模型调用失败：{text}"),
-            ))
-            .await;
+        let mut reply = BusMessage::new(
+            msg.channel.clone(),
+            msg.chat_id.clone(),
+            format!("免费模型调用失败：{text}"),
+        );
+        // 终态回执带原提交的 client_ref（r6 P1）：同键换代后送达的旧轮次错误，
+        // 前端按代次过滤丢弃，不再被误当当前提交解除忙碌/结算工具。
+        if let Some(client_ref) = msg.client_ref() {
+            reply = reply.with_client_ref(client_ref.to_string());
+        }
+        let _ = self.outbound_tx.send(reply).await;
     }
 }
 

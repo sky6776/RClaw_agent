@@ -152,6 +152,9 @@ export interface QueueItem {
   hold?: boolean;
   /** 入队时冻结的会话记录代次（等待期间会话被删除/重建就不能再投递；R18 P1-07）。 */
   epoch?: number;
+  /** 入队时捕获的已知行主键（undefined = 首发排队）；出队原样交后端复核，
+   *  行已删即拒绝，不按无主键首发放行重建。 */
+  recordId?: number;
 }
 
 /** 消息选择模式操作按钮样式。 */

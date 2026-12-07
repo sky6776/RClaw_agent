@@ -33,6 +33,9 @@ pub struct BusPayload {
     /// 中间过程消息（工具轮 text / 思考流式增量）：前端据此不解除会话忙碌态、
     /// 思考块做流式合并。
     pub intermediate: bool,
+    /// 提交关联标识（可能为 None）：拒绝回执据此由前端结算到对应提交。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_ref: Option<String>,
 }
 
 /// 前端事件载荷（`agent` 生命周期事件）。
@@ -258,7 +261,14 @@ async fn start_agent_inner(app: &tauri::AppHandle, home: PathBuf) -> Result<(), 
     // （与最终回复同档，不丢），再由下方的桥转成 `tool_calls` Webview 事件（历史由库
     // 回放）。
     crate::tool_events::attach_app();
-    agent.set_turn_observer(Arc::new(crate::tool_events::ToolEventObserver::new()));
+    // busy 结算权威事件源（r10）：turn_ended 覆盖全部退出路径，前端按 client_ref
+    // 精确结算忙碌归属，不再依赖出站文本解析。
+    crate::busy_settle::attach(app.clone());
+    agent.set_turn_observer(Arc::new(crate::tool_events::CompositeObserver(vec![
+        Arc::new(crate::android_status::TurnStatusObserver),
+        Arc::new(crate::tool_events::ToolEventObserver::new()),
+        Arc::new(crate::busy_settle::BusySettleObserver),
+    ])));
     // 多端同步：引擎接到 agent 上（必须在 run 之前），事件推给这个窗口。同步没开时只是
     // 一个空句柄——不起线程、不建同步表、不碰磁盘。
     crate::sync_host::bind_app(app);
@@ -727,6 +737,8 @@ async fn replay_recovered_pending(app: &tauri::AppHandle) {
             )),
             Some(entry_generation),
             Some(replay_deadline),
+            None,
+            None,
         )
         .await
         .is_err()
@@ -762,6 +774,7 @@ async fn outbound_bridge(app: tauri::AppHandle, mut rx: mpsc::Receiver<BusMessag
             chat_id: msg.chat_id.clone(),
             content: msg.content.clone(),
             intermediate: msg.is_intermediate(),
+            client_ref: msg.client_ref().map(str::to_string),
         };
         if let Err(e) = app.emit("bus", payload) {
             tracing::warn!("bus 事件推送失败: {e}");
@@ -880,7 +893,13 @@ fn install_command_confirm_hook(app: tauri::AppHandle) {
 }
 
 /// 向 inbound 总线投递一条用户消息 / 斜杠命令（chat_id 决定所属会话）。
-pub async fn send(app: &tauri::AppHandle, chat_id: String, content: String) -> Result<(), String> {
+pub async fn send(
+    app: &tauri::AppHandle,
+    chat_id: String,
+    content: String,
+    client_ref: Option<String>,
+    expected_record_id: Option<i64>,
+) -> Result<(), String> {
     send_with_web_send_id(
         app,
         chat_id,
@@ -897,6 +916,8 @@ pub async fn send(app: &tauri::AppHandle, chat_id: String, content: String) -> R
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         None,
         None,
+        client_ref,
+        expected_record_id,
     )
     .await
 }
@@ -934,6 +955,10 @@ pub async fn send_with_web_send_id(
     entry_generation: Option<u64>,
     // 重投的票龄截止（Unix 秒）；容量预约也受它约束，普通发送为 None。
     reserve_deadline: Option<i64>,
+    // 提交关联标识：运行时的拒绝回执原样带回，前端据此结算到对应提交。
+    client_ref: Option<String>,
+    // 期望行主键随消息入站：运行时在实际准入前对库复核（删除/同键换行即丢弃）。
+    expected_record_id: Option<i64>,
 ) -> Result<(), String> {
     if !is_valid_chat_id(&chat_id) {
         return Err(format!("非法会话 id: {chat_id}"));
@@ -994,6 +1019,14 @@ pub async fn send_with_web_send_id(
         .with_entry_generation(entry_generation);
     if unrestricted {
         msg = msg.with_tool_access(ToolAccess::Unrestricted);
+    }
+    // 提交关联标识与期望行主键随消息入站（分支侧契约）：拒绝回执按 client_ref
+    // 结算到对应提交；行主键在实际准入前对库复核（删除/同键换行即丢弃）。
+    if let Some(client_ref) = client_ref {
+        msg = msg.with_client_ref(client_ref);
+    }
+    if let Some(record_id) = expected_record_id {
+        msg = msg.with_expected_record_id(record_id);
     }
     permit.send(msg);
     Ok(())
@@ -1396,6 +1429,7 @@ async fn start_agent_inner(app: &tauri::AppHandle, _home: PathBuf) -> Result<(),
     if let Some(rx) = pending_outbound {
         tauri::async_runtime::spawn(outbound_bridge(app.clone(), rx));
     }
+    crate::busy_settle::attach(app.clone());
     // 网页模型事件转发（r2-P2）：无头服务先装配时 assemble_apk_agent 收到的是
     // None（当时无窗口可转发），GUI 接管共享 runtime 在这里补装。
     install_web_event_sink(app, &runtime.agent.slash);
@@ -1674,12 +1708,14 @@ pub(crate) async fn assemble_apk_agent(
     // 抽头 → dispatcher → 桥，最终回复档不丢）。GUI 在场装配时出口立即就绪；无头期装配
     // 的出口在 GUI 采用共享运行时时再标就绪（start_agent_inner），期间事件不交回、历史
     // 由库回放。
-    if app.is_some() {
+    if let Some(app_handle) = app {
         crate::tool_events::attach_app();
+        crate::busy_settle::attach(app_handle.clone());
     }
     agent.set_turn_observer(Arc::new(crate::tool_events::CompositeObserver(vec![
         Arc::new(crate::android_status::TurnStatusObserver),
         Arc::new(crate::tool_events::ToolEventObserver::new()),
+        Arc::new(crate::busy_settle::BusySettleObserver),
     ])));
     // 多端同步：引擎接到 agent 上（必须在 run 之前）。它跑在自己的线程上，前台服务常驻
     // 期间一直在；界面没开时按后台的节奏轮询（§13）。同步没开时只是一个空句柄。

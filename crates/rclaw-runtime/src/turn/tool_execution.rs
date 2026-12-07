@@ -880,11 +880,16 @@ pub(crate) async fn announce_skill_invocations(
             .map(|package| format!("{package} / {name}"))
             .unwrap_or_else(|| name.clone());
         if let Err(error) = outbound
-            .send(BusMessage::new(
-                message.channel.clone(),
-                message.chat_id.clone(),
-                format!("🧩 正在调用 Skill: {display_name}"),
-            ))
+            .send(
+                BusMessage::new(
+                    message.channel.clone(),
+                    message.chat_id.clone(),
+                    format!("🧩 正在调用 Skill: {display_name}"),
+                )
+                // 过程状态必须 intermediate（r11 D-P2）：非 intermediate 会被前端
+                // 当终态正文渲染并触发结算。
+                .with_intermediate(),
+            )
             .await
         {
             tracing::warn!(skill = ?name, ?error, "Skill 调用状态推送失败");

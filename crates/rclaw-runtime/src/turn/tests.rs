@@ -9163,7 +9163,7 @@ async fn compact_holds_gate_slot_and_is_cancellable() {
 
     let task_mgr = mgr.clone();
     let compact =
-        tokio::spawn(async move { task_mgr.handle_compact(CHANNEL_CLI, "console").await });
+        tokio::spawn(async move { task_mgr.handle_compact(CHANNEL_CLI, "console", None).await });
     // 摘要调用永远阻塞：等 /compact 登记进 active map。
     let turn_key = TurnKey {
         channel: CHANNEL_CLI.into(),
@@ -9183,7 +9183,7 @@ async fn compact_holds_gate_slot_and_is_cancellable() {
         "摘要期间生命周期操作（/clear 等）拿不到静默门"
     );
     assert!(
-        mgr.handle_compact(CHANNEL_CLI, "console")
+        mgr.handle_compact(CHANNEL_CLI, "console", None)
             .await
             .contains("有正在运行的任务"),
         "同会话第二个 /compact 应被拒"
@@ -9285,7 +9285,7 @@ async fn compact_prunes_persists_boundary_and_records_refill_floor() {
             started: std::time::Instant::now(),
         },
     );
-    let refused = mgr.handle_compact(CHANNEL_CLI, "console").await;
+    let refused = mgr.handle_compact(CHANNEL_CLI, "console", None).await;
     assert!(refused.contains("正在运行的任务"), "{refused}");
     assert!(
         requests.lock().unwrap().is_empty(),
@@ -9327,7 +9327,7 @@ async fn compact_prunes_persists_boundary_and_records_refill_floor() {
         "旧式 cron 消息应按来源判定为 cron 任务"
     );
 
-    let response = mgr.handle_compact(CHANNEL_CLI, "console").await;
+    let response = mgr.handle_compact(CHANNEL_CLI, "console", None).await;
     mgr.active.lock().unwrap().remove(&cron_key);
     let view = mgr.session.load_all(CHANNEL_CLI, "console").unwrap();
     assert_eq!(
@@ -10378,13 +10378,18 @@ async fn goal_command_sets_shows_and_clears_session_goal() {
     );
 
     // 未设定：提示用法。
-    let none = goal_reply(mgr.handle_goal("cli", "console", "/goal").await);
+    let none = goal_reply(mgr.handle_goal("cli", "console", "/goal", None).await);
     assert!(none.contains("未设定"), "{none}");
 
     // 设定：回执 + kv 落库，按会话隔离。
     let (set, objective) = goal_set(
-        mgr.handle_goal("cli", "console", "/goal 把日志模块迁到新框架并通过全部测试")
-            .await,
+        mgr.handle_goal(
+            "cli",
+            "console",
+            "/goal 把日志模块迁到新框架并通过全部测试",
+            None,
+        )
+        .await,
     );
     assert!(set.contains("已设定"), "{set}");
     assert_eq!(objective, "把日志模块迁到新框架并通过全部测试");
@@ -10404,26 +10409,34 @@ async fn goal_command_sets_shows_and_clears_session_goal() {
         .is_none());
 
     // 查看：显示当前目标。
-    let show = goal_reply(mgr.handle_goal("cli", "console", "/goal").await);
+    let show = goal_reply(mgr.handle_goal("cli", "console", "/goal", None).await);
     assert!(show.contains("当前会话目标"), "{show}");
     assert!(show.contains("迁到新框架"), "{show}");
 
     // 超长目标拒绝。
     let too_long = goal_reply(
-        mgr.handle_goal("cli", "console", &format!("/goal {}", "长".repeat(2001)))
-            .await,
+        mgr.handle_goal(
+            "cli",
+            "console",
+            &format!("/goal {}", "长".repeat(2001)),
+            None,
+        )
+        .await,
     );
     assert!(too_long.contains("过长"), "{too_long}");
 
     // 收尾：清除（幂等）；ASCII 别名大小写不敏感。
-    let cleared = goal_reply(mgr.handle_goal("cli", "console", "/goal clear").await);
+    let cleared = goal_reply(mgr.handle_goal("cli", "console", "/goal clear", None).await);
     assert!(cleared.contains("已清除"), "{cleared}");
     assert!(mgr.session.journal().kv_get(&key).unwrap().is_none());
-    let again = goal_reply(mgr.handle_goal("cli", "console", "/goal done").await);
+    let again = goal_reply(mgr.handle_goal("cli", "console", "/goal done", None).await);
     assert!(again.contains("已清除"), "{again}");
 
-    goal_set(mgr.handle_goal("cli", "console", "/goal 再设一次").await);
-    let upper = goal_reply(mgr.handle_goal("cli", "console", "/GOAL CLEAR").await);
+    goal_set(
+        mgr.handle_goal("cli", "console", "/goal 再设一次", None)
+            .await,
+    );
+    let upper = goal_reply(mgr.handle_goal("cli", "console", "/GOAL CLEAR", None).await);
     assert!(upper.contains("已清除"), "{upper}");
     assert!(mgr.session.journal().kv_get(&key).unwrap().is_none());
 }
@@ -11042,7 +11055,8 @@ async fn goal_audit_clears_goal_when_evidence_confirms_and_keeps_it_otherwise() 
         empty_bot_registry(),
         None,
     ));
-    mgr.handle_goal("cli", "console", "/goal 完成迁移").await;
+    mgr.handle_goal("cli", "console", "/goal 完成迁移", None)
+        .await;
     let key = TurnManager::goal_key("cli", "console");
     let created_at = mgr
         .session
@@ -11085,7 +11099,8 @@ async fn goal_audit_clears_goal_when_evidence_confirms_and_keeps_it_otherwise() 
     );
 
     // 审计不确认 → 目标保持。
-    mgr.handle_goal("cli", "console", "/goal 另一个目标").await;
+    mgr.handle_goal("cli", "console", "/goal 另一个目标", None)
+        .await;
     let created_at2 = mgr
         .session
         .journal()
@@ -11204,13 +11219,14 @@ async fn goal_command_parsing_matches_dispatch_rules() {
         None,
     ));
     let key = TurnManager::goal_key("cli", "console");
-    mgr.handle_goal("cli", "console", "/goal 原目标").await;
+    mgr.handle_goal("cli", "console", "/goal 原目标", None)
+        .await;
     assert!(mgr.session.journal().kv_get(&key).unwrap().is_some());
 
     // /GOAL clear / / goal clear / /Goal clear：命令名与 dispatch 同规则（大小写
     // 不敏感、允许 `/` 后空白），全部按清除命令走，不写目标。
     for text in ["/GOAL clear", "/ goal clear", "/Goal clear", "/goal 清除"] {
-        mgr.handle_goal("cli", "console", text).await;
+        mgr.handle_goal("cli", "console", text, None).await;
         assert!(
             mgr.session.journal().kv_get(&key).unwrap().is_none(),
             "{text} 应清除目标"
@@ -11218,7 +11234,8 @@ async fn goal_command_parsing_matches_dispatch_rules() {
     }
 
     // 设定方向同样大小写不敏感（/GOAL <文本> 设的是 <文本>，不带命令头）。
-    mgr.handle_goal("cli", "console", "/GOAL 新目标文本").await;
+    mgr.handle_goal("cli", "console", "/GOAL 新目标文本", None)
+        .await;
     let stored = mgr
         .session
         .journal()
@@ -11553,7 +11570,7 @@ async fn context_estimate_drops_after_manual_compact() {
         "console",
     )
     .unwrap();
-    let response = mgr.handle_compact(CHANNEL_CLI, "console").await;
+    let response = mgr.handle_compact(CHANNEL_CLI, "console", None).await;
     assert!(response.contains("✅"), "{response}");
     let after = estimate_context_usage(
         &mgr.session,
@@ -11627,7 +11644,7 @@ async fn manual_compact_uses_the_minimal_tail_not_keep_recent() {
         empty_bot_registry(),
         None,
     ));
-    let response = mgr.handle_compact(CHANNEL_CLI, "console").await;
+    let response = mgr.handle_compact(CHANNEL_CLI, "console", None).await;
     // 摘要 + 5 条尾窗 = 6；若沿用 keep_recent=80 会得到 30 条里的 26 条。
     assert!(
         response.contains("✅ 会话已压缩：30 → 6 条"),
@@ -11687,7 +11704,7 @@ async fn manual_compact_refuses_when_the_summary_costs_more_than_the_history() {
         empty_bot_registry(),
         None,
     ));
-    let response = mgr.handle_compact(CHANNEL_CLI, "console").await;
+    let response = mgr.handle_compact(CHANNEL_CLI, "console", None).await;
     assert!(response.contains("压缩收益不足"), "{response}");
     let view = mgr.session.load_all(CHANNEL_CLI, "console").unwrap();
     assert_eq!(view.len(), 12, "拒绝时历史必须原样保留: {response}");

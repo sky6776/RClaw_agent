@@ -389,6 +389,17 @@ impl SyncControl for FakeSync {
         self.purged.fetch_add(1, Ordering::SeqCst);
         Ok(3)
     }
+    fn delete_published_sessions_keys(
+        &self,
+    ) -> Result<Vec<(String, String, Option<i64>)>, (Vec<(String, String, Option<i64>)>, String)>
+    {
+        self.purged.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![
+            ("desktop".to_string(), "a".to_string(), Some(1)),
+            ("desktop".to_string(), "b".to_string(), Some(2)),
+            ("desktop".to_string(), "c".to_string(), Some(3)),
+        ])
+    }
     fn stash_memory_for_clear(&self) -> Result<(Vec<String>, String), String> {
         Ok((Vec::new(), String::new()))
     }
