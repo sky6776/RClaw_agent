@@ -125,6 +125,13 @@ pub fn run() {
     home::migrate_legacy_appdata(&home);
     std::fs::create_dir_all(&home).expect("创建用户数据目录失败");
 
+    // 元宝聊天头组合实验模式（r40 调试）：`<home>/yb_hdr_mode.txt` 写入
+    // capfmt|full|nousk|nobus|none 后重启应用生效；缺省 capfmt（对照抓包
+    // 的格式修正）。实验收口后移除该钩子。
+    if let Ok(mode) = std::fs::read_to_string(home.join("yb_hdr_mode.txt")) {
+        rclaw_llm::web::vendors::yuanbao::set_hdr_mode(&mode);
+    }
+
     // C2 信任不变式：唯一主窗口由宿主创建、入口只能是内嵌资产。配置在
     // `build`/`run` 之前校验；任何异常同步退出，不进入可服务状态。
     let context = tauri::generate_context!();

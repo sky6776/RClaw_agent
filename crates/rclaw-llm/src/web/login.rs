@@ -235,10 +235,75 @@ pub fn spec(vendor: WebVendor) -> LoginSpec {
         },
         WebVendor::Yuanbao => LoginSpec {
             vendor,
-            extract_js: r#"(() => ({
-  user_id: localStorage.getItem('yb_user_id') || '',
-  token: localStorage.getItem('yb_token') || ''
-}))()"#,
+            extract_js: r#"(() => {
+  // 捕获一次真实 /api 请求的 x-uskey（r41：**每会话请求头**——cookie 里没有
+  // 它、离线不可重算；登录后页面自己的 /api 请求都携带，按会话长期复用，
+  // 参考实现 chenwr727/yuanbao-free-api 同机制实证）。只认获准 HTTPS origin
+  // + `/api` 路径；与 Kimi 的 authorization 捕获同一包装模式。
+  const allowed = (url) => {
+    try {
+      const parsed = new URL(String(url), location.href);
+      return parsed.protocol === 'https:' &&
+        parsed.hostname === 'yuanbao.tencent.com' &&
+        (parsed.port === '' || parsed.port === '443') &&
+        (parsed.pathname === '/api' || parsed.pathname.indexOf('/api/') === 0);
+    } catch (e) { return false; }
+  };
+  if (!window.__rclawUskeyHooked) {
+    window.__rclawUskey = '';
+    window.__rclawYbHdrs = {};
+    window.__rclawUskeyHooked = true;
+    try {
+      const origOpen = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function (method, url) {
+        try { this.__rclawAllowed = allowed(url); } catch (e) { this.__rclawAllowed = false; }
+        return origOpen.apply(this, arguments);
+      };
+      // r42：抓整组动态认证头（x-uskey + 风控指纹 x-hy92/x-hy93/
+      // x-commit-tag）——缺风控头时服务端不报错，但模型侧被兜底话术拒答
+      // （2026-12-07 r41 真机实证）。
+      const PICKED = ['x-uskey', 'x-hy92', 'x-hy93', 'x-commit-tag'];
+      const pickHeader = (key, value) => {
+        const lower = String(key).toLowerCase();
+        if (PICKED.indexOf(lower) >= 0 && value) window.__rclawYbHdrs[lower] = String(value);
+      };
+      const origSet = XMLHttpRequest.prototype.setRequestHeader;
+      XMLHttpRequest.prototype.setRequestHeader = function (key, value) {
+        try {
+          if (this.__rclawAllowed) pickHeader(key, value);
+        } catch (e) {}
+        return origSet.apply(this, arguments);
+      };
+      const origFetch = window.fetch;
+      window.fetch = function (input, init) {
+        try {
+          const url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+          if (allowed(url)) {
+            const headers = init && init.headers;
+            if (headers) {
+              if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+                headers.forEach((value, key) => pickHeader(key, value));
+              } else if (Array.isArray(headers)) {
+                headers.forEach((pair) => pickHeader(pair[0], pair[1]));
+              } else {
+                Object.keys(headers).forEach((key) => pickHeader(key, headers[key]));
+              }
+            }
+          }
+        } catch (e) {}
+        return origFetch.apply(this, arguments);
+      };
+    } catch (e) {}
+  }
+  return {
+    user_id: localStorage.getItem('yb_user_id') || '',
+    token: localStorage.getItem('yb_token') || '',
+    uskey: window.__rclawYbHdrs['x-uskey'] || '',
+    hy92: window.__rclawYbHdrs['x-hy92'] || '',
+    hy93: window.__rclawYbHdrs['x-hy93'] || '',
+    commit_tag: window.__rclawYbHdrs['x-commit-tag'] || ''
+  };
+})()"#,
             complete_js: r#"(() => {
   const uid = localStorage.getItem('yb_user_id') || '';
   return uid.trim().length > 0;
@@ -519,6 +584,18 @@ pub fn build_credential(vendor: WebVendor, capture: &LoginCapture) -> Result<Web
             fields.insert("user_id".into(), user_id);
             if let Some(token) = text(script.get("token")) {
                 fields.insert("token".into(), token);
+            }
+            // r41/r42：x-uskey 请求头必填（页面自己的 /api 请求携带，XHR/fetch
+            // 包装捕获）——缺失=材料未齐，登录轮询继续等；绝不带空 uskey 进
+            // 聊天（参数校验层 400）。风控指纹头（hy92/hy93/commit_tag）有则
+            // 存：缺它们时服务端不报错，但模型侧被兜底话术拒答（r41 实证）。
+            let uskey = text(script.get("uskey"))
+                .ok_or_else(|| missing(vendor, "x-uskey 请求头（等待页面 /api 请求）"))?;
+            fields.insert("uskey".into(), uskey);
+            for name in ["hy92", "hy93", "commit_tag"] {
+                if let Some(value) = text(script.get(name)) {
+                    fields.insert(name.into(), value);
+                }
             }
         }
         WebVendor::Mimo => {
@@ -823,7 +900,7 @@ mod tests {
     #[test]
     fn yuanbao_captures_cookies_only_for_their_request_urls() {
         let spec = spec(WebVendor::Yuanbao);
-        let mut capture = capture(json!({"user_id": "42"}), &[]);
+        let mut capture = capture(json!({"user_id": "42", "uskey": "cap-uskey"}), &[]);
         capture.per_url = true;
         for (url, value) in [
             (spec.cookie_urls[0], "profile"),
@@ -843,9 +920,11 @@ mod tests {
         assert_eq!(credential.get("cookie_models"), Some("sid=models"));
         assert_eq!(credential.get("cookie_model_list"), Some("sid=model-list"));
         assert_eq!(credential.get("user_id"), Some("42"));
+        // r41：x-uskey 请求头必填并随凭据保存。
+        assert_eq!(credential.get("uskey"), Some("cap-uskey"));
         capture.script = json!({"token": "only-token"});
         assert!(build_credential(WebVendor::Yuanbao, &capture).is_err());
-        capture.script = json!({"user_id": "42"});
+        capture.script = json!({"user_id": "42", "uskey": "cap-uskey"});
         let profile = capture
             .cookies_by_url
             .remove(YUANBAO_IDENTITY_URLS[0])
@@ -854,6 +933,9 @@ mod tests {
             "https://yuanbao.tencent.com/api/userinfo/getuserconfig".into(),
             profile,
         );
+        assert!(build_credential(WebVendor::Yuanbao, &capture).is_err());
+        // uskey 缺失同样不过（等待页面 /api 请求的包装捕获）。
+        capture.script = json!({"user_id": "42"});
         assert!(build_credential(WebVendor::Yuanbao, &capture).is_err());
     }
 

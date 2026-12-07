@@ -32,6 +32,31 @@ const IDENTITY_URL: &str = crate::web::login::YUANBAO_IDENTITY_URLS[0];
 const LEGACY_IDENTITY_URL: &str = "https://yuanbao.tencent.com/api/userinfo/getuserconfig";
 const AGENT_ID: &str = "naQivTmsDa";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36";
+/// 12-05 抓包当时的 UA（r40 实验用：capfmt 模式对齐抓包）。
+const UA_CAP: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0";
+
+/// 聊天头组合实验模式（r40 调试；宿主启动读 `<home>/yb_hdr_mode.txt` 注入，
+/// 缺省 `capfmt`）。取值：
+/// - `capfmt`：对照 12-05 抓包的格式修正——`X-AgentID` 用裸 agent id、
+///   `Referer` 不带会话段、UA 对齐抓包、补 `x-web-ch-id`；Uskey/Md5 保留；
+/// - `full`：历史形状（agentid/referer 带会话段、UA 132），作 A/B 对照；
+/// - `nousk` / `nobus` / `none`：在 capfmt 基础上去 X-Uskey / 去
+///   X-Bus-Params-Md5 / 两个都去——定位 400 卡在哪个头。
+static HDR_MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_hdr_mode(mode: &str) {
+    let _ = HDR_MODE.set(mode.trim().to_string());
+}
+
+fn hdr_mode() -> &'static str {
+    match HDR_MODE.get().map(String::as_str) {
+        Some("full") => "full",
+        Some("nousk") => "nousk",
+        Some("nobus") => "nobus",
+        Some("none") => "none",
+        _ => "capfmt",
+    }
+}
 
 /// 会话 id 缓存（按凭据指纹）：原始包实锤网页端**同一对话复用
 /// conversation_id**（后续消息仍打到 `/api/chat/<同一个 id>`）。此前每条消息
@@ -65,6 +90,25 @@ fn clear_conversation_id(credential: &WebCredential) {
     guard.remove(&key);
 }
 
+/// 已缓存的会话 id（peek，不生成新 id）。
+fn cached_conversation_id(credential: &WebCredential) -> Option<String> {
+    let key = credential.fingerprint();
+    conversation_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .cloned()
+}
+
+/// 缓存服务端返回的会话 id。
+fn cache_conversation_id(credential: &WebCredential, id: &str) {
+    let key = credential.fingerprint();
+    conversation_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, id.to_string());
+}
+
 pub async fn chat(
     provider: &WebProvider,
     prompt: &WebPrompt,
@@ -82,12 +126,48 @@ pub async fn chat(
     ensure_current_format(credential)?;
     // 聊天路径材料（R19-07）：与身份路径分开存放和使用。
     let cookie = credential.require("cookie_chat", "聊天路径 Cookie")?;
-    // 会话 id 是客户端生成的 11 位 base62 nanoid（2026-12-04 官网轨迹两条
-    // 样本均为 11 位：`/api/chat/0Sbe0JtrSoC`，r6 复核纠正此前误记的 15 位），
-    // 首条消息即建会话，无独立 create 端点。**同一对话复用同一 id**（原始包
-    // 后续消息仍打同一路径）；每条消息换新 id 会被按刷量限流。
-    // Cookie 按 `/api/chat/` 父路径采样（login.rs P0-02），对任意子会话路径适用。
-    let conversation_id = conversation_id_for(credential);
+    // 会话 id（r41）：优先**服务端 create 端点**（参考实现
+    // chenwr727/yuanbao-free-api 实证：POST /api/user/agent/conversation/create
+    // {"agentId"} → {"id"}）——客户端自造 id 在某些登录态下被参数校验层拒
+    // 400。create 失败回落本地 11 位 base62 nanoid（旧行为，保底可发）。
+    // **同一对话复用同一 id**（原始包：后续消息仍打同一路径）；每条消息换
+    // 新 id 会被按刷量限流。Cookie 按 `/api/chat/` 父路径采样，对任意子会话适用。
+    let conversation_id = match cached_conversation_id(credential) {
+        Some(id) => id,
+        None => {
+            let create_headers = headers(credential, cookie, "", "")?;
+            let created: Option<String> = async {
+                let response = provider
+                    .client()
+                    .post(format!("{BASE}/api/user/agent/conversation/create"))
+                    .headers(create_headers)
+                    .json(&json!({"agentId": AGENT_ID}))
+                    .send_with_cancel(provider.cancel_ref())
+                    .await
+                    .ok()?;
+                if !response.status().is_success() {
+                    return None;
+                }
+                let value: Value = response.json().await.ok()?;
+                value.get("id")?.as_str().map(str::to_string)
+            }
+            .await;
+            match created {
+                Some(id) => {
+                    cache_conversation_id(credential, &id);
+                    id
+                }
+                None => {
+                    tracing::warn!(
+                        vendor = "yuanbao",
+                        kind = "conversation_create_failed",
+                        "create 端点未返回会话 id，回落本地 nanoid"
+                    );
+                    conversation_id_for(credential)
+                }
+            }
+        }
+    };
     let chat_url = format!("{BASE}/api/chat/{conversation_id}");
     let model = provider.model().vendor_model.as_str();
     let wire = wire_model(model);
@@ -177,7 +257,7 @@ pub async fn chat(
         end,
         vendor_stop: state.vendor_stop,
         error: state.error,
-        vendor_code: (!state.raw_error.is_empty()).then_some(state.raw_error),
+        vendor_code: None,
     })
 }
 
@@ -289,10 +369,6 @@ struct StreamState {
     business_error: bool,
     error: Option<WebErrorKind>,
     vendor_stop: Option<String>,
-    /// 错误帧原文（**仅诊断用**，截断 120 字符）：未分类的业务拒绝若不带
-    /// 原文，现场只能看到「返回业务错误(protocol_aborted)」。经
-    /// `WebReply.vendor_code` 进用户文案的括号部分。
-    raw_error: String,
 }
 
 impl StreamState {
@@ -337,9 +413,6 @@ impl StreamState {
                     "元宝错误帧"
                 );
                 self.error = Some(classified.unwrap_or(WebErrorKind::ProtocolAborted));
-                if classified.is_none() {
-                    self.raw_error = message.chars().take(120).collect();
-                }
             }
             "message_revoke" | "message_cutoff" => {
                 self.vendor_stop = Some("content_filter".to_string());
@@ -370,14 +443,36 @@ fn headers(
     conversation_id: &str,
     body_md5: &str,
 ) -> Result<reqwest::header::HeaderMap> {
+    let mode = hdr_mode();
     let user_id = credential.get("user_id").unwrap_or("");
     let token = credential.get("token").unwrap_or("");
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis().to_string())
         .unwrap_or_else(|_| "0".to_string());
-    let agent_ref = format!("{AGENT_ID}/{conversation_id}");
-    let uskey = cookie_value(cookie, "uskey");
+    // r40 实验：full=历史形状（agentid/referer 带会话段）；capfmt 系=对照
+    // 12-05 抓包（裸 agent id / referer 不带会话段）。
+    let legacy_shapes = mode == "full";
+    let agent_ref = if legacy_shapes {
+        format!("{AGENT_ID}/{conversation_id}")
+    } else {
+        AGENT_ID.to_string()
+    };
+    let referer = if legacy_shapes {
+        format!("{BASE}/chat/{AGENT_ID}/{conversation_id}")
+    } else {
+        format!("{BASE}/chat/{AGENT_ID}")
+    };
+    let ua = if legacy_shapes { UA } else { UA_CAP };
+    // r41：x-uskey 优先取**登录时捕获的请求头**（extract_js XHR/fetch 包装，
+    // 会话级长效）；旧凭据没有该字段时回落 cookie `uskey`（可能为空——空值
+    // 不发该头，绝不带空值进参数校验）。
+    let uskey = credential
+        .get("uskey")
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| cookie_value(cookie, "uskey").map(str::to_string))
+        .filter(|value| !value.is_empty());
     let mut pairs: Vec<(&str, &str)> = vec![
         ("x-device-id", ""),
         ("x-language", "zh-CN"),
@@ -391,7 +486,7 @@ fn headers(
         ("x-platform", "win"),
         ("x-source", "web"),
         // 原始包头集（yb_chat_now.jsonl 实测）：静态遥测/版本头逐项照抄；
-        // 来源不明的动态令牌（X-Uskey / X-HY* / x-commit-tag）不臆造。
+        // 来源不明的动态令牌（X-HY* / x-commit-tag）不臆造。
         ("chat_version", "v1"),
         ("x-input-type", "text"),
         ("x-web-third-source", "main"),
@@ -401,22 +496,42 @@ fn headers(
         ("x-exp-params", "enableNewPcStyle=2"),
         ("x-instance-id", "5"),
         ("x-event-input-type", "11"),
-        // 原始包：X-Bus-Params-Md5 = MD5(UTF-8 body)。app 侧实锤在 OkHttp
-        // 拦截器（反编译 `gkd.intercept`：`X-Bus-Params-Md5 = nfr.o(body)`，
-        // `nfr.o` = MessageDigest("MD5") 的 hex）。缺失会被网关当非法客户端。
+        // X-Bus-Params-Md5 / X-Uskey：每请求重算的签名（输入含未知中间量，
+        // 离线不可复现）；r40 实验按模式决定是否携带，定位 400 卡点。
         ("x-bus-params-md5", body_md5),
-        // 原始包同款：X-Uskey = 会话 uskey（cookie `uskey` 原值，网页端原样
-        // 复制进头）。缺了它上游在参数校验层直接 400。
-        ("x-uskey", uskey.unwrap_or("")),
         ("x-trid-channel", "undefined"),
         ("x-webversion", "2.96.0"),
-        ("user-agent", UA),
+        ("user-agent", ua),
         ("origin", BASE),
         ("x-agentid", &agent_ref),
         ("x-timestamp", &timestamp),
         ("cookie", cookie),
     ];
-    let referer = format!("{BASE}/chat/{AGENT_ID}/{conversation_id}");
+    if !legacy_shapes {
+        // 抓包里有 `x-web-ch-id: null`（字符串 null）。
+        pairs.push(("x-web-ch-id", "null"));
+    }
+    // r40 实验开关：nousk/none 去掉 x-uskey；nobus/none 去掉 Md5。
+    let drop_uskey = mode == "nousk" || mode == "none";
+    let drop_md5 = mode == "nobus" || mode == "none";
+    // x-uskey 有值才带（参考实现实证会话头长效；空值头=参数校验 400）。
+    if let Some(uskey) = &uskey {
+        if !drop_uskey {
+            pairs.push(("x-uskey", uskey));
+        }
+    }
+    // r42：风控指纹头（登录时从页面 /api 请求捕获）有值才带——缺它们时
+    // 服务端不报错，但模型侧被兜底话术拒答（r41 真机实证）；空值头不发。
+    pairs.retain(|(name, _)| !(*name == "x-bus-params-md5" && drop_md5));
+    if let Some(value) = credential.get("hy92").filter(|v| !v.is_empty()) {
+        pairs.push(("x-hy92", value));
+    }
+    if let Some(value) = credential.get("hy93").filter(|v| !v.is_empty()) {
+        pairs.push(("x-hy93", value));
+    }
+    if let Some(value) = credential.get("commit_tag").filter(|v| !v.is_empty()) {
+        pairs.push(("x-commit-tag", value));
+    }
     pairs.push(("referer", &referer));
     if !user_id.is_empty() {
         pairs.push(("x-id", user_id));
