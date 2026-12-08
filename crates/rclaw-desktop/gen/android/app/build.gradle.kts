@@ -90,7 +90,8 @@ android {
     buildTypes {
         getByName("debug") {
             signingConfig = localSigning
-            manifestPlaceholders["usesCleartextTraffic"] = "true"
+            // debug 不再放开明文（r2-P1-4）：与 release 同一边界，登录窗的
+            // http 主帧/表单在两种构建下行为一致。
             isDebuggable = true
             isJniDebuggable = true
             isMinifyEnabled = false

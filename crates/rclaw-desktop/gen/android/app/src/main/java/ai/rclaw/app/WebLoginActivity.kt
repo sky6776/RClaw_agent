@@ -57,6 +57,8 @@ class WebLoginActivity : ComponentActivity() {
         private const val WEB_LOGIN_DIAGNOSTICS = true
         private const val DEBUG_LINE_BYTES = 2 * 1024
         private const val DEBUG_FILE_BYTES = 256 * 1024
+        /** 会话内 intent 回退页的加载上限（r1-P1-4：防回退页反复触发深链）。 */
+        private const val INTENT_FALLBACK_LOAD_LIMIT = 3
         private const val LEGACY_WEBVIEW_SHIM = """
             (function (origin) {
                 'use strict';
@@ -195,6 +197,14 @@ class WebLoginActivity : ComponentActivity() {
     // 陈旧回执清共享布尔曾让看门狗在真校验在飞时误判空闲（r11-P1 演算）。
     private var verifyInFlightEpoch = -1L
     private var lastOffOriginHost = ""
+    /** 主帧深链拦截提示的节流（同一页连发深链不刷屏；null = 尚未提示过，r1-P2）。 */
+    private var lastExternalBlockToastMs: Long? = null
+    /** 会话内已加载过的 intent 回退目标（r1-P1-4 去重：同一目标只加载一次）。 */
+    private val loadedFallbackUrls = mutableSetOf<String>()
+    /** 本次验证码内联文档的会话标记（r2-P1-3）：pollCaptcha 只认带标记的文档。 */
+    private var captchaDocToken: String = java.util.UUID.randomUUID().toString()
+    /** 首次验证码内联文档是否已开始装载（r3-P1-2：后续主帧装载即终止）。 */
+    private var captchaDocStarted = false
     private var cancelReceiver: android.content.BroadcastReceiver? = null
     /** 校验工作线程（单线程串行）：verifyWebLogin 的网络等待不占用 UI 线程（R15-01）。 */
     private val verifyExecutor: java.util.concurrent.ExecutorService =
@@ -443,6 +453,17 @@ class WebLoginActivity : ComponentActivity() {
                 if (mode == "login" && fallbackShim != null && !finished) {
                     view?.let { injectFallbackShim(it, url) }
                 }
+                if (mode == "captcha" && !finished) {
+                    if (!captchaDocStarted) {
+                        captchaDocStarted = true
+                    } else {
+                        // 回调门拦不住主帧 POST（r3-P1-2）：任何后续主帧装载
+                        //（含同源换页）都终止验证会话。
+                        debugWarning("captcha_page_replaced", "generation=$pageGeneration")
+                        view?.stopLoading()
+                        finishWith(error = "验证页被跳转，请重试")
+                    }
+                }
                 debugWarning("page_started", "generation=$pageGeneration")
             }
 
@@ -496,27 +517,120 @@ class WebLoginActivity : ComponentActivity() {
                 target: WebView?,
                 request: android.webkit.WebResourceRequest?,
             ): Boolean {
+                // 终态后导航不再产生任何副作用：一律消费掉（r1-P2）。
+                if (finished) return true
                 val requestUrl = request?.url ?: return false
-                // 只允许 HTTPS；其余交给系统浏览器。
-                return if (requestUrl.scheme == "https") false else {
-                    if (request.isForMainFrame) debugWarning("external_navigation")
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(requestUrl.toString())))
-                    true
+                // 验证码模式：宿主内联文档不得被任何回调主帧导航替换
+                //（r2-P1-3）——含 https；SDK 的子帧不受影响。
+                if (mode == "captcha" && request.isForMainFrame) {
+                    debugWarning("captcha_mainframe_blocked", "scheme=${requestUrl.scheme}")
+                    return true
                 }
+                // 网页导航留在登录窗内：登录窗是唯一会话载体，外跳后用户回不
+                // 来、提取链也断（2026-12-08 mimo 实测：验证码提交后的深链把人
+                // 甩到系统浏览器）。桌面 WebView2 同样窗内装载；提取仍只在厂商
+                // https origin 上进行，外域页只是展示。导航回调只放行 https
+                //（r7-P2-1）：debug 与 release 的明文策略共用 NSC 配置，明文
+                // 主帧统一取消。
+                if (requestUrl.scheme.equals("https", true)) return false
+                if (!request.isForMainFrame) return true
+                // 非 https 主帧（明文 http / 厂商深链/App 唤起）：取消并留在
+                // 当前页，不再交给系统浏览器。
+                debugWarning("external_blocked", "scheme=${requestUrl.scheme}")
+                // intent:// 带 S.browser_fallback_url 时按浏览器惯例在窗内
+                // 加载回退 https 页（只限登录模式：验证码文档不得被替换，
+                // r1-P1-3）；同一目标只加载一次、会话有上限（r1-P1-4）。
+                var fallbackUsed = false
+                if (mode == "login") {
+                    val fallback = intentFallbackUrl(requestUrl.toString())
+                    if (target != null &&
+                        fallback != null &&
+                        !loadedFallbackUrls.contains(fallback) &&
+                        loadedFallbackUrls.size < INTENT_FALLBACK_LOAD_LIMIT
+                    ) {
+                        loadedFallbackUrls.add(fallback)
+                        debugWarning("external_fallback", "host=${Uri.parse(fallback).host}")
+                        target.loadUrl(fallback)
+                        fallbackUsed = true
+                    }
+                }
+                if (!fallbackUsed) {
+                    val now = SystemClock.elapsedRealtime()
+                    val last = lastExternalBlockToastMs
+                    if (last == null || now - last >= 3000) {
+                        lastExternalBlockToastMs = now
+                        android.widget.Toast.makeText(
+                            this@WebLoginActivity,
+                            "已留在登录窗口（外部跳转已拦截）",
+                            android.widget.Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+                return true
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: android.webkit.WebResourceRequest?,
+            ): android.webkit.WebResourceResponse? {
+                val requestUrl = request?.url ?: return null
+                // NSC 的回环例外是应用级的（r4-P2-1）：登录窗对**请求拦截
+                // 收到的首跳** http 主帧请求（含不经导航回调的 POST）本地
+                // 拦截；HTTPS→HTTP 重定向的后续跳仍依赖 NSC 策略（r6-P2-1）；
+                // HTTPS 子帧不受影响。
+                if (request.isForMainFrame && requestUrl.scheme.equals("http", true)) {
+                    // 拦截回调在非 UI 线程执行（r5-P2-2）：诊断行投递主线程，
+                    // 与其它回调共用同一写入线程，避免日志交错/覆盖。
+                    handler.post {
+                        debugWarning("login_http_intercepted", "host=${requestUrl.host}")
+                    }
+                    return android.webkit.WebResourceResponse(
+                        "text/plain",
+                        "utf-8",
+                        java.io.ByteArrayInputStream(
+                            "已阻止明文请求（登录窗仅允许 https）".toByteArray(),
+                        ),
+                    )
+                }
+                return null
             }
         }
         val provider = WebView.getCurrentWebViewPackage()
         debugWarning("load_requested", "mode=$mode provider=${provider?.packageName}/${provider?.versionName}")
         if (mode == "captcha") {
             // 验证页由宿主内联 HTML 提供（阿里云 Captcha SDK + SceneId）。
-            val captchaPage = if (fallbackShim != null) {
-                page.replaceFirst("</head>", "<script>$fallbackShim</script></head>", ignoreCase = true)
+            // 会话标记只注入本次内联文档（r2-P1-3）：pollCaptcha 只认带标记
+            // 的文档，文档被替换后读值恒空，外来文档顶不了包。
+            val marker =
+                "<script>window.__rclawCaptchaDoc=${JSONObject.quote(captchaDocToken)};</script>"
+            val withMarker = if (page.contains("</head>", ignoreCase = true)) {
+                page.replaceFirst("</head>", "$marker</head>", ignoreCase = true)
             } else {
-                page
+                marker + page
+            }
+            val captchaPage = if (fallbackShim != null) {
+                withMarker.replaceFirst(
+                    "</head>",
+                    "<script>$fallbackShim</script></head>",
+                    ignoreCase = true,
+                )
+            } else {
+                withMarker
             }
             view.loadDataWithBaseURL("https://chat.z.ai/", captchaPage, "text/html", "utf-8", null)
+            // 独立 Activity 超时（r3-P1-2）：轮询链意外死亡时仍保证收尾。
+            handler.postDelayed({
+                if (!finished) finishWith(error = "验证超时，请重试")
+            }, LOGIN_TIMEOUT_MS)
             handler.postDelayed(::pollCaptcha, 1200)
         } else {
+            // 宿主初始登录 URL 也必须 https（r2-P1-4）：主帧 POST 与宿主
+            // loadUrl 不经 shouldOverrideUrlLoading，明文边界建在装载前。
+            if (mode == "login" && !url.startsWith("https://", ignoreCase = true)) {
+                debugWarning("login_url_not_https", "")
+                finishWith(error = "登录地址不是 https，已阻止加载")
+                return
+            }
             if (zaiLogin) {
                 siteDialog = AlertDialog.Builder(this)
                     .setTitle("选择 Z.ai 登录站点")
@@ -696,6 +810,64 @@ class WebLoginActivity : ComponentActivity() {
     private fun injectFallbackShim(view: WebView, url: String?) {
         val origin = allowedNavigationOrigin(url) ?: return
         view.evaluateJavascript(legacyShimScript(origin), null)
+    }
+
+    /**
+     * intent:// 深链的回退网页 URL（r2-P2-1）：先限定新式 intent URI 形态
+     * （`intent:` 前缀 + `#Intent;` 参数段 + `;end` 终止符 + 良构百分号转义，
+     * 平台解析也接受 android-app: 分支与 `end` 前缀式宽松结束符，这里收窄），
+     * 再由平台 `Intent.parseUri` 取 `S.browser_fallback_url`；解码出替换字符
+     * （U+FFFD）即坏编码，拒绝。回退值须为绝对 https URL（`URI` 语法 +
+     * `parseServerAuthority`、host 非空、无 userinfo）；校验通过后按原样
+     * 返回（保留查询参数编码），解析失败/形态不符返回 null，调用方留在
+     * 当前页。
+     */
+    private fun intentFallbackUrl(url: String): String? {
+        if (!url.startsWith("intent:", ignoreCase = true)) return null
+        // 与 AOSP 相同：从最后一个 '#' 起识别新式 Intent 片段，大小写精确
+        //（r3-P2-1）；参数段按未解码分号切分，首个以 end 开头的字段必须恰为
+        // end 且其后不得再有字段（endjunk / end 后尾随垃圾一律拒收）。
+        val fragmentStart = url.lastIndexOf('#')
+        if (fragmentStart < 0 || !url.startsWith("#Intent;", fragmentStart)) return null
+        val fields = url.substring(fragmentStart + "#Intent;".length).split(';')
+        var endSeen = false
+        for (field in fields) {
+            if (endSeen) return null
+            if (field.startsWith("end")) {
+                if (field != "end") return null
+                endSeen = true
+            }
+        }
+        if (!endSeen) return null
+        if (!hasWellFormedPercentEscapes(url)) return null
+        return try {
+            val intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
+            val raw = intent.getStringExtra("browser_fallback_url") ?: return null
+            if (raw.contains('\uFFFD')) return null
+            val parsed = URI(raw)
+            parsed.parseServerAuthority()
+            if (!parsed.scheme.equals("https", true)) return null
+            if (parsed.host.isNullOrEmpty()) return null
+            if (parsed.rawUserInfo != null) return null
+            raw
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** 孤立 %（后面不是两位十六进制）= 坏百分号转义，整串拒收（r2-P2-1）。 */
+    private fun hasWellFormedPercentEscapes(value: String): Boolean {
+        var index = value.indexOf('%')
+        while (index >= 0) {
+            if (index + 2 >= value.length) return false
+            for (offset in 1..2) {
+                val ch = value[index + offset]
+                val isHex = ch in '0'..'9' || ch in 'A'..'F' || ch in 'a'..'f'
+                if (!isHex) return false
+            }
+            index = value.indexOf('%', index + 3)
+        }
+        return true
     }
 
     private fun allowedNavigationOrigin(url: String?): String? {
@@ -932,8 +1104,20 @@ class WebLoginActivity : ComponentActivity() {
             finishWith(error = "验证超时")
             return
         }
-        webView?.evaluateJavascript("(window.__rclawCaptcha || '')") { raw ->
+        val generation = pageGeneration
+        // 只认带会话标记的宿主内联文档（r2-P1-3）：文档被替换后标记缺席，
+        // 读出的 token 恒为空串，不会把外来文档的值当 ready。
+        // 只认宿主内联 base origin（r3-P1-2）+ 会话标记：文档被替换后读值恒空。
+        val script =
+            "(function(){if(window.location.origin!=='https://chat.z.ai')return '';return (window.__rclawCaptchaDoc === ${JSONObject.quote(captchaDocToken)}) ? (window.__rclawCaptcha || '') : '';})()"
+        webView?.evaluateJavascript(script) { raw ->
             if (finished) return@evaluateJavascript
+            if (generation != pageGeneration) {
+                // 迟到回执（文档切换竞态）：作废本次取值，照常续排下一轮，
+                // 不再静默断链（r3-P1-2）；页面替换由 onPageStarted 终止。
+                handler.postDelayed(::pollCaptcha, 1000)
+                return@evaluateJavascript
+            }
             val token = try {
                 JSONObject("{\"v\":$raw}").optString("v", "")
             } catch (_: Throwable) {

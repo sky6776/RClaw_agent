@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  明文策略（r8-P2-2）：base-config 显式默认拒绝外域明文（debug 与 release
+  共用本配置；配置 NSC 后清单 usesCleartextTraffic 属性不再参与判定）；
+  仅 127.0.0.1 / localhost 回环例外——内嵌媒体从本机后端取流
+  （http://127.0.0.1:<port>/m）需要它。登录窗的回调拦截范围与其后的
+  重定向判定见 WebLoginActivity 注释。
+-->
+<network-security-config>
+    <!-- 显式默认拒绝（r5-P2-1）：AOSP 8.0/8.1 在存在本配置时不再读清单的
+         usesCleartextTraffic，缺省 base-config 会隐式放开明文。 -->
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

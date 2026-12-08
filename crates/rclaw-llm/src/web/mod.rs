@@ -737,12 +737,21 @@ impl WebReply {
             StreamEnd::BusinessError => unreachable!("上面已处理"),
         }
         if self.text.trim().is_empty() {
+            // 归因提示按实际观察收窄（2026-12-08 r2-P2）：已观察到「思考流
+            // 交付、正文为空」的回复形态——此时按观察到的流内容提示，不再
+            // 一律指向登录态/风控。
+            let cause = if self
+                .reasoning
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+            {
+                "流中只收到思考过程，没有正文，请稍后重试"
+            } else {
+                "可能是登录失效或被风控拦截"
+            };
             return Err(LlmError::Web {
                 kind: WebErrorKind::EmptyAnswer,
-                message: format!(
-                    "{} 没有返回可读文本（可能是登录失效或被风控拦截）",
-                    vendor.label()
-                ),
+                message: format!("{} 没有返回可读文本（{cause}）", vendor.label()),
             });
         }
         Ok(ChatOutcome {
@@ -1097,6 +1106,43 @@ mod tests {
             ..Default::default()
         };
         assert!(reply.into_outcome(WebVendor::Kimi).is_ok());
+    }
+
+    #[test]
+    fn empty_answer_attribution_names_observed_stream_content() {
+        // r1-P2：Completed 且正文空白时，错误文案按实际观察归因——只有思考
+        // 交付时不再误导用户去重登。
+        let reply = WebReply {
+            text: String::new(),
+            reasoning: Some("思考过程".into()),
+            end: StreamEnd::Completed,
+            ..Default::default()
+        };
+        let error = reply.into_outcome(WebVendor::DeepSeek).unwrap_err();
+        assert!(matches!(
+            error,
+            LlmError::Web {
+                kind: WebErrorKind::EmptyAnswer,
+                ..
+            }
+        ));
+        assert!(error.to_string().contains("流中只收到思考过程"));
+
+        let reply = WebReply {
+            text: String::new(),
+            reasoning: None,
+            end: StreamEnd::Completed,
+            ..Default::default()
+        };
+        let error = reply.into_outcome(WebVendor::Kimi).unwrap_err();
+        assert!(matches!(
+            error,
+            LlmError::Web {
+                kind: WebErrorKind::EmptyAnswer,
+                ..
+            }
+        ));
+        assert!(error.to_string().contains("可能是登录失效或被风控拦截"));
     }
 
     #[test]
