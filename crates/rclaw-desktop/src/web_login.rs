@@ -45,6 +45,15 @@ impl LoginBrowser {
         }
     }
 
+    /// 显示窗口（WebView2 建窗时 hidden，销毁监听就绪后调用；CDP 无此概念）。
+    fn show(&self) -> Result<(), String> {
+        match self {
+            #[cfg(not(target_os = "android"))]
+            Self::Webview(webview) => webview.show(),
+            Self::Cdp(_) => Ok(()),
+        }
+    }
+
     async fn current_url(&self) -> Result<String, String> {
         match self {
             Self::Cdp(browser) => browser.current_url().await,
@@ -971,7 +980,22 @@ impl WebLoginSessions {
             &init_script,
             profile_dir.clone(),
         ) {
-            Ok(webview) => Arc::new(LoginBrowser::Webview(Arc::new(webview))),
+            Ok(webview) => {
+                // 用户手动关窗（×/Alt+F4）= 窗口销毁：异步收尾会话（取消语义
+                // → closing 表 + 关闭任务清理 profile → 下次 start 可放槽）；
+                // 已提交/已取消的会话由 retire 的终态判定幂等拒绝。
+                let sessions_on_destroy = self.clone();
+                let retire_id = id.clone();
+                webview.on_destroyed(move || {
+                    // Fn 闭包：每次触发克隆一份再 move 进 spawn 的 future。
+                    let sessions_on_destroy = sessions_on_destroy.clone();
+                    let retire_id = retire_id.clone();
+                    tauri::async_runtime::spawn(async move {
+                        sessions_on_destroy.retire_desktop(&retire_id, None).await;
+                    });
+                });
+                Arc::new(LoginBrowser::Webview(Arc::new(webview)))
+            }
             Err(error) => {
                 tracing::warn!(
                     vendor = vendor.id(),
@@ -1011,11 +1035,16 @@ impl WebLoginSessions {
             // 「首个授权请求即携带契约头」的厂商才不会漏采（B16）。
             let result = {
                 let _gate = submit.lock().await;
-                let result = tokio::select! {
+                let mut result = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return,
                     result = browser.navigate_login_page(&url, &init_script) => result,
                 };
+                // 显示必须晚于销毁监听注册（建窗 hidden，slot-r2 P1）；事件
+                // 循环按序处理消息：监听注册先入队，show 后入队。
+                if result.is_ok() {
+                    result = browser.show();
+                }
                 if result.is_ok() {
                     let _ = startup_tx.send(true);
                 }

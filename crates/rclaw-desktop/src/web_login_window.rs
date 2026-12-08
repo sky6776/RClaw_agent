@@ -64,6 +64,9 @@ pub struct WebviewLogin {
     pending: Pending,
     token_seq: AtomicU64,
     closed: AtomicBool,
+    /// 窗口已被销毁（用户标题栏 ×/Alt+F4）：close() 对已销毁窗口幂等跳过，
+    /// profile 清理由关闭任务完成（评审 slot-r1 P1）。
+    destroyed: Arc<AtomicBool>,
 }
 
 impl WebviewLogin {
@@ -86,6 +89,9 @@ impl WebviewLogin {
             tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::External(parsed))
                 .title(title)
                 .inner_size(560.0, 800.0)
+                // 先隐藏建窗：销毁监听注册完成后再 show（否则监听安装前的
+                // ×/Alt+F4 会丢销毁事件 → 会话不收尾 → 槽位卡死，slot-r2 P1）。
+                .visible(false)
                 .data_directory(data_dir)
                 .initialization_script(init_script)
                 .build()
@@ -95,7 +101,33 @@ impl WebviewLogin {
             pending,
             token_seq: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            destroyed: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// 注册销毁收尾（用户手动关窗）：置 destroyed 标志、清空 pending（唤醒
+    /// 在途 oneshot——评审 slot-r2 P2）并回调宿主（宿主用它异步 retire 登录
+    /// 会话——判死回收只在 Android 编译，桌面必须靠这个钩子，否则手动关窗
+    /// 后槽位永久卡住，评审 slot-r1 P1）。
+    pub fn on_destroyed(&self, callback: impl Fn() + Send + 'static) {
+        let flag = self.destroyed.clone();
+        let pending = self.pending.clone();
+        self.window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                flag.store(true, Ordering::SeqCst);
+                if let Ok(mut map) = pending.lock() {
+                    map.clear();
+                }
+                callback();
+            }
+        });
+    }
+
+    /// 显示窗口（建窗时 hidden，销毁监听就绪后由启动任务调用）。
+    pub fn show(&self) -> Result<(), String> {
+        self.window
+            .show()
+            .map_err(|error| format!("显示登录窗口失败: {error}"))
     }
 
     /// 首次导航由窗口创建完成；这里只复核 URL 可解析（与 CDP 版签名兼容）。
@@ -125,7 +157,7 @@ impl WebviewLogin {
                 .pending
                 .lock()
                 .map_err(|_| "登录窗口状态损坏".to_string())?;
-            if self.closed.load(Ordering::SeqCst) {
+            if self.closed.load(Ordering::SeqCst) || self.destroyed.load(Ordering::SeqCst) {
                 return Err("登录窗口已关闭".to_string());
             }
             let seq = self.token_seq.fetch_add(1, Ordering::SeqCst);
@@ -258,6 +290,11 @@ impl WebviewLogin {
         // 关闭先让所有等待方失败退出，避免轮询线程空等 15s。
         if let Ok(mut map) = self.pending.lock() {
             map.clear();
+        }
+        if self.destroyed.load(Ordering::SeqCst) {
+            // 窗口已销毁（用户手动关窗）：跳过 close（对已销毁窗口会报错），
+            // profile 清理交给关闭任务。
+            return Ok(());
         }
         self.window
             .close()

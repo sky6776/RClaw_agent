@@ -464,10 +464,20 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // 关闭窗口 = 隐藏到托盘，保持无人值守常驻。
+            // 关闭主窗 = 隐藏到托盘，保持无人值守常驻。**只对主窗族生效**：
+            // 登录/验证码等辅助窗口的关闭是 close 任务清理 profile 的前置步
+            // 骤（WebView2 进程存活会锁住 user-data-folder），拦成 hide 会让
+            // 目录删除永不完成 → 登录槽位永不释放（v2.8.56 用户实测：智谱
+            // 登录成功后 DeepSeek 报「已有进行中的登录/验证窗口」）。
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+                let is_main = window.label() == crate::c2_entry::MAIN_LABEL
+                    || window
+                        .label()
+                        .starts_with(&format!("{}-", crate::c2_entry::MAIN_LABEL));
+                if is_main {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
         })
         .build(context)
