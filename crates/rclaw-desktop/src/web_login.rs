@@ -1199,24 +1199,23 @@ impl WebLoginSessions {
         // 先跑提取脚本再看完成标记：Kimi 的授权头只能在真实 `/apiv2` 请求上
         // 观察到，hook 必须在登录请求发出之前就装上（§16.2/§21.5）。
         // 页面加载中/跨域跳转时 evaluate 可能失败：提取按空值继续。
-        // 文档身份：先把 nonce 写进当前顶层文档，提取结果回带该 nonce；
-        // 提取期间发生导航 → 返回 null/旧值 → 本轮作废，不拼接两份文档的材料。
-        let doc_nonce = format!(
-            "doc-{}-{}",
-            chrono::Utc::now().timestamp_millis(),
-            rand::random::<u64>()
-        );
-        let _ = browser
-            .evaluate_json(&format!(
-                "window.__rclawDoc = {};",
-                serde_json::to_string(&doc_nonce).unwrap_or_default()
-            ))
-            .await;
-        // 一次 eval 同时取「文档 nonce + 完成标志 + 提取字段」：三者必须来自同一
-        // 顶层文档，不能分三次读取（否则同源导航会把两份材料拼在一起，A07）。
+        // 文档身份与提取合并为**一次** eval。历史定案（评审 r1）：旧首段 eval
+        // 的表达式带尾分号，进入 `() => (表达式)` 后是**语法错误**——整段脚本
+        // 不解析、不上报（探针表象=静默必死，5/5 复现），nonce 恒空 →
+        // same_document 恒假 → 登录永不完成。合并后单段完成「文档标记 + 完成
+        // 标志 + 提取字段」，标记改用**每文档稳定 ID**（`__rclawDoc ||=`，优先
+        // crypto.randomUUID、缺该 API 时用 getRandomValues 十六进制兜底，
+        // 评审 r2 P2-02）：同文档重派发读到同一 ID；同源整页导航后新文档拿到
+        // 不同 ID/空值，提交锁内复核以 ID 对比识别换文档（A07：材料不得跨文
+        // 档拼接）。返回值显式 JSON.stringify：CDP 的 evaluate_string 只读取
+        // 字符串形式的 result.value（协议本身支持对象按值返回，限制在本项目
+        // 读取器——评审 r2 P2-03），WebView2 上报对字符串原样透传，两端解析
+        // 同构（评审 r1 P1-02）。
         let wrapped = format!(
-            "(() => {{ if (window !== window.top || location.origin !== {}) return null; const d = {}; const out = (d && typeof d === 'object') ? d : {{}};              let complete = false; try {{ complete = !!({}); }} catch (e) {{ complete = false; }}              out.__rclawDoc = window.__rclawDoc || ''; out.__rclawComplete = complete; return out; }})()",
-            serde_json::to_string(origin).unwrap_or_default(), spec.extract_js, spec.complete_js
+            "(() => {{ if (window !== window.top || location.origin !== {}) return null; window.__rclawDoc = window.__rclawDoc || (function () {{ try {{ if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {{ return crypto.randomUUID(); }} if (typeof crypto !== 'undefined' && crypto.getRandomValues) {{ return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join(''); }} }} catch (e) {{}} return ''; }})(); const d = {}; const out = (d && typeof d === 'object') ? d : {{}};              let complete = false; try {{ complete = !!({}); }} catch (e) {{ complete = false; }}              out.__rclawDoc = window.__rclawDoc || ''; out.__rclawComplete = complete; return JSON.stringify(out); }})()",
+            serde_json::to_string(origin).unwrap_or_default(),
+            spec.extract_js,
+            spec.complete_js
         );
         let script = browser
             .evaluate_json(&wrapped)
@@ -1224,9 +1223,14 @@ impl WebLoginSessions {
             .ok()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
             .unwrap_or(serde_json::Value::Null);
-        let same_document =
-            script.get("__rclawDoc").and_then(|value| value.as_str()) == Some(doc_nonce.as_str());
-        if !same_document {
+        // 提取回包的文档 ID 必须非空：null（异源）、解析失败、异常回包都按
+        // 「等待重新提取」处理（评审 r1：合并后 same_document 的筛选语义）。
+        let doc_id = script
+            .get("__rclawDoc")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if doc_id.is_empty() {
             return Ok(LoginPoll::running(
                 vendor,
                 Some("页面已跳转，等待重新提取…".to_string()),
@@ -1379,13 +1383,18 @@ impl WebLoginSessions {
             }
         }
         let doc_after_verify = browser
-            .evaluate_json("window.__rclawDoc || ''")
+            // 复核只读当前文档的稳定 ID（IIFE 形状 + 顶层/origin 门）。要点
+            // （评审 r1 P0-01）：evaluate_json 回传的是**裸字符串**，旧代码把
+            // 它当 JSON 解析必然失败 → doc_after_verify 恒为空 → 复核恒不通过
+            // → 登录到不了保存/ready。这里直接与提取轮的 ID 做字符串比较；
+            // 求值失败按「文档已换」处理。
+            .evaluate_json(&format!(
+                "(() => {{ if (window !== window.top || location.origin !== {}) return ''; return window.__rclawDoc || ''; }})()",
+                serde_json::to_string(origin).unwrap_or_default()
+            ))
             .await
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_default();
-        if doc_after_verify != doc_nonce {
+        if doc_after_verify != doc_id {
             return Ok(LoginPoll::running(
                 vendor,
                 Some("页面已跳转，等待重新提取…".to_string()),
