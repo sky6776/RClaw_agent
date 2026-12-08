@@ -7,9 +7,8 @@
 //! - 初始化脚本：`WebviewWindowBuilder::initialization_script` 等价于
 //!   `Page.addScriptToEvaluateOnNewDocument`（每次新文档都执行）；
 //! - JS 取值回传：外部 origin 没有 Tauri IPC（安全面天然隔离，也不该有）。
-//!   这里用**导航上报**：脚本把结果编码进
-//!   `https://rclaw-login-report.invalid/<token>?d=<payload>`，由
-//!   `on_navigation` 拦截（返回 false，页面不跳转）并把载荷送回等待方；
+//!   用 `eval_with_callback` 原生回调交付：表达式包 try/catch 封包，
+//!   `ExecuteScript` 把返回值 JSON 序列化后经回调送回等待方，**全程零导航**；
 //! - cookie：`WebviewWindow::cookies_for_url` → WebView2 CookieManager
 //!   （HttpOnly 可见），语义与 CDP `Network.getCookies(urls)` 同口径；
 //! - 关闭：窗口 close；user data folder 由关闭任务删除（与 CDP profile 一致）。
@@ -21,39 +20,45 @@ use std::time::Duration;
 
 use rclaw_tools::cdp_browser::CookieRecord;
 
-/// 内部上报专用主机：`.invalid` 是保留 TLD，永不解析；导航被拦截，不出网。
-const REPORT_HOST: &str = "rclaw-login-report.invalid";
-/// 单次上报等待：超时即重派发同一段脚本再等。WebView2 实证 ExecuteScript
-/// 可能静默不执行（不报错也不上报）；重发同 token 幂等——上报处理器按 token
-/// 取走 sender，迟到的重复上报找不到条目直接忽略。
+/// 单次原生回调等待：超时按同一 token 重派发同一段脚本再等；首个回调取走
+/// sender，迟到的重复回调找不到条目直接忽略（ExecuteScript 可能静默不执行，
+/// 重发幂等——表达式均为纯读/幂等写）。
 const REPORT_WAIT: Duration = Duration::from_secs(3);
 /// 重派发上限：3s × 5 ≈ 15s（与原单次等待上限等量预算）。
 const MAX_DISPATCH_ATTEMPTS: u32 = 5;
 
 type Pending = Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<String, String>>>>>;
 
-/// 解析上报导航：`https://rclaw-login-report.invalid/<token>?d=<payload>`
-/// （成功）或 `?e=<error>`（失败）。非上报主机返回 None。
-fn parse_report(candidate: &tauri::Url) -> Option<(String, Result<String, String>)> {
-    if candidate.host_str() != Some(REPORT_HOST) {
-        return None;
+/// 解包 ExecuteScript 的 JSON 序列化结果：封包串 → 还原「裸字符串」契约。
+/// 封包形状 `{"ok":true,"value":"<表达式返回的字符串>"}` / `{"ok":false,"error":"…"}`。
+fn parse_eval_raw(raw: &str) -> Result<String, String> {
+    let outer: serde_json::Value =
+        serde_json::from_str(raw).map_err(|error| format!("登录页脚本结果解析失败: {error}"))?;
+    let envelope = match &outer {
+        // 字符串返回值被 JSON 引号包裹：先解一层。
+        serde_json::Value::String(envelope) => serde_json::from_str::<serde_json::Value>(envelope)
+            .map_err(|error| format!("登录页脚本封包解析失败: {error}"))?,
+        other => other.clone(),
+    };
+    let ok = envelope
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if !ok {
+        let error = envelope
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("未知错误");
+        return Err(format!("登录页脚本执行失败: {error}"));
     }
-    let token = candidate.path().trim_start_matches('/').to_string();
-    if token.is_empty() {
-        return None;
-    }
-    let mut payload = Err("登录脚本结果上报缺少载荷".to_string());
-    for (key, value) in candidate.query_pairs() {
-        match key.as_ref() {
-            "d" => payload = Ok(value.to_string()),
-            "e" => payload = Err(value.to_string()),
-            _ => {}
-        }
-    }
-    Some((token, payload))
+    envelope
+        .get("value")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "登录页脚本结果缺少 value".to_string())
 }
 
-/// 一个原生 WebView2 登录窗口 + JS 上报通道。
+/// 一个原生 WebView2 登录窗口 + JS 取值通道。
 pub struct WebviewLogin {
     window: tauri::WebviewWindow,
     pending: Pending,
@@ -76,7 +81,6 @@ impl WebviewLogin {
         data_dir: std::path::PathBuf,
     ) -> Result<Self, String> {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-        let reports = pending.clone();
         let parsed = tauri::Url::parse(url).map_err(|error| format!("登录页 URL 无效: {error}"))?;
         let window =
             tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::External(parsed))
@@ -84,18 +88,6 @@ impl WebviewLogin {
                 .inner_size(560.0, 800.0)
                 .data_directory(data_dir)
                 .initialization_script(init_script)
-                .on_navigation(move |candidate| {
-                    let Some((token, payload)) = parse_report(candidate) else {
-                        return candidate.host_str() != Some(REPORT_HOST);
-                    };
-                    if let Ok(mut map) = reports.lock() {
-                        if let Some(sender) = map.remove(&token) {
-                            let _ = sender.send(payload);
-                        }
-                    }
-                    // 拦截上报导航：页面保持原样。
-                    false
-                })
                 .build()
                 .map_err(|error| format!("WebView2 登录窗口创建失败: {error}"))?;
         Ok(Self {
@@ -119,10 +111,15 @@ impl WebviewLogin {
             .map_err(|error| format!("读取登录页地址失败: {error}"))
     }
 
-    /// 执行 JS 表达式并等结果（字符串原样，其它值 `JSON.stringify`）。
+    /// 执行 JS 表达式并等结果（返回表达式的字符串结果；v2.8.56 起经
+    /// `eval_with_callback` 原生回调交付，**全程无导航**）。
+    ///
+    /// 历史：v2.8.54/55 用 `location.href` 导航上报——页内定时器在宿主清理
+    /// token 后仍可能发出迟到的顶层导航赋值（评审 ws-r1 P1-01 模拟到 31s），
+    /// 可能与厂商自身导航竞争；整个通道已删除（用户现场白屏根因仍待确认）。
     pub async fn evaluate_json(&self, expression: &str) -> Result<String, String> {
-        // 与 close 的清表同锁登记（评审 r1 P2-01）：锁内复核 closed，避免
-        // 「检查后置位+清表」把新登记的 sender 漏在表里空等满预算。
+        // 与 close 的清表同锁登记：锁内复核 closed，避免「检查后置位+清表」
+        // 把新登记的 sender 漏在表里空等满预算。
         let (token, mut receiver) = {
             let mut map = self
                 .pending
@@ -137,69 +134,81 @@ impl WebviewLogin {
             map.insert(token.clone(), sender);
             (token, receiver)
         };
+        // 结果封包：try/catch 包住表达式（WebView2 ExecuteScript 不透传异常，
+        // tauri 文档明载 Windows 限制）。ExecuteScript 把返回值 JSON 序列化后
+        // 经原生回调交付；成功 value / 失败 error 都走同一封包。
         let script = format!(
-            "Promise.resolve().then(() => ({expression})).then(\
-             v => {{ location.href = 'https://{REPORT_HOST}/{token}?d=' + encodeURIComponent(typeof v === 'string' ? v : JSON.stringify(v)); }}, \
-             e => {{ location.href = 'https://{REPORT_HOST}/{token}?e=' + encodeURIComponent(String(e && e.message || e)); }});",
+            "(() => {{ try {{ return JSON.stringify({{ ok: true, value: ({expression}) }}); }} catch (e) {{ return JSON.stringify({{ ok: false, error: String(e && e.message || e) }}); }} }})()"
         );
-        // 表达式必须可重复执行（纯读/幂等写）：上报静默丢失时本通道会重派发
+        // 表达式必须可重复执行（纯读/幂等写）：回调静默丢失时本通道会重派发
         // 同一段脚本；登录轮询的各段表达式（文档稳定 ID、页面提取、复核读取）
         // 都满足。
         for attempt in 1..=MAX_DISPATCH_ATTEMPTS {
-            // 派发前先消费已到达的结果/关闭（评审 r1 P2-01）：迟到报告与关闭
-            // 不再触发多余的一次派发。
+            // 派发前先消费已到达的结果/关闭：迟到回包与关闭不再触发多余的
+            // 一次派发。
             match receiver.try_recv() {
-                Ok(result) => return result,
+                Ok(result) => return result.and_then(|raw| parse_eval_raw(&raw)),
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     return Err("登录窗口已关闭".to_string());
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
             }
             if self.closed.load(Ordering::SeqCst) {
-                // 收尾（评审 r2 P2-01）：先持锁移除 token——上报端持同一把锁
-                // remove+send，先取得锁则后续报告无条目可投；再在锁外补读一次
-                // 已送达的回包（检查与清表之间送达的结果优先交付）。
+                // 收尾：先持锁移除 token——回调端持同一把锁 remove+send，先
+                // 取得锁则后续回调无条目可投；再在锁外补读一次已送达的回包。
                 if let Ok(mut map) = self.pending.lock() {
                     map.remove(&token);
                 }
                 if let Ok(result) = receiver.try_recv() {
-                    return result;
+                    return result.and_then(|raw| parse_eval_raw(&raw));
                 }
                 return Err("登录窗口已关闭".to_string());
             }
-            if let Err(error) = self.window.eval(&script) {
+            let reports = self.pending.clone();
+            let token_cb = token.clone();
+            let dispatched = self.window.eval_with_callback(script.clone(), move |raw| {
+                // 原生回调（UI 线程）：取走 sender 并投递，先到先得；迟到/
+                // 重复回调找不到条目直接忽略。raw 是 ExecuteScript 的 JSON
+                // 序列化结果，封包解析收口在 parse_eval_raw。
+                if let Ok(mut map) = reports.lock() {
+                    if let Some(sender) = map.remove(&token_cb) {
+                        let _ = sender.send(Ok(raw));
+                    }
+                }
+            });
+            if let Err(error) = dispatched {
                 // 收尾同上：锁内移除后锁外补读，竞态送达的结果优先于派发失败。
                 if let Ok(mut map) = self.pending.lock() {
                     map.remove(&token);
                 }
                 if let Ok(result) = receiver.try_recv() {
-                    return result;
+                    return result.and_then(|raw| parse_eval_raw(&raw));
                 }
                 return Err(format!("登录页脚本执行失败: {error}"));
             }
             match tokio::time::timeout(REPORT_WAIT, &mut receiver).await {
-                Ok(Ok(result)) => return result,
+                Ok(Ok(result)) => return result.and_then(|raw| parse_eval_raw(&raw)),
                 Ok(Err(_)) => {
                     if let Ok(mut map) = self.pending.lock() {
                         map.remove(&token);
                     }
                     if let Ok(result) = receiver.try_recv() {
-                        return result;
+                        return result.and_then(|raw| parse_eval_raw(&raw));
                     }
                     return Err("登录窗口已关闭".to_string());
                 }
                 Err(_) if attempt == MAX_DISPATCH_ATTEMPTS => {
-                    // 最终超时收尾（评审 r2 P2-01）：锁内移除后锁外补读，
-                    // 超时与清表之间送达的结果优先交付。
+                    // 最终超时收尾：锁内移除后锁外补读，超时与清表之间送达的
+                    // 结果优先交付。
                     if let Ok(mut map) = self.pending.lock() {
                         map.remove(&token);
                     }
                     if let Ok(result) = receiver.try_recv() {
-                        return result;
+                        return result.and_then(|raw| parse_eval_raw(&raw));
                     }
                     return Err("登录页脚本执行超时".to_string());
                 }
-                Err(_) => {} // 上报未到：重派发同一段脚本再等。
+                Err(_) => {} // 回包未到：重派发同一段脚本再等。
             }
         }
         unreachable!("重派发循环必然在 MAX_DISPATCH_ATTEMPTS 内返回")
@@ -258,29 +267,23 @@ impl WebviewLogin {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_report, REPORT_HOST};
-
-    fn url(raw: &str) -> tauri::Url {
-        tauri::Url::parse(raw).expect("test url")
-    }
+    use super::parse_eval_raw;
 
     #[test]
-    fn report_urls_route_by_token_and_payload() {
-        // 成功载荷：token 从路径取，值从 `d` 取。
-        let (token, payload) =
-            parse_report(&url(&format!("https://{REPORT_HOST}/r7?d=hello%20world"))).unwrap();
-        assert_eq!(token, "r7");
-        assert_eq!(payload.unwrap(), "hello world");
-        // 失败载荷：`e` 分支。
-        let (token, payload) =
-            parse_report(&url(&format!("https://{REPORT_HOST}/r8?e=boom"))).unwrap();
-        assert_eq!(token, "r8");
-        assert_eq!(payload.unwrap_err(), "boom");
-        // 缺载荷：错误而不是成功。
-        let (_, payload) = parse_report(&url(&format!("https://{REPORT_HOST}/r9"))).unwrap();
-        assert!(payload.is_err());
-        // 非上报主机 / 空 token：不拦截（普通导航放行）。
-        assert!(parse_report(&url("https://chatglm.cn/")).is_none());
-        assert!(parse_report(&url(&format!("https://{REPORT_HOST}/"))).is_none());
+    fn parse_eval_raw_unwraps_execute_script_json() {
+        // ExecuteScript 把返回的封包字符串再做一次 JSON 编码：
+        // 用 serde_json::to_string 复刻这一层，避免手写易错的转义字面量。
+        let envelope = r#"{"ok":true,"value":"{\"user_id\":\"u\"}"}"#;
+        let raw = serde_json::to_string(envelope).unwrap();
+        let value = parse_eval_raw(&raw).unwrap();
+        assert_eq!(value, r#"{"user_id":"u"}"#);
+
+        let err_envelope = r#"{"ok":false,"error":"boom"}"#;
+        let raw = serde_json::to_string(err_envelope).unwrap();
+        assert!(parse_eval_raw(&raw).unwrap_err().contains("boom"));
+
+        let missing = r#"{"ok":true}"#;
+        let raw = serde_json::to_string(missing).unwrap();
+        assert!(parse_eval_raw(&raw).is_err());
     }
 }

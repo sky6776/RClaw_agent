@@ -77,7 +77,9 @@ export function useWebLogin(onReady: () => void) {
               if (poll.error) setError(poll.error);
               return;
             }
-            if (poll.error) setNote(poll.error);
+            // running 也清掉旧提示：窗口从第三方页回到厂商页且继续等登录时，
+            // 上一个「当前窗口：X」不应滞留（评审 ws-r1 P2-02）。
+            setNote(poll.error ?? null);
           } catch (reason) {
             if (sessionRef.current === current) {
               // 轮询异常：撤销宿主会话，避免窗口/提交资格在页面停止轮询后残留。

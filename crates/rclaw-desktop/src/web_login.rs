@@ -1184,10 +1184,25 @@ impl WebLoginSessions {
         }
 
         // 只在厂商自己的页面上提取：防止被重定向到中间页/第三方登录页时误采。
+        // 提示带当前实际地址（白屏/被劫持页自描述，v2.8.55 白屏排查需要）。
         let origin = match browser.current_url().await {
             Ok(url) => match login_origin_for_url(&url, vendor) {
                 Some(origin) => origin,
-                None => return Ok(LoginPoll::running(vendor, Some("等待登录页…".to_string()))),
+                None => {
+                    // 诊断提示只保留协议/主机名，不透出 query/fragment（用户
+                    // 可能截图分享；自定义协议参数等敏感内容不上屏）。
+                    let where_at = match tauri::Url::parse(&url) {
+                        Ok(parsed) => parsed
+                            .host_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("{}（无主机名）", parsed.scheme())),
+                        Err(_) => "地址不可用".to_string(),
+                    };
+                    return Ok(LoginPoll::running(
+                        vendor,
+                        Some(format!("等待登录页…（当前窗口：{where_at}）")),
+                    ));
+                }
             },
             Err(error) if error == rclaw_tools::cdp_browser::LOGIN_PAGE_UNAVAILABLE => {
                 self.retire_desktop(id, Some(error.clone())).await;
@@ -1198,7 +1213,9 @@ impl WebLoginSessions {
         let spec = login::spec(vendor);
         // 先跑提取脚本再看完成标记：Kimi 的授权头只能在真实 `/apiv2` 请求上
         // 观察到，hook 必须在登录请求发出之前就装上（§16.2/§21.5）。
-        // 页面加载中/跨域跳转时 evaluate 可能失败：提取按空值继续。
+        // 求值失败按四类提示交还本轮（评审 ws-r3 P2-01 / ws-r4 P2-02）：守卫
+        // 空串=文档身份不符；宿主等待截止=提取超时；非空 JSON 解析失败与其
+        // 余求值错误=读取失败重试。不再压成空值继续。
         // 文档身份与提取合并为**一次** eval。历史定案（评审 r1）：旧首段 eval
         // 的表达式带尾分号，进入 `() => (表达式)` 后是**语法错误**——整段脚本
         // 不解析、不上报（探针表象=静默必死，5/5 复现），nonce 恒空 →
@@ -1209,22 +1226,41 @@ impl WebLoginSessions {
         // 不同 ID/空值，提交锁内复核以 ID 对比识别换文档（A07：材料不得跨文
         // 档拼接）。返回值显式 JSON.stringify：CDP 的 evaluate_string 只读取
         // 字符串形式的 result.value（协议本身支持对象按值返回，限制在本项目
-        // 读取器——评审 r2 P2-03），WebView2 上报对字符串原样透传，两端解析
+        // 读取器——评审 r2 P2-03），WebView2 经 eval_with_callback 原生回调
+        // 解包后交付原样字符串，CDP 直接从 result.value 取字符串，两端解析
         // 同构（评审 r1 P1-02）。
         let wrapped = format!(
-            "(() => {{ if (window !== window.top || location.origin !== {}) return null; window.__rclawDoc = window.__rclawDoc || (function () {{ try {{ if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {{ return crypto.randomUUID(); }} if (typeof crypto !== 'undefined' && crypto.getRandomValues) {{ return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join(''); }} }} catch (e) {{}} return ''; }})(); const d = {}; const out = (d && typeof d === 'object') ? d : {{}};              let complete = false; try {{ complete = !!({}); }} catch (e) {{ complete = false; }}              out.__rclawDoc = window.__rclawDoc || ''; out.__rclawComplete = complete; return JSON.stringify(out); }})()",
+            "(() => {{ if (window !== window.top || location.origin !== {}) return ''; window.__rclawDoc = window.__rclawDoc || (function () {{ try {{ if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {{ return crypto.randomUUID(); }} if (typeof crypto !== 'undefined' && crypto.getRandomValues) {{ return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join(''); }} }} catch (e) {{}} return ''; }})(); const d = {}; const out = (d && typeof d === 'object') ? d : {{}};              let complete = false; try {{ complete = !!({}); }} catch (e) {{ complete = false; }}              out.__rclawDoc = window.__rclawDoc || ''; out.__rclawComplete = complete; out.readyState = document.readyState; return JSON.stringify(out); }})()",
             serde_json::to_string(origin).unwrap_or_default(),
             spec.extract_js,
             spec.complete_js
         );
-        let script = browser
-            .evaluate_json(&wrapped)
-            .await
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .unwrap_or(serde_json::Value::Null);
-        // 提取回包的文档 ID 必须非空：null（异源）、解析失败、异常回包都按
-        // 「等待重新提取」处理（评审 r1：合并后 same_document 的筛选语义）。
+        let script = {
+            // 四分支显式化（评审 ws-r3 P2-01）：空串=文档身份不符（顶层/origin
+            // 守卫显式返回空串）；非空解析失败/普通 Err=读取失败；只有两端的
+            // 确认超时错误标识才显示「提取超时」——异常正文可能恰好含「超时」
+            // 字样。
+            let parsed = match browser.evaluate_json(&wrapped).await {
+                Ok(raw) if raw.is_empty() => Ok(serde_json::Value::Null),
+                Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+                    .map_err(|_| "登录页读取失败，正在重试…".to_string()),
+                Err(error) => Err(
+                    if error == "登录页脚本执行超时" || error == "CDP 命令 Runtime.evaluate 超时"
+                    {
+                        "登录页提取超时，正在重试…".to_string()
+                    } else {
+                        "登录页读取失败，正在重试…".to_string()
+                    },
+                ),
+            };
+            match parsed {
+                Ok(script) => script,
+                Err(note) => return Ok(LoginPoll::running(vendor, Some(note))),
+            }
+        };
+        // 提取回包的文档 ID 必须非空：守卫空串或缺少有效文档 ID 的回包按
+        // 「等待重新提取」处理（评审 r1：合并后 same_document 的筛选语义；
+        // 解析失败/异常回包已在上方求值分支提前返回——评审 ws-r4 P2-02）。
         let doc_id = script
             .get("__rclawDoc")
             .and_then(|value| value.as_str())
@@ -1242,6 +1278,24 @@ impl WebLoginSessions {
             .unwrap_or(false);
         if !complete {
             return Ok(LoginPoll::running(vendor, None));
+        }
+        // 完成为真也先等本次提取的文档完成解析（readyState≠loading）再读
+        // cookie：cookies_for_url 在 Windows 事件处理器内阻塞等待（tauri 文档
+        // 明载同步上下文有死锁风险；装载期是否真死锁仍是待验证假设——评审
+        // ws-r1 P2-03）。interactive/complete 都放行；提交后的读取本机实测
+        // 0~1ms 完成。
+        // 装载门控只收 WebView2 原生路径：CDP 的 cookie 读取是异步协议请求，
+        // 没有 WebView2 同步 Cookie API 的调用约束（评审 ws-r2 P1-01）。
+        #[cfg(not(target_os = "android"))]
+        let is_webview = matches!(browser.as_ref(), LoginBrowser::Webview(_));
+        #[cfg(target_os = "android")]
+        let is_webview = false;
+        let ready_state = script.get("readyState").and_then(|value| value.as_str());
+        if ready_state == Some("loading") && is_webview {
+            return Ok(LoginPoll::running(
+                vendor,
+                Some("等待页面装载完成…".to_string()),
+            ));
         }
 
         // 提取脚本执行期间文档可能被跳转：复核仍是同一获准顶层文档，
@@ -1382,23 +1436,30 @@ impl WebLoginSessions {
                 ))
             }
         }
-        let doc_after_verify = browser
-            // 复核只读当前文档的稳定 ID（IIFE 形状 + 顶层/origin 门）。要点
-            // （评审 r1 P0-01）：evaluate_json 回传的是**裸字符串**，旧代码把
-            // 它当 JSON 解析必然失败 → doc_after_verify 恒为空 → 复核恒不通过
-            // → 登录到不了保存/ready。这里直接与提取轮的 ID 做字符串比较；
-            // 求值失败按「文档已换」处理。
+        // 复核只读当前文档的稳定 ID（IIFE 形状 + 顶层/origin 门）。要点
+        // （评审 r1 P0-01）：回传是**裸字符串**，直接与提取轮 ID 比较，不走
+        // JSON 解析。三分支（评审 ws-r2 P2-01）：Err=读取失败（区别于文档
+        // 身份不符）、Ok 但 ID 不符/为空=文档已换、匹配=继续提交。
+        match browser
             .evaluate_json(&format!(
                 "(() => {{ if (window !== window.top || location.origin !== {}) return ''; return window.__rclawDoc || ''; }})()",
                 serde_json::to_string(origin).unwrap_or_default()
             ))
             .await
-            .unwrap_or_default();
-        if doc_after_verify != doc_id {
-            return Ok(LoginPoll::running(
-                vendor,
-                Some("页面已跳转，等待重新提取…".to_string()),
-            ));
+        {
+            Ok(raw) if raw == doc_id => {}
+            Ok(_) => {
+                return Ok(LoginPoll::running(
+                    vendor,
+                    Some("页面已跳转，等待重新提取…".to_string()),
+                ))
+            }
+            Err(_) => {
+                return Ok(LoginPoll::running(
+                    vendor,
+                    Some("登录页读取失败，正在重试…".to_string()),
+                ))
+            }
         }
         {
             let guard = self.lock();
