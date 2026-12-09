@@ -29,6 +29,12 @@ pub enum LoginState {
     NeedsLogin,
 }
 
+/// 到期前主动续期的提前量（秒，2026-12-09）：z.ai 的续期端点按请求方 token
+/// 自身的过期时间校验，过期后再续期必然 401——必须在窗口内续期。窗口取
+/// 10 分钟：足够覆盖一次长回答的派发，又不至于频繁打扰（每凭据生命周期
+/// 至多触发一轮）。
+const REFRESH_EARLY_SECS: i64 = 10 * 60;
+
 impl LoginState {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -451,6 +457,12 @@ pub struct WebModels {
     next_prompt: AtomicU64,
     /// 明确登录失效的通知（厂商 + 会话 + 发送身份）：前端据此提示重新登录。
     login_needed: Mutex<Vec<LoginNeeded>>,
+    /// 每厂商续期 singleflight（异步锁，持有跨 await，不得在厂商同步锁内取）：
+    /// 并发到期只放一个真正发起续期，其余等待后重查。没有它，两个并发续期会
+    /// 先后拿同一旧 refresh token 打上游——轮换型端点上第二个 401 会被
+    /// ensure_ready 按「明确失效」清掉首个刚发布的新凭据（2026-12-09 kimi
+    /// 一轮对比后全局掉登录的候选根因）。
+    refresh_gates: Mutex<HashMap<WebVendor, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl WebModels {
@@ -499,7 +511,19 @@ impl WebModels {
             captcha_terminated: Mutex::new(std::collections::VecDeque::new()),
             next_prompt: AtomicU64::new(1),
             login_needed: Mutex::new(Vec::new()),
+            refresh_gates: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 取（或建）指定厂商的续期闸门。厂商集合固定且无并发注册竞争，
+    /// get_or_insert_with 足够。
+    fn refresh_gate(&self, vendor: WebVendor) -> Arc<tokio::sync::Mutex<()>> {
+        self.refresh_gates
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(vendor)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// 注入会话存储（目录快照持久化）。
@@ -2073,6 +2097,59 @@ impl WebModels {
         self.ensure_ready_with_cancel(vendor, None).await
     }
 
+    /// 到期前主动续期（2026-12-09，问题 5 修复的 z.ai 半边）：
+    ///
+    /// z.ai 的续期端点 `/api/v1/auths/` 按**请求方 token 自身的过期时间**校验
+    /// ——过期后再续期必然 401，进而被 [`Self::ensure_ready_with_cancel`] 按
+    /// 「明确失效」清凭据，表现成「隔一阵必掉登录」。必须在提前量窗口内、
+    /// token 仍有效时续期（浏览器正是这样维持长期登录的；kimi 同样受益——
+    /// refresh token 的轮换在有效期内持续滚动）。
+    ///
+    /// 在**预览时**调用（票据随新代际签出，派发期不再回跳 egress_changed）；
+    /// 失败静默：窗口内旧 token 仍可用，真正过期由派发前的失败路径兜底。
+    /// 与过期路径共用同一把厂商续期闸门（singleflight）。
+    pub async fn ensure_ready_proactive(&self, vendor: WebVendor) {
+        if !vendor.refreshable() {
+            return;
+        }
+        let Some(credential) = self.credential(vendor) else {
+            return;
+        };
+        let Some(expires_at) = credential.expires_at else {
+            return;
+        };
+        if credential.expired(now_secs()) || expires_at - now_secs() > REFRESH_EARLY_SECS {
+            return;
+        }
+        let gate = self.refresh_gate(vendor);
+        let _permit = gate.lock().await;
+        // 锁内复查：等待期间可能已被并发续期刷新出窗口（或已过期——过期交给
+        // 失败路径，不再抢续）。
+        let Some(credential) = self.credential(vendor) else {
+            return;
+        };
+        let Some(expires_at) = credential.expires_at else {
+            return;
+        };
+        if credential.expired(now_secs()) || expires_at - now_secs() > REFRESH_EARLY_SECS {
+            return;
+        }
+        let generation = self.generation(vendor);
+        let fingerprint = account_fingerprint(vendor, &credential);
+        match self.refresh_for(vendor, generation, &fingerprint, None).await {
+            Ok(new_generation) => {
+                tracing::info!(vendor = vendor.id(), new_generation, "到期前主动续期完成")
+            }
+            // 主动续期失败不清凭据（token 在窗口内大概率仍可用）：记日志，
+            // 下一次发送在窗口内会再试；真正过期由 ensure_ready 失败路径处理。
+            Err(error) => tracing::debug!(
+                vendor = vendor.id(),
+                %error,
+                "到期前主动续期失败，继续使用现有凭据"
+            ),
+        }
+    }
+
     /// 同 [`Self::ensure_ready_async`]，但续期传输观察执行取消令牌（A05）。
     pub async fn ensure_ready_async_with(
         &self,
@@ -2102,38 +2179,66 @@ impl WebModels {
                 if !vendor.refreshable() {
                     return Err(error);
                 }
-                let generation_before = self.generation(vendor);
-                let refreshed = match self.credential_snapshot(vendor) {
-                    Some((credential, generation)) => {
-                        let fingerprint = account_fingerprint(vendor, &credential);
-                        self.refresh_for(vendor, generation, &fingerprint, cancel)
-                            .await
-                            .map(|_| ())
-                    }
-                    None => Err(LlmError::Web {
-                        kind: WebErrorKind::AuthExpired,
-                        message: format!("{} 尚未登录", vendor.label()),
-                    }),
-                };
-                match refreshed {
-                    Ok(_) => Ok(()),
-                    Err(refresh_error) => {
-                        // §21.3：只有**上游明确失效**（AuthExpired/Forbidden）才清除；
-                        // 网络/5xx/CAS 冲突（Unavailable）保留凭据。
-                        // 且必须仍是「刚才被续期的那一代」：期间换号/重登不得误删。
-                        if matches!(
-                            &refresh_error,
-                            LlmError::Web {
-                                kind: WebErrorKind::AuthExpired | WebErrorKind::Forbidden,
-                                ..
-                            }
-                        ) && self.generation(vendor) == generation_before
-                        {
-                            let _ = self
-                                .clear_credential_if(vendor, Some(generation_before))
-                                .await;
+                // vendor 级续期 singleflight（2026-12-09）：并发到期只放一个真正
+                // 发起续期。等待者拿到闸门后先重查——首个并发续期已成功时这里
+                // 直接 Ok，避免重复打上游；首个失败（凭据被清/仍过期）再按原
+                // 流程续期一次或报错。闸门是异步锁，持有跨 await，不得在厂商
+                // 同步锁内获取。
+                let gate = self.refresh_gate(vendor);
+                let _permit = gate.lock().await;
+                match self.ensure_ready(vendor) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        let expired = self
+                            .credential(vendor)
+                            .map(|credential| credential.expired(now_secs()))
+                            .unwrap_or(false);
+                        if !expired {
+                            return Err(error);
                         }
-                        Err(refresh_error)
+                        let generation_before = self.generation(vendor);
+                        let refreshed = match self.credential_snapshot(vendor) {
+                            Some((credential, generation)) => {
+                                let fingerprint = account_fingerprint(vendor, &credential);
+                                self.refresh_for(vendor, generation, &fingerprint, cancel)
+                                    .await
+                                    .map(|_| ())
+                            }
+                            None => Err(LlmError::Web {
+                                kind: WebErrorKind::AuthExpired,
+                                message: format!("{} 尚未登录", vendor.label()),
+                            }),
+                        };
+                        match refreshed {
+                            Ok(_) => Ok(()),
+                            Err(refresh_error) => {
+                                // §21.3：只有**上游明确失效**（AuthExpired/Forbidden）才清除；
+                                // 网络/5xx/CAS 冲突（Unavailable）保留凭据。
+                                // 且必须仍是「刚才被续期的那一代」：期间换号/重登不得误删。
+                                if matches!(
+                                    &refresh_error,
+                                    LlmError::Web {
+                                        kind: WebErrorKind::AuthExpired | WebErrorKind::Forbidden,
+                                        ..
+                                    }
+                                ) && self.generation(vendor) == generation_before
+                                {
+                                    // 诊断（2026-12-09，不含 token 原文）：用户报告
+                                    // 「kimi 一轮对比后全局掉登录」——把清除的原因、
+                                    // 代际与原错误落日志，便于区分轮换丢失/端点 401。
+                                    tracing::warn!(
+                                        vendor = vendor.id(),
+                                        %refresh_error,
+                                        generation_before,
+                                        "续期被上游明确拒绝，清除凭据等待重登"
+                                    );
+                                    let _ = self
+                                        .clear_credential_if(vendor, Some(generation_before))
+                                        .await;
+                                }
+                                Err(refresh_error)
+                            }
+                        }
                     }
                 }
             }

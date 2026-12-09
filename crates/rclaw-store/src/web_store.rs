@@ -1888,6 +1888,28 @@ impl FreeMultiStore {
         })
     }
 
+    /// 单会话收口（2026-12-09）：同 [`Self::recover_interrupted`] 的语义，但
+    /// 范围限定该会话——运行中的 `get`/`send` 按需调用（调用方已确认该会话
+    /// 无活动 run），把无所有者的 queued/running 孤儿尝试标 interrupted。
+    pub fn recover_interrupted_chat(&self, now: i64, chat_id: &str) -> Result<usize> {
+        self.store.db().transaction(|tx| {
+            let attempts = tx.execute(
+                "UPDATE free_multi_attempts SET state = 'interrupted', error_code = 'interrupted', finished_ts = ?1 \
+                 WHERE state IN ('queued', 'running') \
+                   AND round_id IN (SELECT id FROM free_multi_rounds WHERE chat_id = ?2)",
+                params![now, chat_id],
+            )?;
+            tx.execute(
+                "UPDATE free_multi_rounds SET state = 'interrupted' \
+                 WHERE chat_id = ?2 AND state = 'running' \
+                   AND NOT EXISTS (SELECT 1 FROM free_multi_attempts a WHERE a.round_id = free_multi_rounds.id \
+                                   AND a.state IN ('queued', 'running'))",
+                params![now, chat_id],
+            )?;
+            Ok(attempts)
+        })
+    }
+
     pub fn create_preview(&self, preview: &MultiPreview) -> Result<()> {
         self.store.db().transaction(|tx| {
             // 顺手清理该会话 1 小时前的过期票据（TTL 10 分钟；只保留近期几条）。

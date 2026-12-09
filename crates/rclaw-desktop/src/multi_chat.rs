@@ -931,6 +931,60 @@ impl MultiRuns {
             guard.remove(chat_id);
         }
     }
+
+    /// 会话空闲时的「无所有者残留」收口（2026-12-09，发送中卡死修复）：
+    /// attempt 长期 queued/running 但会话已无登记 run（跨进程残留、启动恢复
+    /// 之前的孤儿数据）时，把残留行标 interrupted，详情与发送按钮不再被假
+    /// 在途锁死。只处理**无活动 run**的会话——仍有登记的悬挂任务走取消/删除
+    /// 接管流程，不在这里强清。
+    ///
+    /// 竞态防护（评审 P02-C 方案讨论定案）：登记锁内判定无活动 run 且不在
+    /// 删除态后插入 **run_id=None 占位**，随后**锁外**执行同步 SQLite 修复
+    /// （全局登记锁内不跑 SQLite：busy/磁盘阻塞无耗时上界）；占位期间
+    /// `begin_chat` 被拒，杜绝「修复命中新建轮次」的窗口；cancel/finish 对
+    /// run_id=None 的占位一律 no-op（run_id 校验直接 false）。修复失败也必须
+    /// 移除占位，不得遗留卡槽——失败经返回值传播，由调用方决定是否放行新轮。
+    fn reconcile_stale_in_idle<R>(
+        &self,
+        chat_id: &str,
+        repair: impl FnOnce() -> Result<R, String>,
+    ) -> Option<Result<R, String>> {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.contains_key(chat_id) {
+                return None;
+            }
+            if self
+                .deleting
+                .lock()
+                .map(|set| set.contains(chat_id))
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            guard.insert(
+                chat_id.to_string(),
+                ChatRun {
+                    token: CancellationToken::new(),
+                    attempts: HashMap::new(),
+                    run_id: None,
+                    commit: Arc::new(Mutex::new(())),
+                    live_attempts: HashSet::new(),
+                },
+            );
+        }
+        // 锁外修复；无论成败都释放自己的占位（只移除 run_id=None 的那枚）。
+        let result = repair();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(chat_id)
+            .map(|run| run.run_id.is_none())
+            .unwrap_or(false)
+        {
+            guard.remove(chat_id);
+        }
+        Some(result)
+    }
 }
 
 /// 早退时释放会话运行登记（成功派发后 disarm，由轮次收尾释放）。
@@ -1008,13 +1062,25 @@ fn components(
     Ok((FreeMultiStore::new(session), web, slash))
 }
 
+/// 参与席位的实时登录态展示值（participant_dto 与预览参与者 DTO 同口径，
+/// 2026-12-09）：清言无凭据=游客可发送（与普通会话同权，spawn 派发门已按
+/// 「有凭据但非手机账号才拦」放行），单独返回 "guest"；其余厂商按 login_state；
+/// 模型解析失败仍按 unavailable（模型不可用不因「无凭据」被改成 guest）。
+fn participant_login_state(web: &WebModels, vendor: WebVendor) -> String {
+    if vendor == WebVendor::Glm && web.credential(vendor).is_none() {
+        "guest".to_string()
+    } else {
+        web.login_state(vendor).as_str().to_string()
+    }
+}
+
 fn participant_dto(
     _store: &FreeMultiStore,
     web: &WebModels,
     participant: MultiParticipant,
 ) -> ParticipantDto {
     let login_state = match web.resolve(&participant.model) {
-        Some(model) => web.login_state(model.vendor()).as_str().to_string(),
+        Some(model) => participant_login_state(web, model.vendor()),
         None => "unavailable".to_string(),
     };
     // R4 P1-04：旧记录标签命中配对码时不回显原值（保存入口已拒绝新增）。
@@ -1455,6 +1521,16 @@ pub async fn multi_chat_get(
     id: String,
 ) -> Result<MultiChatDto, String> {
     let (store, web, _) = components(&state)?;
+    // 会话空闲时的残留收口（2026-12-09）：无活动 run 时把 queued/running 孤儿
+    // 尝试标 interrupted，详情与发送按钮不再被假在途锁死（发送中卡死修复）。
+    // 修复失败不影响读取（详情按现状返回，仅记日志）。
+    if let Some(Err(error)) = state.multi_runs.reconcile_stale_in_idle(&id, || {
+        store
+            .recover_interrupted_chat(now(), &id)
+            .map_err(|e| e.to_string())
+    }) {
+        tracing::warn!(%id, %error, "对比残留收口失败（详情按现状返回）");
+    }
     detail(&store, &web, &id)
 }
 
@@ -1706,7 +1782,50 @@ pub async fn multi_chat_preview(
                 .map(|text| text.trim().to_string())
                 .filter(|text| !text.is_empty())
                 .ok_or("消息不能为空")?;
-            let payload = broadcast_payload(&store, &web, &chat_id, &text, None, None)?;
+            // 单席发送（2026-12-09，参与者详情页继续对话）：participant_id 提供
+            // 时只投影该席，票据 target 记录派发范围；非法/不属于本会话的 target
+            // 直接拒绝，不回落为广播（评审 P04 条件风险）。
+            let scope_only: Option<String> = participant_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|pid| !pid.is_empty())
+                .map(str::to_string);
+            if let Some(target) = &scope_only {
+                let listed = store
+                    .participants(&chat_id)
+                    .map_err(|e| e.to_string())?
+                    .iter()
+                    .any(|entry| &entry.id == target);
+                if !listed {
+                    return Err("目标参与者不在该会话中".to_string());
+                }
+            }
+            // 到期前主动续期（2026-12-09，问题 5 的 z.ai 半边）：z.ai 等厂商的
+            // 续期端点按请求方 token 的过期时间校验，过期后再续期必然 401 →
+            // 被按「明确失效」清凭据。预览时先续，票据按新代际签出，派发期不再
+            // 回跳 egress_changed；失败静默（窗口内旧 token 仍可用）。
+            let mut proactive_vendors: HashSet<WebVendor> = HashSet::new();
+            for participant in store.participants(&chat_id).map_err(|e| e.to_string())? {
+                if scope_only
+                    .as_deref()
+                    .is_some_and(|only| only != participant.id)
+                {
+                    continue;
+                }
+                if let Some(model) = web.resolve(&participant.model) {
+                    if proactive_vendors.insert(model.vendor()) {
+                        web.ensure_ready_proactive(model.vendor()).await;
+                    }
+                }
+            }
+            let payload = broadcast_payload(
+                &store,
+                &web,
+                &chat_id,
+                &text,
+                None,
+                scope_only.as_deref(),
+            )?;
             let json = canonical_json(&payload)?;
             store
                 .create_preview(&MultiPreview {
@@ -1714,7 +1833,7 @@ pub async fn multi_chat_preview(
                     chat_id: chat_id.clone(),
                     kind: "send".into(),
                     round_id: None,
-                    target: String::new(),
+                    target: scope_only.unwrap_or_default(),
                     payload: json.clone(),
                     fingerprint: digest(&json),
                     created_ts: created,
@@ -1726,7 +1845,7 @@ pub async fn multi_chat_preview(
                 .iter()
                 .map(|entry| {
                     let login_state = WebVendor::from_id(&entry.vendor)
-                        .map(|vendor| web.login_state(vendor).as_str().to_string())
+                        .map(|vendor| participant_login_state(&web, vendor))
                         .unwrap_or_else(|| "unavailable".to_string());
                     PreviewParticipantDto {
                         participant_id: entry.participant_id.clone(),
@@ -1779,6 +1898,10 @@ pub async fn multi_chat_preview(
                 .filter(|attempt| attempt.participant_id == participant_id)
                 .min_by_key(|attempt| attempt.attempt_no)
                 .ok_or("该参与者不在本轮")?;
+            // 到期前主动续期（2026-12-09，同 send 分支）：重试票据按新代际签出。
+            if let Some(vendor) = WebVendor::from_id(&original.vendor) {
+                web.ensure_ready_proactive(vendor).await;
+            }
             let entry = attempt_entry(&store, &web, &round, original)?;
             let payload = BroadcastPayload {
                 kind: "broadcast".into(),
@@ -1806,7 +1929,7 @@ pub async fn multi_chat_preview(
                 .iter()
                 .map(|entry| {
                     let login_state = WebVendor::from_id(&entry.vendor)
-                        .map(|vendor| web.login_state(vendor).as_str().to_string())
+                        .map(|vendor| participant_login_state(&web, vendor))
                         .unwrap_or_else(|| "unavailable".to_string());
                     PreviewParticipantDto {
                         participant_id: entry.participant_id.clone(),
@@ -2230,13 +2353,35 @@ pub async fn multi_chat_send(
     if preview.round_id.is_some() {
         return Err("预览已授权其他轮次，请重新确认".into());
     }
+    // 派发前的残留收口（2026-12-09，仅限确认无活动所有者的孤儿数据）：上一轮
+    // 的跨进程残留/异常退出不再阻塞新广播。修复失败必须早退，不得在状态未知
+    // 时放行新轮（评审 P02-D）。
+    if let Some(Err(error)) = state.multi_runs.reconcile_stale_in_idle(&chat_id, || {
+        store
+            .recover_interrupted_chat(now(), &chat_id)
+            .map_err(|e| e.to_string())
+    }) {
+        tracing::warn!(%chat_id, %error, "对比残留收口失败，拒绝本次广播");
+        return Err("会话状态修复失败，请稍后重试".to_string());
+    }
     // 先占 run：占槽后名单不会被 add/update/remove 改动，下面的快照才是最终名单（R14-06）。
     let round_id = new_id("mr");
     let Some(chat_token) = state.multi_runs.begin_chat(&chat_id, &round_id) else {
         return Err("该会话已有进行中的广播，请等待或取消".into());
     };
     let guard = RunGuard::new(&state.multi_runs, &chat_id, &round_id);
-    let mut payload = broadcast_payload(&store, &web, &chat_id, &text, None, None)?;
+    // 单席发送的派发范围由票据 target 决定（2026-12-09，与预览同一 only 口径）；
+    // 空 target = 广播。target 失效（席位已移除）时 payload 为空集 → 下方按
+    // 「没有可派发的席位」报错，不回落为广播（评审 P04 条件风险）。
+    let scope_only: Option<String> = (!preview.target.is_empty()).then(|| preview.target.clone());
+    let mut payload = broadcast_payload(
+        &store,
+        &web,
+        &chat_id,
+        &text,
+        None,
+        scope_only.as_deref(),
+    )?;
     // R15-04/R19-14：预览时已剔除的席位进 needs_confirmation（不整批拒绝）。
     // 逐席结果按 **participant_id** 合并（同席多条原因合并、同名席不串），
     // 文案只在最后渲染。
@@ -2879,9 +3024,15 @@ fn spawn_attempt(
         };
         let account = web.account_fingerprint(vendor).unwrap_or_default();
         let generation = web.generation(vendor);
-        // r2-P0-2：清言账号作用域要求手机凭据可用——glm::chat 对旧网页凭据
-        // 实际改走游客 token，账号票面授权不得以游客身份外发。
-        if vendor == WebVendor::Glm && !web.has_app_account(vendor) {
+        // r2-P0-2（修订 2026-12-09）：有凭据但非可用手机账号才拦——glm::chat 对
+        // 旧网页凭据实际改走游客 token，账号票面授权不得以游客身份外发（票面
+        // 谎报）。纯无凭据（游客）放行：票面指纹两侧同为空，不主张账号身份；
+        // 预览后发生的登录/退出会推进凭据代际，由下方 egress_changed 复核拦下，
+        // 身份一致性仍由「指纹 + 代际」共同保证（评审 P01-G 方案讨论定案）。
+        if vendor == WebVendor::Glm
+            && web.credential(vendor).is_some()
+            && !web.has_app_account(vendor)
+        {
             finish_attempt(
                 &store,
                 &app,

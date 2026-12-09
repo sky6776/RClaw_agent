@@ -517,6 +517,18 @@ pub async fn refresh(
     next.fields.insert("token".to_string(), access.to_string());
     next.expires_at = util::jwt_exp(access);
     next.updated_at = now_secs();
+    // 轮换保留（2026-12-09）：响应若下发新 refresh_token（glm::refresh 同型
+    // 处理），必须换掉旧值——一次性轮换端点上丢新值，下一次续期就会 401，
+    // 再被 runtime 按「明确失效」清凭据，表现成隔一阵就全局掉登录。响应未
+    // 带有效新值时一律保留旧值（不得用空值覆盖）。
+    if let Some(rotated) = util::str_at(&value, &["refresh_token"])
+        .or_else(|| util::str_at(&value, &["refreshToken"]))
+        .map(str::trim)
+        .filter(|refresh| !refresh.is_empty())
+    {
+        next.fields
+            .insert("refresh_token".to_string(), rotated.to_string());
+    }
     Ok(next)
 }
 
