@@ -29,8 +29,7 @@ use rclaw_tools::cdp_browser::{CdpBrowser, CookieRecord};
 /// 每次登录**新鲜获取**（不缓存、不跨会话复用，sign 有时效）；总超时 5s；
 /// 任何失败回落 `vendor.login_url()`（旧行为，仅记原因；等待上限由窗口自身
 /// 的 10 分钟超时兜底，不新增无限重试）。仅 Mimo 动态解析，其余厂商维持静态。
-/// 仅 Android 启用（桌面回站处理未实现，维持静态入口，评审 r5 P1-02）。
-#[cfg(target_os = "android")]
+/// Android 与桌面同源启用（桌面回站兜底随本轮补齐——评审 r6 后用户指示）。
 pub async fn resolve_login_start_url(vendor: WebVendor) -> String {
     if vendor != WebVendor::Mimo {
         return vendor.login_url().to_string();
@@ -102,6 +101,21 @@ impl LoginBrowser {
         }
     }
 
+    /// 会话中途的真实主帧导航（回站 reload 用）：与 `navigate_login_page` 的
+    /// 「仅校验」语义区分——WebView2 走 `WebviewWindow::navigate`（tauri 2.11+），
+    /// CDP 走既有导航命令。
+    async fn navigate_reload(&self, url: &str) -> Result<(), String> {
+        match self {
+            Self::Cdp(browser) => {
+                browser
+                    .navigate_login_page(url, "weblogin_reload_once")
+                    .await
+            }
+            #[cfg(not(target_os = "android"))]
+            Self::Webview(webview) => webview.navigate_reload(url),
+        }
+    }
+
     /// 显示窗口（WebView2 建窗时 hidden，销毁监听就绪后调用；CDP 无此概念）。
     fn show(&self) -> Result<(), String> {
         match self {
@@ -167,6 +181,15 @@ pub struct LoginSession {
     pub slot_owner: String,
     /// 会话取消令牌：传给身份校验/续期等传输，取消后不得再发起或继续。
     pub cancel: tokio_util::sync::CancellationToken,
+    /// 回站 reload 兜底状态（2026-12-09 mimo；与 Android WebLoginActivity 同构）：
+    /// 会话内是否见过 passport 域（x xiaomi.com 主帧标记，轮询级采样）。
+    saw_off_origin: Arc<std::sync::atomic::AtomicBool>,
+    /// 回到厂商域后 complete 持续为假的连续轮数（文档代次变化即清零）。
+    silent_vendor_ticks: Arc<std::sync::atomic::AtomicU32>,
+    /// 会话内回站 reload 已用过（一次性去重，防循环）。
+    reloaded_after_login: Arc<std::sync::atomic::AtomicBool>,
+    /// 最近一次提取的每文档稳定 ID（`__rclawDoc`）：换文档即清零连续计数。
+    last_doc_id: Arc<Mutex<String>>,
 }
 
 /// 登录窗口登记表（同厂商同时最多一个）。
@@ -1102,6 +1125,10 @@ impl WebLoginSessions {
             outcome: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             slot_owner,
             cancel: cancel.clone(),
+            saw_off_origin: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            silent_vendor_ticks: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            reloaded_after_login: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            last_doc_id: Arc::new(Mutex::new(String::new())),
         };
         guard.insert(id.clone(), session);
         drop(guard);
@@ -1260,6 +1287,10 @@ impl WebLoginSessions {
             expected_generation,
             session_cancel,
             startup,
+            saw_off_origin,
+            silent_vendor_ticks,
+            reloaded_after_login,
+            last_doc_id,
         ) = {
             let guard = self.lock();
             let Some(session) = guard.get(id) else {
@@ -1277,6 +1308,10 @@ impl WebLoginSessions {
                 session.expected_generation,
                 session.cancel.clone(),
                 startup,
+                session.saw_off_origin.clone(),
+                session.silent_vendor_ticks.clone(),
+                session.reloaded_after_login.clone(),
+                session.last_doc_id.clone(),
             )
         };
         if persisted {
@@ -1291,8 +1326,11 @@ impl WebLoginSessions {
 
         // 只在厂商自己的页面上提取：防止被重定向到中间页/第三方登录页时误采。
         // 提示带当前实际地址（白屏/被劫持页自描述，v2.8.55 白屏排查需要）。
-        let origin = match browser.current_url().await {
-            Ok(url) => match login_origin_for_url(&url, vendor) {
+        // current_url 提升到 match 外：回站 reload 兜底（!complete 分支）还要
+        // 用它判定 API JSON 落点。
+        let current = browser.current_url().await;
+        let origin = match &current {
+            Ok(url) => match login_origin_for_url(url, vendor) {
                 Some(origin) => origin,
                 None => {
                     // 诊断提示只保留协议/主机名，不透出 query/fragment（用户
@@ -1304,17 +1342,31 @@ impl WebLoginSessions {
                             .unwrap_or_else(|| format!("{}（无主机名）", parsed.scheme())),
                         Err(_) => "地址不可用".to_string(),
                     };
+                    // passport 链路标记（2026-12-09 mimo；主帧 host 判定，轮询
+                    // 级采样——快速 SSO 的往返窗口与 Android 一致存在缺口，
+                    // 桌面无主帧回调可挂，接受该窗口）。
+                    if let Some(host) = tauri::Url::parse(&url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                    {
+                        let host = host.to_ascii_lowercase();
+                        if host == "xiaomi.com" || host.ends_with(".xiaomi.com") {
+                            saw_off_origin.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    // 连续回站计数只在厂商域上累计：离站即清零。
+                    silent_vendor_ticks.store(0, std::sync::atomic::Ordering::SeqCst);
                     return Ok(LoginPoll::running(
                         vendor,
                         Some(format!("等待登录页…（当前窗口：{where_at}）")),
                     ));
                 }
             },
-            Err(error) if error == rclaw_tools::cdp_browser::LOGIN_PAGE_UNAVAILABLE => {
+            Err(error) if *error == rclaw_tools::cdp_browser::LOGIN_PAGE_UNAVAILABLE => {
                 self.retire_desktop(id, Some(error.clone())).await;
-                return Err(error);
+                return Err(error.clone());
             }
-            Err(error) => return Ok(LoginPoll::running(vendor, Some(error))),
+            Err(error) => return Ok(LoginPoll::running(vendor, Some(error.clone()))),
         };
         let spec = login::spec(vendor);
         // 先跑提取脚本再看完成标记：Kimi 的授权头只能在真实 `/apiv2` 请求上
@@ -1383,6 +1435,77 @@ impl WebLoginSessions {
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
         if !complete {
+            // 回站 reload 兜底（2026-12-09 mimo，与 Android WebLoginActivity
+            // 同构，评审 r6 后用户指示桌面同修）：passport 链完成后落在厂商域
+            // 的**应用外落点**（API JSON 页/营销落地页），SPA 的 ph/userId 完成
+            // 标记要等登录后的应用页面触发 API 才会种上，外落点永远等不到。
+            // 仅限 Mimo，会话内一次（CAS 去重防循环）；换文档即清零连续计数
+            // （文档代次绑定，对齐 Android 的 pageGeneration 语义）。
+            if vendor == WebVendor::Mimo {
+                let doc_id = script
+                    .get("__rclawDoc")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                // 文档代次判定与计数更新在锁内完成、锁外决策：std MutexGuard
+                // 非 Send，不得跨 .await 持有（tauri command future 必须 Send）。
+                let (_doc_changed, ticks, saw_off) = {
+                    let mut last_doc = last_doc_id
+                        .lock()
+                        .map_err(|_| "登录会话状态损坏".to_string())?;
+                    if *last_doc != doc_id {
+                        *last_doc = doc_id;
+                        silent_vendor_ticks.store(0, std::sync::atomic::Ordering::SeqCst);
+                        (
+                            true,
+                            0u32,
+                            saw_off_origin.load(std::sync::atomic::Ordering::SeqCst),
+                        )
+                    } else {
+                        let ticks =
+                            silent_vendor_ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (
+                            false,
+                            ticks + 1,
+                            saw_off_origin.load(std::sync::atomic::Ordering::SeqCst),
+                        )
+                    }
+                };
+                let api_landing = current
+                    .as_deref()
+                    .ok()
+                    .and_then(|value| {
+                        tauri::Url::parse(value)
+                            .ok()
+                            .map(|parsed| parsed.path().to_string())
+                    })
+                    .map(|path| path == "/studio/open-apis/user/mi/get")
+                    .unwrap_or(false);
+                // 触发点 a：R2 链的明确落点——API JSON 页（user/mi/get），检测到
+                // 即回站（无等待）；触发点 b：落地页兜底（见过 passport + 回站
+                // 连续 5 轮未完成）。会话内一次（CAS 去重）；导航失败回滚标志，
+                // 下一轮重试。
+                if api_landing || (saw_off && ticks >= 5) {
+                    if reloaded_after_login
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                        )
+                        .is_ok()
+                    {
+                        tracing::info!(
+                            vendor = vendor.id(),
+                            "回站 reload：外落点等不到完成标记，导航回厂商起始页"
+                        );
+                        if let Err(error) = browser.navigate_reload(vendor.login_url()).await {
+                            tracing::warn!(vendor = vendor.id(), %error, "回站导航失败（标志回滚，下轮重试）");
+                            reloaded_after_login.store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
             return Ok(LoginPoll::running(vendor, None));
         }
         // 完成为真也先等本次提取的文档完成解析（readyState≠loading）再读

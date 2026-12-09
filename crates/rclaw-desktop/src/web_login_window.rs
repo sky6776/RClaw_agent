@@ -136,6 +136,16 @@ impl WebviewLogin {
         Ok(())
     }
 
+    /// 会话中途的真实主帧导航（回站 reload 用，2026-12-09 mimo）：走
+    /// `WebviewWindow::navigate`（tauri 2.11+ 原生导航，不用 eval 注入的
+    /// location 赋值——评审 ws-r1 P1-01 已确认该通道与厂商导航竞争）。
+    pub fn navigate_reload(&self, url: &str) -> Result<(), String> {
+        let parsed = tauri::Url::parse(url).map_err(|error| format!("回站 URL 无效: {error}"))?;
+        self.window
+            .navigate(parsed)
+            .map_err(|error| format!("回站导航失败: {error}"))
+    }
+
     pub fn current_url(&self) -> Result<String, String> {
         self.window
             .url()
