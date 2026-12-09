@@ -534,9 +534,21 @@ class WebLoginActivity : ComponentActivity() {
                 // 主帧统一取消。
                 if (requestUrl.scheme.equals("https", true)) return false
                 if (!request.isForMainFrame) return true
-                // 非 https 主帧（明文 http / 厂商深链/App 唤起）：取消并留在
-                // 当前页，不再交给系统浏览器。
-                debugWarning("external_blocked", "scheme=${requestUrl.scheme}")
+                // http 明文主帧：小米 passport 的 OAuth callback 注册的就是
+                // 明文回调（2026-12-09 真机日志实锤：验证码提交后 JS 跳
+                // http://mimo.mi.com/sts，被拦截即登录链死亡；该端点 http 侧
+                // 本就 307 自升 https）。升级为 https 后窗内装载——**不发明文
+                // 请求**（NSC 明文拒绝不变），只是把同一 URL 的 scheme 换掉。
+                if (requestUrl.scheme.equals("http", true)) {
+                    val upgraded = requestUrl.buildUpon().scheme("https").toString()
+                    debugWarning("http_upgraded", "host=${requestUrl.host}")
+                    if (target == null) return true
+                    target.loadUrl(upgraded)
+                    return true
+                }
+                // 其余非 https 主帧（厂商深链/App 唤起）：取消并留在当前页，
+                // 不再交给系统浏览器。
+                debugWarning("external_blocked", "scheme=${requestUrl.scheme} host=${requestUrl.host}")
                 // intent:// 带 S.browser_fallback_url 时按浏览器惯例在窗内
                 // 加载回退 https 页（只限登录模式：验证码文档不得被替换，
                 // r1-P1-3）；同一目标只加载一次、会话有上限（r1-P1-4）。
