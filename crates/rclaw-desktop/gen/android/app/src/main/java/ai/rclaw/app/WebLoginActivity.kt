@@ -899,7 +899,11 @@ class WebLoginActivity : ComponentActivity() {
             "deepseek-web" -> "deepseek.com"
             "kimi-web" -> "kimi.com"
             "yuanbao-web" -> "tencent.com"
-            "mimo-web" -> "xiaomimimo.com"
+            // 2026-12-09 站点迁移：登录主域已是 mimo.mi.com（旧域
+            // xiaomimimo.com 只剩 302）。passport 在 account.xiaomi.com
+            // （xiaomi.com），不在白名单上，仅作展示；同 host 已由
+            // initialHost 前置放行，此分支只覆盖 mimo.mi.com 子域。
+            "mimo-web" -> "mimo.mi.com"
             else -> return null
         }
         if (initialHost != domain && !initialHost.endsWith(".$domain")) return null

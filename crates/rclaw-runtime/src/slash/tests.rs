@@ -1027,3 +1027,80 @@ fn set_thinking_rejects_disabled_for_glm_flash() {
     let error = reg.set_thinking("disabled", None, None).unwrap_err();
     assert!(error.contains("不支持"), "{error}");
 }
+
+#[test]
+fn session_model_web_to_paid_accepts_web_expected_identity() {
+    // 回归（2026-12-09 用户实测）：会话在免费网页模型上时切付费模型，付费分支
+    // 曾用 effective_session_config（付费兜底配置）校验 expected，与前端带回的
+    // web 厂商身份（glm-web, glm-web/glm-5.3-flash）必然失配，报「模型已切换」。
+    // 身份校验统一提前到路由分支之前后，web→付费必须放行。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rclaw.toml");
+    std::fs::write(
+        &path,
+        r#"[llm]
+provider = "zhipu"
+
+[[llm.providers]]
+name = "zhipu"
+base_url = "https://open.bigmodel.cn/api/coding/paas/v4"
+model = "glm-5.3"
+api_key = "secret"
+"#,
+    )
+    .unwrap();
+    let provider = Arc::new(SwappableProvider::new(zhipu_fixture()).expect("build swappable"));
+    let factory: ProviderFactory = Arc::new(
+        |name: &str, _text: &str, over: Option<&ProviderProfileOverride<'_>>| match name {
+            "zhipu" => Ok(apply_profile(zhipu_fixture(), over)),
+            other => Err(format!("unknown provider {other}")),
+        },
+    );
+    let session = rclaw_store::SessionStore::open(rclaw_store::Layout::new(dir.path())).unwrap();
+    let web_models = Arc::new(crate::web_models::WebModels::new(Arc::new(
+        rclaw_llm::web::credential::MemoryWebCredentialStore::ephemeral(),
+    )));
+    let reg = SlashRegistry::new(provider.clone(), path.clone(), "zhipu".into())
+        .with_provider_factory(factory.clone())
+        .with_session_store(session.clone())
+        .with_web_models(web_models);
+    let fallback = provider.current_config().unwrap();
+    let initial = reg.session_llm_state("desktop", "chat-w", Some(&fallback));
+
+    // 先选清言（desktop 普通会话游客可聊，无需凭据）。
+    let web = reg
+        .set_session_model_at(
+            "desktop",
+            "chat-w",
+            "glm-web/glm-5.3-flash",
+            None,
+            None,
+            Some(initial.revision),
+            Some(&fallback),
+        )
+        .expect("选 web 模型应成功");
+    assert_eq!(web.model.provider, "glm-web");
+    assert_eq!(web.model.model, "glm-web/glm-5.3-flash");
+
+    // 核心回归：带着 web 身份与当前 revision 切付费，不得再报「模型已切换」。
+    let paid = reg
+        .set_session_model_at(
+            "desktop",
+            "chat-w",
+            "glm-5.4",
+            Some(&web.model.provider),
+            Some(&web.model.model),
+            Some(web.revision),
+            Some(&fallback),
+        )
+        .expect("web→付费切换应成功");
+    assert_eq!(paid.model.provider, "zhipu");
+    assert_eq!(paid.model.model, "glm-5.4");
+
+    // 持久化闭环：重建 registry 冷读，仍是付费选择（kind=paid 覆盖了 kind=web）。
+    let reg2 = SlashRegistry::new(provider, path, "zhipu".into())
+        .with_provider_factory(factory)
+        .with_session_store(session);
+    let reloaded = reg2.session_llm_state("desktop", "chat-w", None);
+    assert_eq!(reloaded.model.model, "glm-5.4");
+}

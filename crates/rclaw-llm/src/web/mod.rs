@@ -83,7 +83,7 @@ pub enum WebVendor {
     Kimi,
     /// 腾讯元宝（yuanbao.tencent.com）
     Yuanbao,
-    /// 小米 MiMo（aistudio.xiaomimimo.com）
+    /// 小米 MiMo（mimo.mi.com/studio；2026-12-09 迁自 aistudio.xiaomimimo.com）
     Mimo,
     /// MiniMax Agent（agent.minimax.io）
     Minimax,
@@ -163,7 +163,8 @@ impl WebVendor {
             WebVendor::DeepSeek => "https://chat.deepseek.com/",
             WebVendor::Kimi => "https://www.kimi.com/",
             WebVendor::Yuanbao => "https://yuanbao.tencent.com/chat",
-            WebVendor::Mimo => "https://aistudio.xiaomimimo.com/",
+            // 2026-12-09 站点迁移：旧域 aistudio.xiaomimimo.com 302 到新域。
+            WebVendor::Mimo => "https://mimo.mi.com/studio/",
             WebVendor::Minimax => "https://agent.minimax.io/",
         }
     }
@@ -176,7 +177,7 @@ impl WebVendor {
             WebVendor::DeepSeek => "https://chat.deepseek.com",
             WebVendor::Kimi => "https://www.kimi.com",
             WebVendor::Yuanbao => "https://yuanbao.tencent.com",
-            WebVendor::Mimo => "https://aistudio.xiaomimimo.com",
+            WebVendor::Mimo => "https://mimo.mi.com",
             WebVendor::Minimax => MINIMAX_GLOBAL_ORIGIN,
         }
     }

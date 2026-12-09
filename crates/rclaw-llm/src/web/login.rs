@@ -324,14 +324,15 @@ pub fn spec(vendor: WebVendor) -> LoginSpec {
   return !!ph && !!uid && uid[1].length > 3;
 })()"#,
             // 2026-12-05 官网登录态实测：真实 cookie 名是 xiaomichatbot_serviceToken
-            // （HttpOnly、Domain=.xiaomimimo.com），旧名 serviceToken 不存在。
+            // （HttpOnly），旧名 serviceToken 不存在。2026-12-09 站点迁到
+            // mimo.mi.com 后 HttpOnly 域随新站（.mi.com/.mimo.mi.com）。
             cookies: &["xiaomichatbot_serviceToken", "userId", "xiaomichatbot_ph"],
             cookies_all: false,
             cookie_urls: &[
-                "https://aistudio.xiaomimimo.com/open-apis/user/mi/get",
-                "https://aistudio.xiaomimimo.com/open-apis/bot/config",
+                "https://mimo.mi.com/studio/open-apis/user/mi/get",
+                "https://mimo.mi.com/studio/open-apis/bot/config",
                 // 实际聊天端点也参与捕获（R19-07）。
-                "https://aistudio.xiaomimimo.com/open-apis/react/chat",
+                "https://mimo.mi.com/studio/open-apis/react/chat",
             ],
         },
         WebVendor::Minimax => LoginSpec {
@@ -385,10 +386,12 @@ const YUANBAO_LOGIN_COOKIE_URLS: &[&str] = &[
     YUANBAO_MODEL_LIST_URLS[0],
 ];
 
-/// MiMo 各用途端点（R20-06）。
-pub const MIMO_IDENTITY_URLS: &[&str] = &["https://aistudio.xiaomimimo.com/open-apis/user/mi/get"];
-pub const MIMO_CONFIG_URLS: &[&str] = &["https://aistudio.xiaomimimo.com/open-apis/bot/config"];
-pub const MIMO_CHAT_URLS: &[&str] = &["https://aistudio.xiaomimimo.com/open-apis/react/chat"];
+/// MiMo 各用途端点（R20-06）。2026-12-09 站点迁到 mimo.mi.com：真 API 在
+/// `/studio/open-apis/*`（旧域 aistudio.xiaomimimo.com 全部 302 过去，跨 host
+/// 重定向会剥 Cookie 头，不能依赖重定向）。
+pub const MIMO_IDENTITY_URLS: &[&str] = &["https://mimo.mi.com/studio/open-apis/user/mi/get"];
+pub const MIMO_CONFIG_URLS: &[&str] = &["https://mimo.mi.com/studio/open-apis/bot/config"];
+pub const MIMO_CHAT_URLS: &[&str] = &["https://mimo.mi.com/studio/open-apis/react/chat"];
 
 /// 多用途厂商（元宝/MiMo）**必须**提供逐端点证据（R22-03）：扁平合并表无法
 /// 证明某个 Cookie 属于哪个端点，生产构造入口直接拒绝。

@@ -1,4 +1,4 @@
-//! 小米 MiMo（aistudio.xiaomimimo.com）适配器。
+//! 小米 MiMo（mimo.mi.com/studio）适配器。
 //!
 //! 协议依据：`work_tmp/webproto/mimo.md`（2026-11-30）。
 //! - 三个 cookie（xiaomichatbot_serviceToken/userId/xiaomichatbot_ph）即凭据，
@@ -7,6 +7,11 @@
 //! - 单一 `query` 字段承载 JSON 载荷；
 //! - SSE：`event: message/finish/error/usage/dialogId`，`[DONE]` 结束；
 //! - 图片：genUploadInfo → PUT → parse → multiMedias。
+//!
+//! 2026-12-09 官网实测：站点已整体迁到 `mimo.mi.com`（原 `aistudio.xiaomimimo.com`
+//! 全部端点 302 到 `mimo.mi.com/studio/open-apis/*`；reqwest 跨 host 重定向会剥
+//! Cookie 头，跟着重定向走凭据必丢）——BASE 直接钉到新域的 `/studio` 前缀，
+//! 五处端点（react/chat、genUploadInfo、parse、bot/config、user/mi/get）路径不变。
 
 use std::time::{Duration, Instant};
 
@@ -24,7 +29,7 @@ use super::super::{
 };
 use super::util;
 
-const BASE: &str = "https://aistudio.xiaomimimo.com";
+const BASE: &str = "https://mimo.mi.com/studio";
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 pub async fn chat(

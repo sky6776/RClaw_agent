@@ -1670,21 +1670,23 @@ impl SlashRegistry {
                 return Err("状态已更新，请刷新后重试".into());
             }
         }
+        // 预期身份校验统一在两条路由之前：web 选择时身份是（厂商 id, canonical），
+        // 付费会话时是（provider 名, 模型名）——否则「web 选择切付费」会拿付费
+        // 兜底配置去比厂商身份，必然失配拒绝（12-09 用户实测：无法选付费模型）。
+        let (current_provider, current_model) = self.session_identity(channel, chat_id, fallback);
+        if let Some(expected) = expected_provider {
+            if !expected.is_empty() && expected != current_provider {
+                return Err("模型已切换，请刷新后重试".into());
+            }
+        }
+        if let Some(expected) = expected_model {
+            if !expected.is_empty() && expected != current_model {
+                return Err("模型已切换，请刷新后重试".into());
+            }
+        }
         // 免费网页模型：与付费 provider 完全独立的路由。
         if let Some(web) = self.web_models.as_ref() {
             if let Some(entry) = web.resolve(model) {
-                let (current_provider, current_model) =
-                    self.session_identity(channel, chat_id, fallback);
-                if let Some(expected) = expected_provider {
-                    if !expected.is_empty() && expected != current_provider {
-                        return Err("模型已切换，请刷新后重试".into());
-                    }
-                }
-                if let Some(expected) = expected_model {
-                    if !expected.is_empty() && expected != current_model {
-                        return Err("模型已切换，请刷新后重试".into());
-                    }
-                }
                 if !Self::web_scope_allowed(channel, chat_id) {
                     return Err("当前会话不允许使用免费网页模型（仅限普通用户会话）".to_string());
                 }
@@ -1718,7 +1720,6 @@ impl SlashRegistry {
         let current = self
             .effective_session_config(channel, chat_id, fallback)
             .ok_or_else(|| "读取当前模型失败".to_string())?;
-        check_expected_identity(&current, expected_provider, expected_model)?;
         let (config, provider) = self.build_session_provider(model, None, Some(&current))?;
         self.persist_session_selection(
             channel,
