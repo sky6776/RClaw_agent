@@ -24,6 +24,8 @@ public final class NativeBridge {
             String session,
             String vendor,
             String url,
+            String origin,
+            String home,
             String completeJs,
             String extractJs,
             String cookies,
@@ -40,6 +42,8 @@ public final class NativeBridge {
             intent.putExtra(WebLoginActivity.EXTRA_SESSION, session);
             intent.putExtra(WebLoginActivity.EXTRA_VENDOR, vendor);
             intent.putExtra(WebLoginActivity.EXTRA_URL, url);
+            intent.putExtra(WebLoginActivity.EXTRA_ORIGIN, origin);
+            intent.putExtra(WebLoginActivity.EXTRA_HOME, home);
             intent.putExtra(WebLoginActivity.EXTRA_COMPLETE, completeJs);
             intent.putExtra(WebLoginActivity.EXTRA_EXTRACT, extractJs);
             intent.putExtra(WebLoginActivity.EXTRA_COOKIES, cookies);

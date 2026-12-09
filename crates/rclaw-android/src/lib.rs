@@ -2547,6 +2547,10 @@ impl Drop for LoginStartGuard<'_> {
 pub fn start_web_login(
     vendor: &str,
     url: &str,
+    // 提取/轮询门的目标 origin 与「回站」目标（2026-12-09 mimo：起始 URL 可以
+    // 是 passport 域，Activity 的 originHost 不能从起始 URL 推导）。
+    origin: &str,
+    home: &str,
     complete_js: &str,
     extract_js: &str,
     cookies: &[&str],
@@ -2580,6 +2584,8 @@ pub fn start_web_login(
     let j_session = env.new_string(&session)?;
     let j_vendor = env.new_string(vendor)?;
     let j_url = env.new_string(url)?;
+    let j_origin = env.new_string(origin)?;
+    let j_home = env.new_string(home)?;
     let j_complete = env.new_string(complete_js)?;
     let j_extract = env.new_string(extract_js)?;
     // 只有 LoginSpec 声明的 cookie 名允许回传（A07）。
@@ -2592,11 +2598,13 @@ pub fn start_web_login(
         .call_static_method(
             class,
             "startWebLogin",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
             &[
                 JValue::Object(&JObject::from(j_session)),
                 JValue::Object(&JObject::from(j_vendor)),
                 JValue::Object(&JObject::from(j_url)),
+                JValue::Object(&JObject::from(j_origin)),
+                JValue::Object(&JObject::from(j_home)),
                 JValue::Object(&JObject::from(j_complete)),
                 JValue::Object(&JObject::from(j_extract)),
                 JValue::Object(&JObject::from(j_cookies)),

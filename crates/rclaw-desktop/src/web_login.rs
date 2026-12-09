@@ -20,6 +20,63 @@ use rclaw_runtime::web_models::CaptchaResolution;
 use rclaw_tools::cdp_browser::HeadlessChromiumTransport;
 use rclaw_tools::cdp_browser::{CdpBrowser, CookieRecord};
 
+/// 登录起始 URL 解析（2026-12-09 mimo）：mimo 登录链改走 **API 401 的
+/// loginUrl**——服务端预算好的 `callback=https://mimo.mi.com/sts?sign=…`
+/// （签名与 scheme/参数绑定），passport 完成后直接落 https 回调；不再依赖
+/// 站点登录按钮链的明文 callback（该链经 http→307/客户端 scheme 升级后，
+/// 真机实测未能建立应用会话：cookieComplete/complete_js 全程为假）。
+///
+/// 每次登录**新鲜获取**（不缓存、不跨会话复用，sign 有时效）；总超时 5s；
+/// 任何失败回落 `vendor.login_url()`（旧行为，仅记原因；等待上限由窗口自身
+/// 的 10 分钟超时兜底，不新增无限重试）。仅 Mimo 动态解析，其余厂商维持静态。
+/// 仅 Android 启用（桌面回站处理未实现，维持静态入口，评审 r5 P1-02）。
+#[cfg(target_os = "android")]
+pub async fn resolve_login_start_url(vendor: WebVendor) -> String {
+    if vendor != WebVendor::Mimo {
+        return vendor.login_url().to_string();
+    }
+    let url = login::MIMO_IDENTITY_URLS[0];
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!(vendor = vendor.id(), %error, "登录起始 URL 解析客户端构建失败，回落静态登录页");
+            return vendor.login_url().to_string();
+        }
+    };
+    let response = match client.get(url).send().await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(vendor = vendor.id(), %error, "登录起始 URL 的 API 401 请求失败，回落静态登录页");
+            return vendor.login_url().to_string();
+        }
+    };
+    let body = match response.json::<serde_json::Value>().await {
+        Ok(body) => body,
+        Err(error) => {
+            tracing::warn!(vendor = vendor.id(), %error, "登录起始 URL 的 API 响应解析失败，回落静态登录页");
+            return vendor.login_url().to_string();
+        }
+    };
+    let login_url = body
+        .get("loginUrl")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if login_url.starts_with("https://account.xiaomi.com/") {
+        login_url
+    } else {
+        tracing::warn!(
+            vendor = vendor.id(),
+            "API 401 未返回有效 loginUrl，回落静态登录页"
+        );
+        vendor.login_url().to_string()
+    }
+}
+
 /// 登录窗口的浏览器实现：桌面首选原生 WebView2（与 Android WebLoginActivity
 /// 同构），WebView2 不可用时回落独立 Chromium+CDP。Android 侧 `LoginSession`
 /// 也带该字段（原生 `:weblogin` 不走它），故枚举跨平台定义、WebView 变体仅在
@@ -879,6 +936,10 @@ impl WebLoginSessions {
         expected_generation: u64,
         login_id: String,
         slot_owner: String,
+        // 登录窗起始 URL（`resolve_login_start_url` 解析；mimo 为 API 401 的
+        // loginUrl，其余厂商为静态 login_url）。与 vendor.login_url() 分开：
+        // 起始页可以是 passport 域，提取/轮询门的目标 origin 另行传给宿主。
+        start_url: &str,
     ) -> Result<String, String> {
         #[cfg(target_os = "android")]
         {
@@ -892,6 +953,11 @@ impl WebLoginSessions {
             let spec = login::spec(vendor);
             let session = rclaw_android::start_web_login(
                 vendor.id(),
+                start_url,
+                // 提取/轮询门的目标 origin 与「回站」目标（vendor.login_url()）：
+                // 起始 URL 可能是 passport 域，Activity 的 originHost 不能再从
+                // 起始 URL 推导（2026-12-09 mimo）。
+                vendor.api_origin(),
                 vendor.login_url(),
                 spec.complete_js,
                 spec.extract_js,
@@ -921,7 +987,15 @@ impl WebLoginSessions {
         }
         #[cfg(not(target_os = "android"))]
         {
-            self.start_desktop(app, home, vendor, expected_generation, login_id, slot_owner)
+            self.start_desktop(
+                app,
+                home,
+                vendor,
+                expected_generation,
+                login_id,
+                slot_owner,
+                start_url,
+            )
         }
     }
 
@@ -936,6 +1010,7 @@ impl WebLoginSessions {
         expected_generation: u64,
         login_id: String,
         slot_owner: String,
+        start_url: &str,
     ) -> Result<String, String> {
         if !cfg!(target_os = "windows") {
             let _ = (app, login_id, slot_owner);
@@ -951,7 +1026,9 @@ impl WebLoginSessions {
             .join("web-login")
             .join(format!("profile-{}", NowStamp::stamp()));
 
-        let url = vendor.login_url().to_string();
+        // 起始 URL 用解析结果（mimo 为 API 401 loginUrl）；提取/观察脚本仍钉在
+        // 厂商 origin（vendor.login_url() 推导）——起始页可能是 passport 域。
+        let url = start_url.to_string();
         // 只在登录页 origin 上安装观察脚本：子帧/中间跳转页不会执行它（R14-05）。
         let login_origin = tauri::Url::parse(vendor.login_url())
             .ok()

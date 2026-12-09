@@ -904,6 +904,15 @@ pub async fn web_login_start(
         return Err("已有进行中的登录/验证窗口，请先完成或取消".to_string());
     }
     let expected_generation = web.generation(vendor);
+    // 起始 URL 在**占槽之后**解析（并发登录已被宿主槽拒绝，不存在旧请求晚到
+    // 后继续开窗；解析总超时 5s，失败回落静态登录页——评审 r4 P1-03）。
+    // 仅 Android 走 API 401 loginUrl 动态入口：桌面回站处理尚未实现，维持
+    // 静态登录页（评审 r5 P1-02 方案 b；桌面 mimo 登录的落地卡点是既有问题，
+    // 不在本轮扩大战线）。
+    #[cfg(target_os = "android")]
+    let start_url = crate::web_login::resolve_login_start_url(vendor).await;
+    #[cfg(not(target_os = "android"))]
+    let start_url = vendor.login_url().to_string();
     match state.web_login.start(
         &app,
         &state.home,
@@ -911,6 +920,7 @@ pub async fn web_login_start(
         expected_generation,
         uuid,
         owner.clone(),
+        &start_url,
     ) {
         Ok(session) => Ok(session),
         Err(error) => {

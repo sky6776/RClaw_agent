@@ -141,6 +141,18 @@ class WebLoginActivity : ComponentActivity() {
         const val EXTRA_SESSION = "session"
         const val EXTRA_VENDOR = "vendor"
         const val EXTRA_URL = "url"
+        /**
+         * 提取/轮询门的目标 origin（Rust 侧 vendor.api_origin()）。
+         *
+         * 2026-12-09 起 mimo 登录起始 URL 是 account.xiaomi.com 的 passport
+         * 链（API 401 loginUrl，https callback 带服务端预算 sign），起始 host
+         * 不再等于厂商域——originHost 必须显式传入，否则回到 mimo.mi.com 后
+         * allowedNavigationOrigin 判 null，提取/轮询永不开动（登录永不完成）。
+         * 空值回落起始 URL host（旧语义，兼容本地旧宿主）。
+         */
+        const val EXTRA_ORIGIN = "origin"
+        /** 登录落回厂商域后的「回站」目标（vendor.login_url()；一次性 reload 用）。 */
+        const val EXTRA_HOME = "home"
         const val EXTRA_COMPLETE = "complete_js"
         const val EXTRA_EXTRACT = "extract_js"
         /** 允许回传的 cookie 名（逗号分隔，来自 Rust 侧 LoginSpec）。 */
@@ -197,6 +209,16 @@ class WebLoginActivity : ComponentActivity() {
     // 陈旧回执清共享布尔曾让看门狗在真校验在飞时误判空闲（r11-P1 演算）。
     private var verifyInFlightEpoch = -1L
     private var lastOffOriginHost = ""
+    /** 会话内是否出现过非厂商域页面（passport 链路标记；回站 reload 兜底的门槛）。 */
+    private var sawOffOrigin = false
+    /** 回站后 complete 持续为假的连续轮数（达到阈值触发一次性 reload）。 */
+    private var silentVendorTicks = 0
+    /** 会话内「回站 reload」是否已用过（一次性，防循环）。 */
+    private var reloadedAfterLogin = false
+    /** 回站 reload 的目标 URL（EXTRA_HOME，vendor.login_url()）。 */
+    private var homeUrl = ""
+    /** 轮询计数（诊断快照节流用）。 */
+    private var pollTick = 0
     /** 主帧深链拦截提示的节流（同一页连发深链不刷屏；null = 尚未提示过，r1-P2）。 */
     private var lastExternalBlockToastMs: Long? = null
     /** 会话内已加载过的 intent 回退目标（r1-P1-4 去重：同一目标只加载一次）。 */
@@ -232,6 +254,7 @@ class WebLoginActivity : ComponentActivity() {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
         cookiesAll = (intent.getStringExtra(EXTRA_COOKIES_ALL) ?: "") == "1"
+        homeUrl = intent.getStringExtra(EXTRA_HOME) ?: ""
         // 领取必须发生在占进程级状态之前（R24-01）：宿主把「已领取（pid）」当作
         // 唯一不能放槽的状态，未领取的会话按取消处理。领取/取消都在与 Rust 侧
         // 相同的跨进程锁目录内串行。
@@ -293,7 +316,16 @@ class WebLoginActivity : ComponentActivity() {
         originHost = if (mode == "captcha") {
             "chat.z.ai"
         } else {
-            Uri.parse(url).host ?: ""
+            // 提取/轮询门以宿主显式传入的厂商 origin 为准（EXTRA_ORIGIN）：
+            // 起始 URL 可能是 passport 域（account.xiaomi.com），起始 host 不再
+            // 等于厂商域；extra 为空回落起始 URL host（旧宿主兼容）。
+            val originExtra = intent.getStringExtra(EXTRA_ORIGIN) ?: ""
+            val explicit = try {
+                URI(originExtra).host
+            } catch (_: Throwable) {
+                null
+            }
+            explicit?.takeIf { it.isNotEmpty() } ?: (Uri.parse(url).host ?: "")
         }
         if (originHost.isEmpty()) {
             finishWith(error = "登录参数缺失")
@@ -450,6 +482,22 @@ class WebLoginActivity : ComponentActivity() {
                 super.onPageStarted(view, url, favicon)
                 // 新文档开始加载：旧代次的提取结果全部作废（A07）。
                 pageGeneration += 1
+                // 回站 reload 兜底计时绑定主帧导航：换页即清零（离开候选落点
+                // 的连续计时失效，评审 r4 P1-01）。
+                silentVendorTicks = 0
+                // passport 链路标记（评审 r5 P2-01）：轮询间隔 ~1.2s，快速 SSO
+                // 可能在两轮之间完成 passport 往返——主帧 host 直接判，不依赖
+                // 轮询采样到外域。
+                val frameHost = try {
+                    URI(url ?: "").host?.lowercase(java.util.Locale.ROOT)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (frameHost != null &&
+                    (frameHost == "xiaomi.com" || frameHost.endsWith(".xiaomi.com"))
+                ) {
+                    sawOffOrigin = true
+                }
                 if (mode == "login" && fallbackShim != null && !finished) {
                     view?.let { injectFallbackShim(it, url) }
                 }
@@ -922,6 +970,80 @@ class WebLoginActivity : ComponentActivity() {
         return if (host == domain || host.endsWith(".$domain")) "https://$host" else null
     }
 
+    /**
+     * 登录卡点诊断快照（2026-12-09，P0）：每 5 轮记一次「当前文档 + cookie 落
+     * 点」的脱敏摘要——只记 scheme/host/path、cookie **名**与目标标记位、
+     * CookieManager 对固定探针 URL 的同名值长度；不记查询参数、票据与 cookie
+     * 值。与厂商 origin 门独立（passport 域上也照记），用于区分「sts 未建立
+     * 会话 / cookie 作用域不匹配 / SPA 未初始化」三类卡点。
+     */
+    private fun snapshotDiagnostics(view: WebView) {
+        // 诊断探针只对 mimo 会话启用（评审 r4 P2-01）：其他厂商读 mimo 的
+        // CookieManager 是噪音，还可能读到残留元数据。
+        if (vendor != "mimo-web") return
+        pollTick += 1
+        if (pollTick % 5 != 0) return
+        val nativeUrl = try {
+            val parsed = URI(view.url ?: "")
+            "${parsed.scheme}://${parsed.host}${parsed.path ?: ""}"
+        } catch (_: Throwable) {
+            "unparsed"
+        }
+        // 文档侧：cookie 名单 + 完成标记的存在/长度（不含值）。回调绑定主帧
+        // 代次——页面已切换的迟到结果丢弃，不与 native URL 跨页归属。
+        val generation = pageGeneration
+        view.evaluateJavascript(
+            """
+            (function () {
+                try {
+                    var names = document.cookie.split('; ').map(function (s) {
+                        return s.split('=')[0];
+                    }).join(',');
+                    var uid = document.cookie.match(/(?:^|; )userId=([^;]*)/);
+                    return JSON.stringify({
+                        url: location.protocol + '//' + location.host + location.pathname,
+                        ready: document.readyState,
+                        names: names,
+                        ph: /(?:^|; )xiaomichatbot_ph=/.test(document.cookie),
+                        uidLen: uid ? uid[1].length : 0
+                    });
+                } catch (e) {
+                    return JSON.stringify({ error: String(e && e.message || e) });
+                }
+            })()
+            """.trimIndent(),
+        ) { raw ->
+            if (!finished && generation == pageGeneration) {
+                debugWarning("poll_diag_doc", "gen=$generation native=$nativeUrl raw=$raw")
+            }
+        }
+        // CookieManager 侧：固定探针 URL 各自会携带的 cookie 名与值长度。
+        val jar = CookieManager.getInstance()
+        val probes = listOf(
+            "https://mimo.mi.com/",
+            "https://mimo.mi.com/sts",
+            "https://mimo.mi.com/studio/",
+            "https://mimo.mi.com/studio/open-apis/user/mi/get",
+            "https://mimo.mi.com/studio/open-apis/bot/config",
+            "https://mimo.mi.com/studio/open-apis/react/chat",
+        )
+        val summary = probes.joinToString(" ") { endpoint ->
+            val header = try {
+                jar.getCookie(endpoint) ?: ""
+            } catch (_: Throwable) {
+                ""
+            }
+            val names = header.split(";").mapNotNull {
+                val kv = it.trim().split("=", limit = 2)
+                if (kv.size != 2 || kv[0].trim().isEmpty()) null
+                else "${kv[0].trim()}:${kv[1].length}"
+            }
+            val path = endpoint.removePrefix("https://mimo.mi.com").ifEmpty { "/" }
+            "$path[${names.joinToString(",")}]"
+        }
+        debugWarning("poll_diag_cm", "gen=$generation native=$nativeUrl $summary")
+    }
+
     private fun poll() {
         if (finished) return
         // 单一调度权（r11-P1）：进入本函数即消费「待排」状态并推进轮次——
@@ -947,12 +1069,18 @@ class WebLoginActivity : ComponentActivity() {
                 lastOffOriginHost = host
                 debugWarning("poll_offorigin", "host=$host")
             }
+            // passport 链路标记（回站 reload 兜底的门槛）：见过非厂商域页面。
+            if (host != "null" && host != "unparsed") sawOffOrigin = true
+            // 连续回站轮数只在厂商域上累计：离站即清零。
+            silentVendorTicks = 0
+            snapshotDiagnostics(view)
             scheduleNextPoll()
             return
         }
         // 回到允许域即复位（r11-P2）：外域 A → 允许域 → 外域 A 的第二次落点
         // 也要能记上，不能因 host 未变被去重吞掉。
         lastOffOriginHost = ""
+        snapshotDiagnostics(view)
         val script = """
             (function (origin) {
                 if (window !== window.top || window.location.origin !== origin) return null;
@@ -996,9 +1124,53 @@ class WebLoginActivity : ComponentActivity() {
                 }
             }
             if (!parsed.optBoolean("complete", false) && !cookieComplete) {
+                // 回站 reload 兜底（2026-12-09 mimo 实测）：passport 链完成后落
+                // 回厂商域的是**应用外的落点**（API JSON 页或营销落地页）——
+                // SPA 的 ph/userId 完成标记要等登录后的应用页面触发 API 才会
+                // 种上，外落点永远等不到。**仅限 mimo**，两个触发点，会话内一
+                // 次（去重防循环）；verify 在飞时不导航；回调已由代次检查绑定
+                // （epoch/generation 不符在本回调开头即作废，旧页计数不外溢）。
+                silentVendorTicks += 1
+                if (vendor == "mimo-web" &&
+                    !reloadedAfterLogin &&
+                    verifyInFlightEpoch == -1L &&
+                    homeUrl.startsWith("https://", ignoreCase = true)
+                ) {
+                    // 触发点 a：R2 链的明确落点——API JSON 页（user/mi/get）。
+                    // 该页不运行 SPA，完成标记等不到，检测到即回站（无 5 轮等待）。
+                    val nativePath = try {
+                        URI(view.url ?: "").path ?: ""
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    if (nativePath == "/studio/open-apis/user/mi/get") {
+                        reloadedAfterLogin = true
+                        // 措辞（评审 r5 P2-02）：JSON 落点不能证明登录成功
+                        //（错误页同形），成功与否以 verify 为准。
+                        android.widget.Toast.makeText(
+                            this@WebLoginActivity,
+                            "正在返回应用…",
+                            android.widget.Toast.LENGTH_SHORT,
+                        ).show()
+                        debugWarning("reload_once", "from=api_landing")
+                        view.loadUrl(homeUrl)
+                        scheduleNextPoll()
+                        return@evaluateJavascript
+                    }
+                    // 触发点 b：营销落地页兜底（站点按钮链/回落起始 URL 时）。
+                    // 见过 passport（sawOffOrigin）且回站连续 5 轮未完成。
+                    if (sawOffOrigin && silentVendorTicks >= 5) {
+                        reloadedAfterLogin = true
+                        debugWarning("reload_once", "from=landing")
+                        view.loadUrl(homeUrl)
+                        scheduleNextPoll()
+                        return@evaluateJavascript
+                    }
+                }
                 scheduleNextPoll()
                 return@evaluateJavascript
             }
+            silentVendorTicks = 0
             // 逐端点读取（A07）：只取各端点实际会携带的 cookie；同名不同值
             // 视为来源歧义，整轮作废（下次轮询重来）。
             var cookies = "{}"
