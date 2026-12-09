@@ -10,6 +10,7 @@ import type {
   ChatsBulkChatRef,
   ChatMeta,
   GroupRoom,
+  MultiChatBrief,
   SyncSessionMark,
   UsageSnapshot,
 } from "../lib/api";
@@ -123,13 +124,19 @@ export interface SidebarProps {
   onOpenBotChat: (name: string) => void;
   onOpenGroupCreate: () => void;
   onOpenMultiChat: () => void;
+  /** 多模型对比会话摘要（侧栏分组行；App 持有并刷新）。 */
+  multiChats: MultiChatBrief[];
+  /** 打开某个已存对比会话（App 设目标并拉起对比页）。 */
+  onOpenMultiChatSession: (id: string) => void;
+  /** 删除某个对比会话（App 弹确认并级联删除）。 */
+  onDeleteMultiChat: (id: string, title: string) => void;
   onManageBots: () => void;
   onOpenActivity: () => void;
   onOpenBrowser?: () => void;
   loadBots: () => Promise<BotEntry[]>;
 }
 
-type GroupKey = "pinned" | "recent" | "bots" | "rooms" | "archived";
+type GroupKey = "pinned" | "recent" | "bots" | "rooms" | "multi" | "archived";
 
 function loadCollapsedGroups(): Record<string, boolean> {
   try {
@@ -184,6 +191,9 @@ export default function Sidebar({
   onOpenBotChat,
   onOpenGroupCreate,
   onOpenMultiChat,
+  multiChats,
+  onOpenMultiChatSession,
+  onDeleteMultiChat,
   onManageBots,
   onOpenActivity,
   onOpenBrowser,
@@ -366,6 +376,11 @@ export default function Sidebar({
   const query = search.trim().toLowerCase();
   const match = (text: string) => !query || text.toLowerCase().includes(query);
   const bySearch = (c: ChatMeta) => match(c.title || c.chat_id) || match(c.chat_id);
+  // 多模型对比行：搜索时按标题/ID 过滤（与普通会话同一 match 口径）。
+  const visibleMulti = multiChats.filter(
+    (item) => match(item.title) || match(item.id),
+  );
+  const showMulti = visibleMulti.length > 0;
 
   const { pinned, recent, botChats, archived } = useMemo(() => {
     // 置顶会话单独成区放在最前（跨「最近 / 智能体」分组，否则置顶的 bot 会话
@@ -602,6 +617,51 @@ export default function Sidebar({
         className="mr-1 shrink-0 rounded px-1.5 py-0.5 text-xs leading-none text-gray-500 transition hover:text-gray-200"
       >
         ⋯
+      </button>
+    </div>
+  );
+
+  /** 多模型对比会话行（镜像 chatRow 的行样式；行尾 × 删除，2026-12-09 问题 6）。 */
+  const multiRow = (item: MultiChatBrief) => (
+    <div key={item.id} className={rowClass(false)}>
+      <span title="多模型对比" className="ml-3 shrink-0 text-gray-500">
+        <svg
+          width={14}
+          height={14}
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.3}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <rect x="1.8" y="3" width="5.4" height="10" rx="1.2" />
+          <rect x="8.8" y="3" width="5.4" height="10" rx="1.2" />
+        </svg>
+      </span>
+      <button
+        onClick={() => onOpenMultiChatSession(item.id)}
+        onFocus={() => setFocusedRow(`multi:${item.id}`)}
+        onBlur={() => setFocusedRow(null)}
+        className="min-w-0 flex-1 px-2 py-1.5 text-left max-md:py-2.5"
+        title={`${item.title || "多模型对比"}（${item.participants} 个模型）`}
+      >
+        <span className="flex min-w-0 items-center gap-1 truncate text-xs max-md:text-[13px]">
+          <ScrollingTitle
+            text={item.title || "多模型对比"}
+            enabled={titleScroll}
+            active={false}
+            engaged={focusedRow === `multi:${item.id}`}
+            className="min-w-0 flex-1"
+          />
+        </span>
+      </button>
+      <button
+        onClick={() => onDeleteMultiChat(item.id, item.title || "多模型对比")}
+        title="删除此对比会话"
+        className="mr-1 shrink-0 rounded px-1 text-[10px] text-gray-500 transition hover:text-red-400"
+      >
+        ×
       </button>
     </div>
   );
@@ -1118,6 +1178,14 @@ export default function Sidebar({
             ) : null}
           </>
         )}
+        {showMulti && (
+          <>
+            {groupHeader("multi", "多模型对比", visibleMulti.length)}
+            {!collapsedGroups.multi || query ? (
+              <div className="space-y-0.5">{visibleMulti.map(multiRow)}</div>
+            ) : null}
+          </>
+        )}
         {showRooms && (
           <>
             {groupHeader("rooms", "群聊", showRooms ? visibleRooms.length : rooms.length)}
@@ -1178,7 +1246,12 @@ export default function Sidebar({
             )}
           </>
         )}
-        {!showPinned && !showRecent && !showBots && !showRooms && !showArchived && (
+        {!showPinned &&
+          !showRecent &&
+          !showBots &&
+          !showMulti &&
+          !showRooms &&
+          !showArchived && (
           <div className="px-2 py-2 text-xs text-gray-600">
             {query ? "没有匹配的会话" : "暂无会话"}
           </div>

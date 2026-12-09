@@ -215,6 +215,7 @@ pub fn run() {
             commands::chat_set_thinking,
             multi_chat::multi_chat_create,
             multi_chat::multi_chat_list,
+            multi_chat::multi_chat_list_brief,
             multi_chat::multi_chat_get,
             multi_chat::multi_chat_delete,
             multi_chat::multi_chat_add_participant,

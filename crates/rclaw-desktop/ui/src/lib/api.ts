@@ -249,6 +249,14 @@ export interface MultiChatDto {
   summaries: MultiSummaryDto[];
 }
 
+/** 多模型对比：侧栏会话摘要（不拉全量 detail，只有标题/时间/席位数量）。 */
+export interface MultiChatBrief {
+  id: string;
+  title: string;
+  updated_ts: number;
+  participants: number;
+}
+
 /** 多模型对比：外发预览中的一个接收方（§26.1）。 */
 export interface MultiSendReceipt {
   chat_id: string;
@@ -1433,6 +1441,9 @@ export const api = {
   multiChatGet: (id: string) => invoke<MultiChatDto>("multi_chat_get", { id }),
 
   multiChatList: () => invoke<MultiChatDto[]>("multi_chat_list"),
+
+  /** 侧栏会话摘要：直接读库，不带每席线程与总结正文。 */
+  multiChatListBrief: () => invoke<MultiChatBrief[]>("multi_chat_list_brief"),
 
   multiChatDelete: (id: string) => invoke<void>("multi_chat_delete", { id }),
 

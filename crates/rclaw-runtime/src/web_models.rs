@@ -2136,7 +2136,10 @@ impl WebModels {
         }
         let generation = self.generation(vendor);
         let fingerprint = account_fingerprint(vendor, &credential);
-        match self.refresh_for(vendor, generation, &fingerprint, None).await {
+        match self
+            .refresh_for(vendor, generation, &fingerprint, None)
+            .await
+        {
             Ok(new_generation) => {
                 tracing::info!(vendor = vendor.id(), new_generation, "到期前主动续期完成")
             }
@@ -2187,7 +2190,7 @@ impl WebModels {
                 let gate = self.refresh_gate(vendor);
                 let _permit = gate.lock().await;
                 match self.ensure_ready(vendor) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => Ok(()),
                     Err(error) => {
                         let expired = self
                             .credential(vendor)

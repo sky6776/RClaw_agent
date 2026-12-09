@@ -1050,6 +1050,15 @@ pub struct MultiChat {
     pub updated_ts: i64,
 }
 
+/// 侧栏会话摘要行（评审 P2-2）：会话元数据 + 席位数，单条聚合 SQL 一次取齐。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiChatBriefRow {
+    pub id: String,
+    pub title: String,
+    pub updated_ts: i64,
+    pub participants: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiParticipant {
     pub id: String,
@@ -1169,6 +1178,31 @@ impl FreeMultiStore {
                     title: row.get(1)?,
                     created_ts: row.get(2)?,
                     updated_ts: row.get(3)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// 侧栏会话摘要行（评审 P2-2）：单条聚合 SQL 返回会话元数据 + 席位数，
+    /// 不做逐会话子查询——并发删除时多次查询可能各自来自不同数据库快照。
+    pub fn list_chat_briefs(&self) -> Result<Vec<MultiChatBriefRow>> {
+        self.store.db().read_snapshot(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT c.id, c.title, c.updated_ts, \
+                        (SELECT COUNT(*) FROM free_multi_participants p WHERE p.chat_id = c.id) \
+                 FROM free_multi_chats c ORDER BY c.updated_ts DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(MultiChatBriefRow {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    updated_ts: row.get(2)?,
+                    participants: row.get(3)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -1442,7 +1476,7 @@ impl FreeMultiStore {
             Ok(conn
                 .query_row(
                     "SELECT id, chat_id, user_text, created_ts, state FROM free_multi_rounds \
-                     WHERE chat_id = ?1 ORDER BY created_ts DESC LIMIT 1",
+                     WHERE chat_id = ?1 ORDER BY created_ts DESC, rowid DESC LIMIT 1",
                     params![chat_id],
                     |row| {
                         Ok(MultiRound {
@@ -1775,7 +1809,7 @@ impl FreeMultiStore {
         self.store.db().read_snapshot(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, chat_id, participant_id, round_id, attempt_id, role, content, status, error_code, ts \
-                 FROM free_multi_messages WHERE chat_id = ?1 ORDER BY ts ASC, id ASC",
+                 FROM free_multi_messages WHERE chat_id = ?1 ORDER BY ts ASC, rowid ASC",
             )?;
             let rows = stmt.query_map(params![chat_id], |row| {
                 Ok(MultiMessage {
@@ -2008,7 +2042,7 @@ impl FreeMultiStore {
         self.store.db().read_snapshot(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, chat_id, round_id, summarizer, template, content, ts FROM free_multi_summaries \
-                 WHERE chat_id = ?1 ORDER BY ts ASC",
+                 WHERE chat_id = ?1 ORDER BY ts ASC, rowid ASC",
             )?;
             let rows = stmt.query_map(params![chat_id], |row| {
                 Ok(MultiSummary {

@@ -1112,34 +1112,42 @@ fn detail(store: &FreeMultiStore, web: &WebModels, id: &str) -> Result<MultiChat
     let mut seen = std::collections::BTreeSet::new();
     for message in store.messages(id).map_err(|e| e.to_string())? {
         if seen.insert(message.round_id.clone()) {
-            if let Ok(Some(round)) = store.get_round(&message.round_id) {
-                let attempts = store
-                    .attempts(&round.id)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .map(|attempt| {
-                        // R12 P2-01：旧 attempt 标签可能含配对码；实时回合 DTO 与
-                        // participant_dto/重试入口同口径清洗，不回显原值。
-                        let label =
-                            sanitize_multi_label(&attempt.label, &attempt.vendor, &attempt.model);
-                        AttemptDto {
-                            id: attempt.id,
-                            participant_id: attempt.participant_id,
-                            attempt_no: attempt.attempt_no,
-                            label,
-                            state: attempt.state,
-                            error_code: attempt.error_code,
-                        }
-                    })
-                    .collect();
-                rounds.push(RoundDto {
-                    id: round.id,
-                    user_text: round.user_text,
-                    created_ts: round.created_ts,
-                    state: round.state,
-                    attempts,
-                });
-            }
+            // 轮次读取错误必须向上返回（codex r5 P2 multi_chat.rs:1115）：
+            // `if let Ok(Some(..))` 会把真实读错误吞成缺行——前端据此判断
+            // 运行状态与总结可用性。只有并发级联删除造成的**缺行**（Ok(None)）
+            // 才允许跳过。
+            let Some(round) = store
+                .get_round(&message.round_id)
+                .map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            let attempts = store
+                .attempts(&round.id)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|attempt| {
+                    // R12 P2-01：旧 attempt 标签可能含配对码；实时回合 DTO 与
+                    // participant_dto/重试入口同口径清洗，不回显原值。
+                    let label =
+                        sanitize_multi_label(&attempt.label, &attempt.vendor, &attempt.model);
+                    AttemptDto {
+                        id: attempt.id,
+                        participant_id: attempt.participant_id,
+                        attempt_no: attempt.attempt_no,
+                        label,
+                        state: attempt.state,
+                        error_code: attempt.error_code,
+                    }
+                })
+                .collect();
+            rounds.push(RoundDto {
+                id: round.id,
+                user_text: round.user_text,
+                created_ts: round.created_ts,
+                state: round.state,
+                attempts,
+            });
         }
     }
     rounds.sort_by_key(|round| round.created_ts);
@@ -1509,10 +1517,50 @@ pub async fn multi_chat_create(
 pub async fn multi_chat_list(state: State<'_, AppState>) -> Result<Vec<MultiChatDto>, String> {
     let (store, web, _) = components(&state)?;
     let chats = store.list_chats().map_err(|e| e.to_string())?;
-    chats
+    // 逐条读详情；「会话不存在」（侧栏删除与本次读取并发的级联删除，
+    // codex r3 P2 / r4 P2 multi_chat.rs:1519）只跳过该条并记日志；**其它**
+    // 读错误（数据库故障等）按失败返回，不伪装成缺行——否则页面会把仍存在
+    // 的会话当成不存在、删除当前会话后误走兜底新建。
+    let mut out = Vec::with_capacity(chats.len());
+    for chat in chats {
+        match detail(&store, &web, &chat.id) {
+            Ok(dto) => out.push(dto),
+            Err(error) if error == "会话不存在" => {
+                tracing::warn!(id = %chat.id, "对比会话已被并发删除，列表跳过");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(out)
+}
+
+/// 侧栏会话摘要 DTO：只有标题/时间/席位数量，不拉全量 detail（避免给
+/// 侧栏列表回执带上每条线程与总结的完整正文）。
+#[derive(Debug, Clone, Serialize)]
+pub struct MultiChatBriefDto {
+    pub id: String,
+    pub title: String,
+    pub updated_ts: i64,
+    pub participants: usize,
+}
+
+#[tauri::command]
+pub async fn multi_chat_list_brief(
+    state: State<'_, AppState>,
+) -> Result<Vec<MultiChatBriefDto>, String> {
+    let (store, _, _) = components(&state)?;
+    // P2-2（codex r1）：聚合查询一次取齐（会话元数据 + 席位数），不做逐会话
+    // 子查询——并发删除时多次查询可能各自来自不同数据库快照。
+    let rows = store.list_chat_briefs().map_err(|e| e.to_string())?;
+    Ok(rows
         .into_iter()
-        .map(|chat| detail(&store, &web, &chat.id))
-        .collect()
+        .map(|row| MultiChatBriefDto {
+            id: row.id,
+            title: row.title,
+            updated_ts: row.updated_ts,
+            participants: row.participants.max(0) as usize,
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -1818,14 +1866,8 @@ pub async fn multi_chat_preview(
                     }
                 }
             }
-            let payload = broadcast_payload(
-                &store,
-                &web,
-                &chat_id,
-                &text,
-                None,
-                scope_only.as_deref(),
-            )?;
+            let payload =
+                broadcast_payload(&store, &web, &chat_id, &text, None, scope_only.as_deref())?;
             let json = canonical_json(&payload)?;
             store
                 .create_preview(&MultiPreview {
@@ -2374,14 +2416,8 @@ pub async fn multi_chat_send(
     // 空 target = 广播。target 失效（席位已移除）时 payload 为空集 → 下方按
     // 「没有可派发的席位」报错，不回落为广播（评审 P04 条件风险）。
     let scope_only: Option<String> = (!preview.target.is_empty()).then(|| preview.target.clone());
-    let mut payload = broadcast_payload(
-        &store,
-        &web,
-        &chat_id,
-        &text,
-        None,
-        scope_only.as_deref(),
-    )?;
+    let mut payload =
+        broadcast_payload(&store, &web, &chat_id, &text, None, scope_only.as_deref())?;
     // R15-04/R19-14：预览时已剔除的席位进 needs_confirmation（不整批拒绝）。
     // 逐席结果按 **participant_id** 合并（同席多条原因合并、同名席不串），
     // 文案只在最后渲染。

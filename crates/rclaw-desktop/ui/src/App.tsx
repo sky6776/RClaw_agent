@@ -22,6 +22,7 @@ import {
   type ConfigImportOutcome,
   type GroupRoom,
   type HistoryMsg,
+  type MultiChatBrief,
   type PermissionRequest,
   type PlanStatus,
   type Status,
@@ -337,6 +338,146 @@ export default function App() {
   useEffect(() => {
     multiOpenRef.current = multiOpen;
   }, [multiOpen]);
+  /** 对比视图打开前选定的目标会话（MultiChatView 挂载时选中，不回落旧会话）。 */
+  const [multiTarget, setMultiTarget] = useState<string | null>(null);
+  const multiTargetRef = useRef<string | null>(null);
+  useEffect(() => {
+    multiTargetRef.current = multiTarget;
+  }, [multiTarget]);
+  /** 导航序号（codex r1 P1-3）：每次「打开指定会话」+1——同一目标重点击/
+   *  被拒后重点击也要重新触发页内切换（桌面侧栏在视图打开时仍可点）。
+   *  ref 是权威值（新建回执的导航判定用），state 只是页面的响应式入参。 */
+  const [multiNav, setMultiNav] = useState(0);
+  const multiNavRef = useRef(0);
+  const bumpMultiNav = useCallback(() => {
+    multiNavRef.current += 1;
+    setMultiNav(multiNavRef.current);
+  }, []);
+  /** 对比视图**实际选中**的会话（页内可切走，multiTarget 只是打开时的目标；
+   *  侧栏删除据此判断是否关视图——codex r1 P1-4）。视图关闭即清空。 */
+  const multiActiveRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!multiOpen) {
+      multiActiveRef.current = null;
+      // 关页也是一次导航（codex r3 P2 App:389）：在途新建回执不得再把视图拉开。
+      multiCreatePendingRef.current = null;
+    }
+  }, [multiOpen]);
+  /** 视图注册的外部删除通知器（codex r2 P2 App:412）：视图未挂载时为 no-op。 */
+  const notifyMultiDeletedRef = useRef<(id: string) => void>(() => undefined);
+  /** 在途新建回执的导航令牌（codex r3 P2 App:389）：普通会话导航/对比页关闭
+   *  都会使它失效——迟到的新建回执不得盖住用户已改选的会话或重新拉开视图。 */
+  const multiCreatePendingRef = useRef<number | null>(null);
+  /** 视图注册的「在当前视图内新建」调用器（codex r4 P2 App:401）：视图打开
+   *  时桌面侧栏的对比按钮走视图自己的新建流程（自带离开守卫）。 */
+  const invokeMultiCreateRef = useRef<() => void>(() => undefined);
+  /** Bot revive 在途闸门（codex r6 P2 App:4566）：在途对比新建回执等它结算
+   *  再判定——revive 成功会撤销令牌，失败则回执按原判据继续。 */
+  const reviveGateRef = useRef<Promise<void> | null>(null);
+  /** 侧栏的对比会话摘要（multi_chat_list_brief；onSessionChanged 等时机刷新）。 */
+  const [multiChats, setMultiChats] = useState<MultiChatBrief[]>([]);
+  const multiBriefSeqRef = useRef(0);
+  /** 防重复点击：创建中再次点击「多模型对比」不再连发 multi_chat_create。 */
+  const multiCreatingRef = useRef(false);
+  const loadMultiChats = useCallback(async () => {
+    const seq = ++multiBriefSeqRef.current;
+    try {
+      const briefs = await api.multiChatListBrief();
+      // 旧请求的回执不覆盖新请求（请求序号防旧列表覆盖）。
+      if (seq === multiBriefSeqRef.current) setMultiChats(briefs);
+    } catch {
+      // 摘要失败不阻塞主流程：侧栏分组留空，用户仍可从对比页顶部「会话」操作。
+    }
+  }, []);
+  /** 侧栏「多模型对比」顶部按钮：先建新会话成功再开视图——失败 toast、
+   *  **不回落打开旧会话**（防重复点击把旧会话当新会话复用）。 */
+  const openNewMultiChat = useCallback(async () => {
+    if (multiCreatingRef.current) return;
+    // 视图已打开（桌面侧栏可见）：走**当前视图**自己的新建流程（自带离开
+    // 守卫，确认后创建并切换）——App 不凭空创建空会话（codex r4 P2 App:401）。
+    if (multiOpenRef.current) {
+      invokeMultiCreateRef.current();
+      return;
+    }
+    multiCreatingRef.current = true;
+    // 点击时登记导航令牌（codex r2 P2 App:374 / r3 P2 App:389）：期间用户
+    // 若打开其它对比会话、切换普通会话或关闭对比页，迟到的新建回执只刷新
+    // 侧栏摘要，不再抢走视图/重新拉开视图。
+    const seqAtStart = multiNavRef.current;
+    multiCreatePendingRef.current = seqAtStart;
+    try {
+      const created = await api.multiChatCreate();
+      // Bot revive 在途：等它结算再判定（codex r6 P2 App:4566）。
+      if (reviveGateRef.current) await reviveGateRef.current;
+      const pendingValid =
+        multiCreatePendingRef.current === seqAtStart &&
+        multiNavRef.current === seqAtStart &&
+        !multiOpenRef.current;
+      multiCreatePendingRef.current = null;
+      if (!pendingValid) {
+        void loadMultiChats();
+        return;
+      }
+      setDrawerOpen(false);
+      setMultiTarget(created.id);
+      bumpMultiNav();
+      setMultiOpen(true);
+      void loadMultiChats();
+    } catch (error) {
+      multiCreatePendingRef.current = null;
+      setErrorToast(String(error));
+    } finally {
+      multiCreatingRef.current = false;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bumpMultiNav, loadMultiChats]);
+  const openMultiChatSession = useCallback(
+    (id: string) => {
+      setDrawerOpen(false);
+      setMultiTarget(id);
+      bumpMultiNav();
+      setMultiOpen(true);
+    },
+    [bumpMultiNav],
+  );
+  const deleteMultiChat = useCallback(
+    async (id: string, title: string) => {
+      if (
+        !window.confirm(
+          `删除对比会话「${title}」？所有参与者的线程与总结将一并删除。`,
+        )
+      ) {
+        return;
+      }
+      try {
+        await api.multiChatDelete(id);
+        // 关视图的判据是**实际选中**的会话（codex r1 P1-4）：multiTarget 只是
+        // 打开时的目标，页内可切走——删旧目标不得打断当前视图与在途轮次。
+        // 用函数式更新读取**待提交**的目标（codex r3 P2 App:427）：本批更新
+        // 里可能已排入新目标 B，effect 镜像仍是旧值——镜像判据会把 B 覆盖成
+        // null，使新视图回退到自动选会话。
+        setMultiTarget((current) => (current === id ? null : current));
+        if (multiOpenRef.current && multiActiveRef.current === id) {
+          setMultiOpen(false);
+        }
+        // 非当前会话的删除也交给视图的墓碑/列表清理（codex r2 P2 App:412）：
+        // 页内「会话」面板不再保留已删行，迟到初始列表也不会把它带回来。
+        notifyMultiDeletedRef.current(id);
+        void loadMultiChats();
+      } catch (error) {
+        setErrorToast(String(error));
+      }
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    },
+    [loadMultiChats],
+  );
+  // 侧栏摘要等 agent 就绪再拉（codex r1 P1-2）：挂载时 agent 往往还没启动，
+  // multi_chat_list_brief 会报「agent 尚未启动」且摘要请求被静默吞掉——
+  // 冷启动后已有对比会话可能一直不显示。就绪翻转即加载（可能已就绪则立即）。
+  useEffect(() => {
+    if (agentState === "ready") void loadMultiChats();
+  }, [agentState, loadMultiChats]);
+
   // 群房间快照（App 单一持有；BotsPanel/Sidebar/＋菜单共用）。
   const [rooms, setRooms] = useState<GroupRoom[]>([]);
   const roomsRef = useRef<GroupRoom[]>([]);
@@ -1545,6 +1686,11 @@ ${event.payload.command}
         setRoomId(null);
         setGroupCreateOpen(false);
         closeDrawer();
+        // 前景导航已确立：撤销在途新建回执（codex r4 P2 App:2719 / r5 P2
+        // App:1687）——重选同一会话/Bot revive 等待窗口不再漏过。
+        // keepForeground 的后台刷新不算导航：撤销会让刚点击的新建只留下
+        // 侧栏空会话、无法打开。
+        multiCreatePendingRef.current = null;
       }
       setActiveId(chatId);
       // 会话边界草稿：把当前会话的草稿暂存，切到目标会话时恢复它自己的草稿。
@@ -2386,6 +2532,9 @@ ${event.payload.command}
         setActivity(null);
         setRoomId(null);
         closeDrawer();
+        // 前景切会话统一撤销在途对比新建回执（codex r7 P2 App:2529）：
+        // 覆盖删除末条后的空白工作会话（直接走 prepareChat）等入口。
+        multiCreatePendingRef.current = null;
       }
       draftByChat.current.set(activeIdRef.current, chatDraftRef.current);
       draftByChat.current.set(id, "");
@@ -2412,6 +2561,9 @@ ${event.payload.command}
         if (localChatInFlight.current) return;
         localChatInFlight.current = true;
       }
+      // 直接改 ID 的新建也是前景导航（codex r6 P2 App:2734）：撤销在途
+      // 对比新建回执，否则迟到回执会盖住刚建的新对话。
+      multiCreatePendingRef.current = null;
       try {
         const id = freshChatId();
         if (localOnly) {
@@ -2586,6 +2738,16 @@ ${event.payload.command}
   chatsRef.current = chats;
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
+
+  // 普通会话导航的令牌撤销改在**接受导航的入口**做（openChat 前景分支 /
+  // newChat 直接建号 / openChatChecked revive 前后）——[activeId] effect 会
+  // 把 forgetChat 的 keepForeground 后台切换也当成导航，误撤刚点击的新建
+  //（codex r6 P2 App:2734）。
+  // 群房间的打开/关闭仍是全屏导航：在途新建回执失效（openRoom 已同步撤销，
+  // 这里兜底房间关闭）。
+  useEffect(() => {
+    multiCreatePendingRef.current = null;
+  }, [roomId]);
 
   // 一个会话在别的设备上被删掉了（合入之后本机库里已经没有它）：把它在内存里的转录、
   // 游标和恢复标记清掉，与本机删除（deleteChat）清的是同一批东西。正开着它的话换到别的
@@ -4410,12 +4572,32 @@ ${event.payload.command}
           // → 走列表入口（离开守卫按当时状态复核）；行仍缺 → 直接打开
           // （本轮 revive 已把未绑定首发门打开）。等待期间用户已切到别的
           // 会话 → 尊重导航，不把用户拉回来。
+          // revive 在途期间**暂缓**应用在途对比新建回执（codex r5 P2
+          // App:4563 / r6 P2 App:4566）：直接撤销会让 revive 失败（用户留在
+          // 原页面）时新建的会话永远打不开。闸门结算后：成功=导航到 Bot，
+          // 撤销令牌；失败且导航未变，回执按原判据继续处理。
+          let resolveReviveGate: () => void = () => undefined;
+          const reviveGate: Promise<void> = new Promise((resolve) => {
+            resolveReviveGate = resolve;
+          });
+          reviveGateRef.current = reviveGate;
           const reopenedFrom = activeIdRef.current;
           api.sessionRevive(id)
             // IPC 异常按【未复活】处理（r51 P2-1）。
             .catch(() => false)
             .then((revived) => {
-              if (activeIdRef.current !== reopenedFrom) return;
+              if (activeIdRef.current !== reopenedFrom) {
+                reviveGateRef.current = null;
+                resolveReviveGate();
+                return;
+              }
+              // 先结闸门：回执恢复后按当时的令牌/导航状态判定。
+              if (revived) {
+                // revive 成功 = 导航到 Bot：撤销在途新建回执。
+                multiCreatePendingRef.current = null;
+              }
+              reviveGateRef.current = null;
+              resolveReviveGate();
               if (!revived) {
                 // 清理占位中（r47 P2-1）：身份尚未恢复——不打开、不把该键
                 // 标成可发送（restoredChats 不加），给用户可见提示。
@@ -4500,6 +4682,9 @@ ${event.payload.command}
         closeDrawer();
         setSettings(null);
         setActivity(null);
+        // 群聊导航已确立（codex r5 P2 App:4652）：重选当前房间不触发
+        // [roomId] effect，这里同步撤销在途新建回执。
+        multiCreatePendingRef.current = null;
         setRoomId(id);
       });
     },
@@ -4665,11 +4850,12 @@ ${event.payload.command}
                 onImportBundle={importBundle}
                 onOpenBotChat={(name) => openChatChecked(`bot-${name}`)}
                 onOpenGroupCreate={() => setGroupCreateOpen(true)}
-                // 窄屏（r4-P1）：抽屉 z 高于对比页，开对比页必须一并关抽屉。
-                onOpenMultiChat={() => {
-                  setDrawerOpen(false);
-                  setMultiOpen(true);
-                }}
+                // 窄屏（r4-P1）：抽屉 z 高于对比页，开对比页必须一并关抽屉
+                //（openNewMultiChat 创建成功后自行关抽屉；失败不打开视图）。
+                onOpenMultiChat={() => void openNewMultiChat()}
+                multiChats={multiChats}
+                onOpenMultiChatSession={openMultiChatSession}
+                onDeleteMultiChat={(id, title) => void deleteMultiChat(id, title)}
                 onManageBots={() => openSettings("bots")}
                 onOpenActivity={() => openActivity("tasks")}
                 onOpenBrowser={() => {
@@ -4739,10 +4925,10 @@ ${event.payload.command}
               onImportBundle={importBundle}
               onOpenBotChat={(name) => openChatChecked(`bot-${name}`)}
               onOpenGroupCreate={() => setGroupCreateOpen(true)}
-                onOpenMultiChat={() => {
-                  setDrawerOpen(false);
-                  setMultiOpen(true);
-                }}
+              onOpenMultiChat={() => void openNewMultiChat()}
+              multiChats={multiChats}
+              onOpenMultiChatSession={openMultiChatSession}
+              onDeleteMultiChat={(id, title) => void deleteMultiChat(id, title)}
               onManageBots={() => openSettings("bots")}
               onOpenActivity={() => openActivity("tasks")}
               loadBots={loadBots}
@@ -4854,6 +5040,20 @@ ${event.payload.command}
                 onError={(msg) => {
                   if (msg) setErrorToast(msg);
                 }}
+                initialChatId={multiTarget}
+                navSeq={multiNav}
+                onSessionChanged={() => void loadMultiChats()}
+                onActiveChatChanged={(chatId) => {
+                  multiActiveRef.current = chatId;
+                }}
+                onRegisterDeletedNotifier={(notify) => {
+                  notifyMultiDeletedRef.current = notify;
+                }}
+                onRegisterCreateInvoker={(invoke) => {
+                  invokeMultiCreateRef.current = invoke;
+                }}
+                onExternalDeleted={(id) => notifyMultiDeletedRef.current(id)}
+                onAfterCreate={closeDrawer}
               />
             )}
             {settings && (

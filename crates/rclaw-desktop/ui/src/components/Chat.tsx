@@ -7,8 +7,6 @@ import React, {
   useRef,
   useState,
 } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { api, type AttachmentInput, type LlmState, type PermissionMode, type PlanStatus, type SendExpectation, type UsageSnapshot } from "../lib/api";
 import type { ToolCallView } from "../lib/toolCalls";
 import { createLongPressGuard, type LongPressGuard } from "../lib/longPress";
@@ -20,6 +18,7 @@ import {
 import { useCompactLayout } from "../lib/compactLayout";
 import { useBackClose } from "../lib/backNav";
 import MediaPreviews, { mentionsPath, parseMediaItems } from "./MediaPreviews";
+import { AssistantMarkdown as SharedAssistantMarkdown, stripMediaMarkers } from "./Markdown";
 import {
   clearAttachmentChanged,
   isAttachmentChangedError,
@@ -203,43 +202,12 @@ export function computeSegmentComplete(
   return segComplete;
 }
 
-/** ReactMarkdown 的 components 配置（模块级常量）。内联字面量会让每次渲染产生
- *  新的组件类型，React 按类型不同直接重挂载子树——表格横向滚动位置丢失、触摸
- *  目标被摘除；稳定身份后与普通组件行为一致。 */
-const MD_COMPONENTS = {
-  a: ({ href, children }: { href?: string; children?: React.ReactNode }) => (
-    <a
-      href={href}
-      target="_blank"
-      rel="noreferrer"
-      className="text-indigo-400 underline decoration-indigo-400/40 underline-offset-2 hover:text-indigo-300"
-      onClick={(e) => {
-        // 只放行 http(s)：file:/mailto:/javascript: 等其它协议交给 WebView 默认
-        // 行为会顶掉 GUI 或有安全面。
-        if (!href || !/^https?:\/\//i.test(href)) {
-          e.preventDefault();
-          return;
-        }
-        e.preventDefault();
-        void api.browserOpenUrl(href).catch(() => undefined);
-      }}
-    >
-      {children}
-    </a>
-  ),
-  // 表格放横向滚动容器里（zcode 同款）：宽表不再把单元格挤成一字一行的竖排，
-  // 超出消息列宽度的部分左右滑动查看。
-  table: ({ children }: { children?: React.ReactNode }) => (
-    <div className="table-scroll">
-      <table className="w-max min-w-full">{children}</table>
-    </div>
-  ),
-};
-
 /** 助手消息正文（memo 边界）：props 全为原始类型。流式思考增量会驱动消息列表
  *  整表重渲，没有这层边界时历史正文的 ReactMarkdown 全量 re-parse 每 chunk 都要
  *  重跑（真机 WebView 83 上可感知，表现为输出期间滑动卡顿）。stripMediaMarkers
- *  也放进边界内：内容不变时连清洗都不再重复执行。 */
+ *  也放进边界内：内容不变时连清洗都不再重复执行。
+ *  渲染管线（GFM 表格/链接放行/媒体标记剥离）与多模型对比总结面板共用
+ *  Markdown.tsx 的 SharedAssistantMarkdown——这里只补会话页的排版与选择态。 */
 const AssistantMarkdown = React.memo(function AssistantMarkdown({
   content,
   selected,
@@ -250,15 +218,12 @@ const AssistantMarkdown = React.memo(function AssistantMarkdown({
   selectable: boolean;
 }) {
   return (
-    <div
-      className={`chat-text md-body w-full text-sm text-gray-200 max-md:text-[15px] max-md:leading-relaxed ${
+    <SharedAssistantMarkdown
+      content={stripMediaMarkers(content)}
+      className={`chat-text text-sm text-gray-200 max-md:text-[15px] max-md:leading-relaxed ${
         selected ? "rounded-md ring-2 ring-indigo-400" : ""
       } ${selectable ? "text-selectable" : ""}`}
-    >
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>
-        {stripMediaMarkers(content)}
-      </ReactMarkdown>
-    </div>
+    />
   );
 });
 
@@ -392,20 +357,6 @@ async function copyText(text: string): Promise<void> {
     ta.remove();
   }
   if (!ok) throw new Error("复制失败（剪贴板不可用）");
-}
-
-/** 剥离运行时媒体回执行（`MEDIA_MARKER=…` / `[:…-media …]` 协议行）：它们由
- *  MediaPreviews 解析成媒体卡片，正文里不再原样展示这行文本。 */
-function stripMediaMarkers(content: string): string {
-  return content
-    .split("\n")
-    .filter(
-      (line) =>
-        !/^\s*(?:MEDIA_MARKER=|RCLAW_VALIDATED_MEDIA_MARKER=|RCLAW_MEDIA_PUBLISH_ATTEMPTED=)/.test(
-          line,
-        ) && !/^\s*\[:[\w-]+-media\s/.test(line),
-    )
-    .join("\n");
 }
 
 /** 消息时间标签格式：当天 HH:mm，跨天 MM-DD HH:mm（本地时区）。 */
