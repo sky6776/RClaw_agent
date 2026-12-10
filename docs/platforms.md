@@ -65,7 +65,7 @@ build-android-apk-d.bat            :: 另一台机器的工具链路径包装示
 - **技能解包**：Gradle 任务 `syncBundledSkills` 把仓库 `skills/` 打入 APK，首次启动按 APK 版本解包到数据目录并保留用户改动。注意：构建时若存在仓库同级 `../conf/skills` 或仓库内 `conf/skills`，其中的 `ark_key.toml`、`*/config.toml`、`*/.env` 等会**覆盖进 APK 内置技能资产**——这是给自己打包预填 Key 用的，分发给他人的包务必确认该目录不含真实凭据。
 - **签名优先级**：`gen\android\app\rclaw-release.keystore`（不进 git）+ 环境变量 `RCLAW_KEYSTORE_PASSWORD` 二者齐备时用 release key；否则存在 `gen\android\app\rclaw-update.keystore` 时用它（口令 / 别名可经 `RCLAW_UPDATE_KEYSTORE_PASSWORD` / `RCLAW_UPDATE_KEY_ALIAS` 覆盖，默认 `android` / `androiddebugkey`）；再否则回退本机 debug keystore。同一套签名配置同时作用于 debug 与 release 构建，全新克隆不配任何 keystore 也能构建安装。
 - **签名一致性（应用内更新）**：Android 只允许「同包名 + 同签名」覆盖安装，否则系统安装器报「软件包与现有软件包存在冲突」，只能卸载重装（本地配置全丢）。CI 未配置 release keystore secrets 时，APK 用仓库 secret `ANDROID_DEBUG_KEYSTORE_BASE64` 恢复出的 debug keystore 签名；本机把**同一份** keystore 复制为 `rclaw-update.keystore` 后，本机 / 多台机器 / CI 出的包可以互相覆盖升级。应用内更新在拉起安装器前还会经 `NativeBridge.verifyUpdateApk` 预检包名、签名与 versionCode（禁止降级），不一致时直接给出可读原因。
-- **版本号**：`crates/rclaw-desktop/tauri.conf.json` 的 `version` 与 `gen/android/app/tauri.properties` 的 `tauri.androidName` 必须一致，CI 发布前会校验。
+- **版本号**：`crates/rclaw-desktop/tauri.conf.json` 的 `version` 与 `gen/android/app/tauri.properties` 的 `tauri.androidName` 必须一致，CI 发布前会校验。CLI 的 `rclaw --version` 与 Termux 包内 `VERSION.txt` 也读同一来源（本地读 `tauri.properties`，发布时由 tag 注入 `RCLAW_APP_VERSION`）。
 - **安装**：`adb install -r <apk>`；vivo 等对 adb 直装不自动放图标的机型，可用 `scripts/adb_install_confirm.py` 走安装器 UI 路径并自动处理确认弹窗（`RCLAW_ADB` 可指定 adb 路径）。`scripts/repack_apk.py` 可修复 APK ZIP 空洞并 zipalign（需 `ANDROID_TOOLCHAIN` 的 build-tools），但固定用本机 debug keystore 重签——release 签名的包重打后会变成 debug 签名。
 
 安卓端界面与原生桥能力见 [图形界面](gui.md#安卓宿主)。
@@ -94,11 +94,15 @@ cp rclaw.toml.example rclaw.toml      # 填入 api_key
 
 | 产物 | 说明 |
 |---|---|
-| `RClaw-android-arm64.apk` | 安卓 arm64 安装包（debug / release 签名自适应） |
-| `RClaw-desktop-win64.exe` | Windows 桌面单文件（免安装，双击运行）；应用内「关于 → 检查更新」指向此处 |
-| `RClaw-termux-aarch64.zip` | Termux 用 aarch64 二进制（`release-termux` profile） |
+| `RClaw-android-arm64-vX.Y.Z.apk` | 安卓 arm64 安装包（debug / release 签名自适应） |
+| `RClaw-desktop-win64-vX.Y.Z.exe` | Windows 桌面单文件（免安装，双击运行）；应用内「关于 → 检查更新」指向此处 |
+| `RClaw-termux-aarch64-vX.Y.Z.zip` | Termux 用 aarch64 二进制（`release-termux` profile；包内 `VERSION.txt`） |
+
+应用内更新自本版起按前缀匹配（`crates/rclaw-desktop/src/commands.rs` 的 `UPDATE_ASSET_PREFIX`：`RClaw-android-arm64` / `RClaw-desktop-win64` + 扩展名）；v2.8.64 及更早版本仍按旧文件名精确匹配，需要手动下载一次。手动 dispatch 的 nightly 产物名为 `RClaw-android-arm64-nightly-<日期>-<sha>.apk` 等。
 
 发布门禁：tag `vX.Y.Z` 必须同时等于 `tauri.conf.json` 的 `version` 与 `tauri.properties` 的 `tauri.androidName`，否则失败并给出修正提示；另有「JNI 桥方法在 R8 后仍存活」校验（`installUpdate` / `verifyUpdateApk` / `runScript` 等被剥离即不发布）。签名 secrets：`RCLAW_KEYSTORE_BASE64`、`RCLAW_KEYSTORE_PASSWORD`，以及更新通道用的 `ANDROID_DEBUG_KEYSTORE_BASE64`。
+
+Release 正文的「本次主要改动」优先读 `release-notes/<tag>.md`（例如 `release-notes/v2.8.64.md`）；没有则从上一个 tag 到本 tag 的提交按 feat / fix / perf 自动分组，并附 compare 链接。
 
 ## 构建脚本与辅助脚本
 
@@ -114,6 +118,7 @@ cp rclaw.toml.example rclaw.toml      # 填入 api_key
 | `scripts/adb_install_confirm.py` | 驱动安装器确认弹窗并以更新时间验收 |
 | `scripts/skill_matrix_test.py` | 真机遍历技能入口做矩阵测试 |
 | `scripts/zcode_tokens.py` | 解密 / 探测 / 写入 ZCode 金融 MCP 令牌（见 [MCP 扩展](mcp.md)） |
+| `scripts/release-notes.sh` | 生成 Release「本次主要改动」：`release-notes/<tag>.md` 优先，否则按 feat / fix / perf 从 git log 分组 |
 
 ## Cargo profile 与 feature
 

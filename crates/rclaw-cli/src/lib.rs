@@ -14,5 +14,5 @@ pub mod config;
 pub mod logging;
 pub mod sync;
 
-/// Crate 版本(关于页「版本信息」用)。
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 产品版本（release 由 CI 按 tag 注入；本地读 tauri.properties；见 `build.rs`）。
+pub const VERSION: &str = env!("RCLAW_APP_VERSION");

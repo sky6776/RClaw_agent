@@ -22,6 +22,12 @@ use rclaw_cli::config::Config;
 use rclaw_cli::logging;
 
 fn main() -> Result<()> {
+    // `--version` / `-V`：只打印产品版本并退出（不建运行时、不读 rclaw.toml）。
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!("rclaw {}", rclaw_cli::VERSION);
+        return Ok(());
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

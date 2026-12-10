@@ -1,9 +1,12 @@
 # =============================================================================
 # 仅打 tag 推送（v* 版本 tag）时构建三种产物并发布到 GitHub Release；
 # 普通推送 main 不再触发（需要产物时打版本 tag，或手动 workflow_dispatch）。
-#   1. RClaw-android-arm64.apk        安卓 arm64 安装包（debug/release 签名自适应）
-#   2. RClaw-desktop-portable-win64.zip  Windows 桌面免安装版（解压即用）
-#   3. RClaw-termux-aarch64.zip       Termux 用的 aarch64 二进制（release-termux profile）
+#   1. RClaw-android-arm64-vX.Y.Z.apk 安卓 arm64 安装包（debug/release 签名自适应）
+#   2. RClaw-desktop-win64-vX.Y.Z.exe Windows 桌面单文件（免安装，双击运行）
+#   3. RClaw-termux-aarch64-vX.Y.Z.zip Termux 用的 aarch64 二进制（release-termux profile）
+# release job 只做 mv 重命名（版本号放基础名后面，不加副本）；应用内更新自本版起按
+# RClaw-android-arm64 / RClaw-desktop-win64 前缀匹配，≤v2.8.64 的旧客户端需手动下载一次。
+# Release 正文：release-notes/<tag>.md 优先，否则从 git log 自动生成「本次主要改动」。
 #
 # 步骤完全对齐本机构建脚本（build-android-apk.bat / build-windows.cmd）：
 #   - 前端 ui/dist 必须先于 cargo 构建（tauri 编译期内嵌前端资源）；
@@ -45,8 +48,30 @@ jobs:
   version-check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      asset_version: ${{ steps.version.outputs.asset_version }}
     steps:
       - uses: actions/checkout@v4
+
+      # tag 构建：版本来自 tag（v2.8.64 → 2.8.64）；手动 dispatch 是 rolling nightly。
+      - name: Resolve release version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"
+            VERSION="${GITHUB_REF_NAME#v}"
+            ASSET_VERSION="$TAG"
+          else
+            TAG="nightly"
+            VERSION="nightly-$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
+            ASSET_VERSION="$VERSION"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "asset_version=$ASSET_VERSION" >> "$GITHUB_OUTPUT"
+          echo "release tag=$TAG version=$VERSION asset_version=$ASSET_VERSION"
 
       - name: Tag must match app versions (tauri.conf.json + tauri.properties)
         if: startsWith(github.ref, 'refs/tags/')
@@ -65,7 +90,7 @@ jobs:
           echo "版本一致：${GITHUB_REF_NAME} == tauri.conf.json ${APP_VERSION} == tauri.properties ${ANDROID_VERSION}"
 
   # ---------------------------------------------------------------------------
-  # 桌面免安装版（Windows）：前端 → cargo release → exe 打 zip
+  # 桌面免安装版（Windows）：前端 → cargo release → 单文件 exe
   # ---------------------------------------------------------------------------
   desktop:
     needs: [version-check]
@@ -160,13 +185,19 @@ jobs:
           echo "BINDGEN_EXTRA_CLANG_ARGS=--sysroot=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot" >> "$GITHUB_ENV"
 
       - name: Build rclaw (release-termux profile)
+        env:
+          # rclaw-cli/build.rs 用它注入 --version；正式版与 tag 一致，nightly 为滚动版本。
+          RCLAW_APP_VERSION: ${{ needs.version-check.outputs.version }}
         run: cargo ndk -t arm64-v8a build --profile release-termux -p rclaw-cli
 
       - name: Package termux zip
+        env:
+          RCLAW_VERSION: ${{ needs.version-check.outputs.version }}
         run: |
           mkdir -p dist/pkg
           cp target/aarch64-linux-android/release-termux/rclaw dist/pkg/
           cp rclaw.toml.example dist/pkg/
+          printf '%s\n' "$RCLAW_VERSION" > dist/pkg/VERSION.txt
           cat > dist/pkg/README.txt <<'EOF'
           RClaw Termux 版（aarch64）
 
@@ -391,40 +422,85 @@ jobs:
   # nightly（删除重建，保持旧行为兜底）。
   # ---------------------------------------------------------------------------
   release:
-    needs: [desktop, termux, apk]
+    needs: [version-check, desktop, termux, apk]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      # 「本次主要改动」要读完整 tag 历史与 release-notes/<tag>.md。
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Publish release
+      # 只重命名，不复制副本；应用内更新按前缀匹配（commands.rs）。
+      - name: Version asset names
         env:
-          GH_TOKEN: ${{ github.token }}
+          ASSET_VERSION: ${{ needs.version-check.outputs.asset_version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          mv RClaw-android-arm64.apk "RClaw-android-arm64-${ASSET_VERSION}.apk"
+          mv RClaw-desktop-win64.exe "RClaw-desktop-win64-${ASSET_VERSION}.exe"
+          mv RClaw-termux-aarch64.zip "RClaw-termux-aarch64-${ASSET_VERSION}.zip"
+
+      - name: Resolve previous tag
+        id: prev
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            PREV="$(git describe --tags --abbrev=0 "${GITHUB_SHA}^" 2>/dev/null || true)"
+          else
+            PREV="$(git describe --tags --abbrev=0 "$GITHUB_SHA" 2>/dev/null || true)"
+          fi
+          echo "tag=$PREV" >> "$GITHUB_OUTPUT"
+          echo "previous tag=${PREV:-（无）}"
+
+      - name: Compose release notes
+        env:
+          TAG: ${{ needs.version-check.outputs.tag }}
+          ASSET_VERSION: ${{ needs.version-check.outputs.asset_version }}
+          PREV_TAG: ${{ steps.prev.outputs.tag }}
+          SHA: ${{ github.sha }}
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
           STAMP="$(date -u +%Y-%m-%d)"
-          # tag 推送（refs/tags/v*）用 tag 名发布；手动触发（分支 ref）回退 nightly。
-          case "$GITHUB_REF" in
-            refs/tags/*) TAG="$GITHUB_REF_NAME"; TITLE="RClaw $TAG ($SHORT_SHA)" ;;
-            *)            TAG="nightly";        TITLE="RClaw Nightly $STAMP $SHORT_SHA" ;;
-          esac
-          cat > notes.md <<EOF
-          构建于 \`$SHORT_SHA\`（$STAMP UTC，${TAG}）。
+          bash scripts/release-notes.sh > changes.md
+          {
+            echo "构建于 \`$SHORT_SHA\`（$STAMP UTC，$TAG）。"
+            echo
+            cat changes.md
+            echo
+            echo "| 产物 | 说明 |"
+            echo "|---|---|"
+            echo "| \`RClaw-android-arm64-$ASSET_VERSION.apk\` | 安卓 arm64 安装包（Chaquopy Python + whisper 内置） |"
+            echo "| \`RClaw-desktop-win64-$ASSET_VERSION.exe\` | Windows 桌面单文件（免安装，双击运行；应用内可自动更新） |"
+            echo "| \`RClaw-termux-aarch64-$ASSET_VERSION.zip\` | Termux aarch64 二进制（release-termux profile 构建；含 VERSION.txt） |"
+            echo
+            echo "产物文件名带版本号；v2.8.64 及更早版本的应用内更新按旧文件名精确匹配，"
+            echo "如提示未找到资产，请手动下载一次；之后的新版本可继续用应用内更新。"
+            echo
+            echo "APK 签名：仓库配置了 \`RCLAW_KEYSTORE_BASE64\` + \`RCLAW_KEYSTORE_PASSWORD\`"
+            echo "secrets 时为 release 签名；未配置时为 debug 签名（可直接安装，升级安装需同签名）。"
+          } > notes.md
+          head -40 notes.md
 
-          | 产物 | 说明 |
-          |---|---|
-          | \`RClaw-android-arm64.apk\` | 安卓 arm64 安装包（Chaquopy Python + whisper 内置） |
-          | \`RClaw-desktop-win64.exe\` | Windows 桌面单文件（免安装，双击运行；应用内可自动更新） |
-          | \`RClaw-termux-aarch64.zip\` | Termux aarch64 二进制（release-termux profile 构建） |
-
-          APK 签名：仓库配置了 \`RCLAW_KEYSTORE_BASE64\` + \`RCLAW_KEYSTORE_PASSWORD\`
-          secrets 时为 release 签名；未配置时为 debug 签名（可直接安装，升级安装需同签名）。
-          EOF
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version-check.outputs.tag }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          STAMP="$(date -u +%Y-%m-%d)"
+          if [ "$TAG" = "nightly" ]; then
+            TITLE="RClaw Nightly $STAMP $SHORT_SHA"
+          else
+            TITLE="RClaw $TAG ($SHORT_SHA)"
+          fi
           # rolling nightly 删除重建；正式 tag 重跑只删 release 本体——版本 tag 指向的
           # 提交必须原样保留（--cleanup-tag 会把 tag 一并删掉，gh release create 随后
           # 在默认分支 HEAD 上重建它，tag / 源码包从此对不上产物）。

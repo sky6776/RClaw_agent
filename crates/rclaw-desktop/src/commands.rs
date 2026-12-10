@@ -145,12 +145,20 @@ pub async fn update_check(app: AppHandle) -> Result<UpdateInfo, String> {
     })
 }
 
-/// 应用内更新对应的发布资产名（release.yml 的产物名）：安卓装 APK，
-/// Windows 换单文件 exe。
+/// 应用内更新对应的发布资产基础名（release.yml 在基础名后追加版本号）：
+/// 安卓装 APK，Windows 换单文件 exe。按前缀匹配以兼容旧版不带版本号的文件名。
 #[cfg(all(target_os = "android", feature = "apk-host"))]
-const UPDATE_ASSET_NAME: &str = "RClaw-android-arm64.apk";
+const UPDATE_ASSET_PREFIX: &str = "RClaw-android-arm64";
+#[cfg(all(target_os = "android", feature = "apk-host"))]
+const UPDATE_ASSET_EXTENSION: &str = ".apk";
+#[cfg(all(target_os = "android", feature = "apk-host"))]
+const UPDATE_ASSET_DEST: &str = "RClaw-update.apk";
 #[cfg(not(all(target_os = "android", feature = "apk-host")))]
-const UPDATE_ASSET_NAME: &str = "RClaw-desktop-win64.exe";
+const UPDATE_ASSET_PREFIX: &str = "RClaw-desktop-win64";
+#[cfg(not(all(target_os = "android", feature = "apk-host")))]
+const UPDATE_ASSET_EXTENSION: &str = ".exe";
+#[cfg(not(all(target_os = "android", feature = "apk-host")))]
+const UPDATE_ASSET_DEST: &str = "RClaw-update.exe";
 
 /// 下载平台对应的最新版资产并触发安装。安卓把 APK 落到 FileProvider 暴露的
 /// files/update/ 下再拉起系统安装器（系统弹窗确认，REQUEST_INSTALL_PACKAGES）；
@@ -198,10 +206,12 @@ pub async fn update_download_install(app: AppHandle) -> Result<(), String> {
     let found = release
         .assets
         .iter()
-        .find(|a| a.name == UPDATE_ASSET_NAME)
+        .find(|a| {
+            a.name.starts_with(UPDATE_ASSET_PREFIX) && a.name.ends_with(UPDATE_ASSET_EXTENSION)
+        })
         .ok_or_else(|| {
             format!(
-                "最新版 v{latest} 未发布 {UPDATE_ASSET_NAME}（旧版打包格式），请前往发布页手动下载"
+                "最新版 v{latest} 未发布 {UPDATE_ASSET_PREFIX}*{UPDATE_ASSET_EXTENSION} 资产（旧版打包格式？），请前往发布页手动下载"
             )
         })?;
     let asset_url = found.browser_download_url.clone();
@@ -224,7 +234,7 @@ pub async fn update_download_install(app: AppHandle) -> Result<(), String> {
                 }
             }
         }
-        dir.join(UPDATE_ASSET_NAME)
+        dir.join(UPDATE_ASSET_DEST)
     };
     #[cfg(not(all(target_os = "android", feature = "apk-host")))]
     let dest = {
@@ -235,7 +245,7 @@ pub async fn update_download_install(app: AppHandle) -> Result<(), String> {
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(|e| format!("创建更新目录失败: {e}"))?;
-        dir.join(UPDATE_ASSET_NAME)
+        dir.join(UPDATE_ASSET_DEST)
     };
 
     download_update_asset(&app, &client, &asset_url, asset_size, &dest).await?;
