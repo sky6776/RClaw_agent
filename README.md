@@ -14,8 +14,11 @@
 
 - **多平台一体**：同一套核心以四种形态交付——全平台 CLI 二进制 `rclaw`、Windows 桌面 GUI（Tauri）、Android 原生 APK（arm64-v8a，内置 Python 运行时 / 语音识别 / 知识库）、Termux 手机直跑 CLI。桌面与安卓共用同一个 React 前端，GitHub Release 自动产出三种安装包。→ [平台与构建](docs/platforms.md)
 - **多通道并发**：控制台、桌面 / 安卓虚拟通道、QQ（NapCat OneBot 11）、微信 iLink Bot、个人微信（wxbot）可同时在线；每个通道 / 聊天独立会话、独立并发控制，各自声明「能否收发媒体 / 有无工作状态 / 是否许可中间输出 / 是否接收逐片思考流」四项能力。→ [外部通道](docs/channels.md)
-- **模型接入**：OpenAI 兼容协议即可接入任意服务（示例默认智谱 GLM，也可 DeepSeek 等）；SSE 流式解析、思考字段适配、工具调用严格校验、指数退避重试；会话页底部「🧠 模型」选择器热切换模型与思考强度并写回配置；bot、子代理、后台评审可各自固定不同 provider。→ [模型接入与配置](docs/llm.md)
-- **图形界面**：对话 / 会话 / 智能体 / 工具 / 技能 / 工作区 / Agent / 任务概览 / 自进化 / 定时任务 / 配置 / 关于 十余个面板；消息分叉、排队插话、计划步骤卡片、工具调用明细与 diff、媒体画廊与照片编辑、`rclaw.toml` 可视化编辑与校验、应用内更新；安卓端另有前台服务保活、拍照 / 录音 / whisper 转写、内置浏览器。→ [图形界面](docs/gui.md)
+- **多端同步**：电脑与手机之间同步会话（含工具调用与附件；bot / 群聊内部会话除外）、记忆与每日笔记、人格、用户 / 自建技能、bot、定时任务定义；每台设备保留完整本地库、离线照常可用，变更以只追加、**端到端加密**的操作日志写入你自己的 WebDAV、S3 兼容对象存储或本机文件夹，存储侧不运行 RClaw、看不到内容明文；配对码 / 二维码一次配对后自动增量同步，离线续写同一会话自动分叉，删除走回收站。→ [部署与使用](docs/multi-device-sync-deploy.md)
+- **模型接入**：OpenAI 兼容协议即可接入任意服务（示例默认智谱 GLM，也可 DeepSeek 等）；SSE 流式解析、思考字段适配、工具调用严格校验、指数退避重试；会话页底部「🧠 模型」选择器热切换模型与思考强度（按会话持久化，不改 `rclaw.toml`）；bot、子代理、后台评审可各自固定不同 provider。→ [模型接入与配置](docs/llm.md)
+- **免费网页模型**（桌面 / 安卓）：不用 API Key，直接复用厂商网页 / App 的登录态——智谱清言、腾讯元宝、Z.ai、Kimi、DeepSeek、小米 MiMo、MiniMax Agent 七家；登录窗口内嵌在桌面 / 安卓客户端，登录一次后运行时直连、不依赖浏览器，凭据用系统保护存储（Windows DPAPI / Android Keystore）只保存在本机。纯文本模式（不发送工具与技能，`/workflow` 命令也不可用），按模型支持思考档位、联网搜索与当前消息图片，模型目录随账号动态拉取；把会话历史发给免费产品前会先展示外发预览并确认，免费产品可能留存请求内容，请不要发送敏感信息。
+- **多模型对比**：侧栏「多模型对比…」新建对比会话，同一个问题**同时广播**给多个免费网页模型（七家厂商可混合），每个模型一条独立线程，可单独重试、追问与调整档位 / 搜索；全部结束后可选一个付费模型或免费模型，按 4 种模板（标准 / 精简 / 详尽 / 对比表）生成综合总结。发送、重试与总结都会先展示外发预览再确认。
+- **图形界面**：对话 / 会话 / 智能体 / 工具 / 技能 / 工作区 / Agent / 任务概览 / 自进化 / 定时任务 / 配置（含多端同步）/ 关于 十余个面板；多模型对比页与免费网页模型登录窗口、消息分叉、排队插话、计划步骤卡片、工具调用明细与 diff、媒体画廊与照片编辑、会话置顶 / 重命名 / 批量清空与归档、`rclaw.toml` 可视化编辑与校验、应用内更新；安卓端另有前台服务保活、拍照 / 录音 / whisper 转写、内置浏览器。→ [图形界面](docs/gui.md)
 
 ### Agent 内核
 
@@ -25,10 +28,10 @@
 
 ### 能力扩展
 
-- **技能系统**：`SKILL.md` 渐进披露、读取即激活；`skill.toml` 声明式 Manifest 编译成结构化动态工具 `skill__<skill>__<entrypoint>`（14 种参数类型、约束、固定子命令，参数以 argv 直达进程、不经 shell），从源头消除路径幻觉、命令注入与 Key 泄漏。→ [技能系统](docs/skills.md)
+- **技能系统**：`SKILL.md` 渐进披露、读取即激活；`skill.toml` 声明式 Manifest 编译成结构化动态工具 `skill__<skill>__<entrypoint>`（14 种参数类型、约束、固定子命令，参数以 argv 直达进程、不经 shell），减少 shell 拼接带来的注入面，并用 Manifest 约束降低错误调用风险（仍受技能实现、权限与脱敏范围约束）。→ [技能系统](docs/skills.md)
 - **内置技能目录**：仓库自带 40 个顶层技能——智谱 GLM 官方族（OCR / 多模态 / 文生图等 16 个）、图像视频生成 7 个、投研金融 7 个（含 4 个多子技能包）、办公文档 4 个（docx / pdf / pptx / xlsx）、电商与社媒抓取 4 个、工具类 2 个。→ [内置技能目录](docs/skills-catalog.md)
 - **记忆与自进化**：`MEMORY.md` / `USER.md` / 每日笔记三层记忆（预算制、写入脱敏与提示注入防护）、`SOUL.md` 人格库（四份内置人格——微信真人口吻 / 苏轼 / 东北老铁 / 李逵——配置页可切换、可从本机或手机存储批量导入；覆盖前确认并自动备份为 `SOUL.md.bak.<时间戳>`，`[agent] soul_enabled` 可整体停用）、turn 结束后的后台 review（token 预算 + 辅助模型）、技能结果记账、进化信号、`EXPERIENCE.md` 热经验层、curator 策展器的 Active → Stale → Archived 生命周期、sha256 台账逐变更回滚。→ [记忆与自进化](docs/self-evolution.md)
-- **多智能体协作**：`Agent` 子代理委派（拆分理由门控、前台 / 后台、结构化交接）、团队共享任务表与成员邮箱、子代理实时进度面板（状态 / 阶段 / 时长 / token，详情含完整活动记录并可对话）、`PlanRun` 依赖序多步计划（并行波次、对抗验证环、暂停 / 续跑、`escalate` 提问）、确定性 QuickJS **动态工作流**（`.ask<T>()` 类型编译、journal 零调用重放、amend 热修）、持久身份 **bot** 与 2–6 bot 群聊房间、`message_agent` 不可伪造交接链。→ [多智能体协作](docs/multi-agent.md)
+- **多智能体协作**：`Agent` 子代理委派（拆分理由门控、前台 / 后台、结构化交接）、团队共享任务表与成员邮箱、子代理实时进度面板（状态 / 阶段 / 时长 / token，详情含完整活动记录并可对话）、`PlanRun` 依赖序多步计划（并行波次、对抗验证环、暂停 / 续跑、`escalate` 提问）、确定性 QuickJS **动态工作流**（`.ask<T>()` 类型编译、journal 零调用重放、amend 热修）、持久身份 **bot** 与 2–6 bot 群聊房间（成员也可加入免费网页模型）、`message_agent` 不可伪造交接链。→ [多智能体协作](docs/multi-agent.md)
 - **定时任务与心跳**：`after / at / clock / every` 与日 / 周 / 月 / 年 / 农历日历规则，一次性或重复；到期任务走完整 ReAct turn 并投递到指定通道；`HEARTBEAT.md` 周期自检。→ [定时任务](docs/cron.md)
 - **gbrain 知识库**（Android APK 进程内集成）：SQLite + sqlite-vec + FTS5 的混合检索、文档解析与 GLM-OCR 管线、RAPTOR 递归摘要树、制品路由与审核队列，18 个工具。→ [gbrain 知识库](docs/gbrain.md)
 - **MCP 扩展**：`[mcp]` 段配置任意 stdio / streamable-http MCP server，工具以 `<server>__<tool>` 与内置工具同面调用；内置 ZCode 金融 MCP（同花顺 / Wind 数据轨）示例与令牌提取脚本。→ [MCP 扩展](docs/mcp.md)
@@ -38,18 +41,64 @@
 - **斜杠命令**：`/search` `/skills` `/tools` `/context` `/compact` `/rewind` `/fork` `/goal` `/export` `/log` `/clear` `/cancel` 等，由路由层直接处理、不进入 LLM（`/workflow` 与 `/goal <文本>` 例外：展开为提示词交给模型，`/goal <文本>` 设定后立即开始执行）；影响全局的命令仅限本机或已授权会话。→ [斜杠命令](docs/slash-commands.md)
 - **数据与持久化**：一切运行数据集中在 `agent/`（会话 / 回滚点 / journal 在 `state.sqlite`，记忆、技能、日志、导出、媒体各有目录，定时任务在 `cron.json`）；`/clear` 的精确语义与备份建议。→ [数据目录与持久化](docs/storage.md)
 - **安全设计**：文件工具 fail-safe 沙箱与路径规则、通道身份 → 权限单向链、工具结果 / 摘要 / 记忆写入的密钥脱敏、记忆与技能写入的注入 / 隐形字符防护、密钥只落本地文件。→ [安全设计](docs/security.md)
-- **架构**：11 个 crate 的 workspace，`rclaw-core` 为无环依赖的根，`rclaw-cli` 产出主二进制 `rclaw`（另有桌面 exe 与 `rclaw-weixin-login` 两个 bin），`rclaw-desktop` 三态 crate（桌面 GUI / Termux 桩 / APK 宿主）。→ [架构与 Workspace 布局](docs/architecture.md)
+- **架构**：12 个 crate 的 workspace，`rclaw-core` 为无环依赖的根，`rclaw-cli` 产出主二进制 `rclaw`（另有桌面 exe 与 `rclaw-weixin-login` 两个 bin），`rclaw-desktop` 三态 crate（桌面 GUI / Termux 桩 / APK 宿主）。→ [架构与 Workspace 布局](docs/architecture.md)
 
 ## 平台支持一览
 
 | 平台 | 形态 | 说明 |
 |---|---|---|
-| Windows / Linux / macOS | CLI 二进制 `rclaw` | 全功能，`cargo build --release -p rclaw-cli` 即得 |
+| Windows / Linux / macOS | CLI 二进制 `rclaw` | 核心 agent 全功能（无图形界面；多端同步只同步文件类数据，不同步会话 / 附件；CDP 浏览器不可用），`cargo build --release -p rclaw-cli` 即得 |
 | Windows | 桌面 GUI（Tauri 2） | 托盘常驻 + 全部图形面板，数据在 `%USERPROFILE%\.rclaw` |
 | Android | 原生 APK（arm64-v8a） | Tauri Android 壳，内置 Python 3.12 技能运行时、whisper 语音识别与 gbrain 知识库 |
 | Android | Termux CLI | 手机上直接编译运行 `rclaw`，专用低内存构建档 `release-termux` |
 
 预构建产物（安卓 APK、Windows 免安装桌面版、Termux aarch64 包）在 [GitHub Releases](https://github.com/sky6776/RClaw_agent/releases) 自动发布。详见 [平台与构建](docs/platforms.md)。
+
+## 多端同步（跨设备）
+
+同一套数据在自己几台设备之间同步：会话（含工具调用、思考与附件；bot / 群聊内部会话除外）、记忆与每日笔记、人格、用户 / 自建技能、bot、定时任务定义。每台设备继续保留完整本地库、离线照常可用；变更写成只追加、**端到端加密**的操作日志，经一个「哑存储」交换，其他设备拉取解密后按规则合入——两台设备离线续写同一会话时自动分成两支，不交错合并。存储侧不运行 RClaw、看不到内容明文，只要能列目录、读、写、删即可：
+
+| 存储 | 说明 |
+|---|---|
+| WebDAV | 坚果云 / Nextcloud / 群晖 / 自建 Apache、Caddy、rclone |
+| S3 兼容对象存储 | 阿里云 OSS / 腾讯 COS / Cloudflare R2 / MinIO |
+| 本机文件夹 | 由网盘客户端或 Syncthing 负责传输（手机一般不可用） |
+
+桌面 / 安卓在「设置 → 多端同步」创建同步空间、测试连接并显示配对码（二维码）；另一台设备粘贴配对码或扫码加入。CLI 用 `rclaw --sync-join` 粘贴配对码、`/sync status` 查看状态（命令行没有会话列表，只同步文件类数据，不同步会话与附件）。各设备可独立选择同步范围（会话、记忆、人格、附件、技能（不含内置技能）、bot、定时任务；附件需同时开启会话）；定时任务默认在原设备执行，不会因为同步直接在另一台设备运行。`rclaw.toml`、API Key、通道凭据与设备全局权限开关永远只留在本机（bot 定义里的工具限制会随定义同步，放宽时需在本机确认）。
+
+配对码 / 二维码等同于同步空间的钥匙：内含空间密钥，带存储设置时也含存储地址与凭据；配对码本身不设过期时间、可重复使用。不要截图、不要经聊天软件转发，粘贴后清空剪贴板。怀疑泄露时用「重置同步空间」换密钥，其余设备用新配对码重新加入。
+
+### 阿里云 OSS：用 ROS 模板一键创建存储
+
+仓库里的 [`scripts/aliyun-oss-rclaw-stack.yml`](scripts/aliyun-oss-rclaw-stack.yml) 是阿里云**资源编排 ROS** 模板，一个资源栈里创建：私有 OSS 桶（不开启版本控制、阻止公共访问）、最小权限 RAM 子账号（桶级 `ListObjects` 用 `oss:Prefix` 限制到桶内目录，目录下对象可读写删）以及该子账号的 AccessKey。
+
+1. **创建资源栈**：进入 ROS 控制台，选好**目标地域**（桶建在该地域）→「资源栈 → 创建资源栈 → 选择已有模板 → 输入模板」，粘贴模板内容；填写资源栈名称与 `BucketName`（全局唯一），`Prefix` / `UserName` / `PolicyName` 默认 `rclaw` / `rclaw-oss` / `rclaw-oss-sync`。先点「预览模板资源」校验，再创建。
+2. **复制输出**：创建完成后在资源栈「输出」页拿到 `Endpoint`、`Region`、`Bucket`、`Prefix`、`AccessKeyId`、`AccessKeySecret`。
+3. **填进 RClaw**：桌面 / 安卓「设置 → 多端同步 → 创建同步空间」，存储类型选 **S3 兼容对象存储**。服务地址填资源栈输出的 `Endpoint`（S3 兼容端点，不是 OSS 控制台的普通访问域名，也不要带桶名 / 路径）；区域填区域 ID（如 `cn-hangzhou`，不是端点里的 `oss-cn-hangzhou`）。其余按下表填入：
+
+   | ROS 输出 | RClaw 表单字段 |
+   |---|---|
+   | `Endpoint` | 服务地址（Endpoint） |
+   | `Region` | 区域（Region） |
+   | `Bucket` | 存储桶（Bucket） |
+   | `Prefix` | 桶内目录（可不填） |
+   | `AccessKeyId` | Access Key ID |
+   | `AccessKeySecret` | Secret Access Key |
+
+4. **勾选项**：勾选「阿里云 OSS（用 x-oss-forbid-overwrite 防覆盖）」，**不要勾**「路径风格的地址（path-style）」；先点「测试连接」，六项（建目录并写入、列目录、读回比对、覆盖写、删除、上传 2 MB 的对象——实际 2 MiB）全过后再点「创建同步空间」。
+5. **加入其他设备**：在「多端同步」里点「显示配对码」，另一台设备「加入同步空间」粘贴配对码或扫码；各设备再按需选择同步范围。
+
+注意事项：
+
+- **账号前置条件**：该账号需已开通 OSS 的 **S3 兼容 V4 签名**（未开通时请求报 `0002-00000033`，需联系阿里云技术支持开通）。
+- **部署权限**：执行资源栈的身份（或栈执行角色）要有建 OSS 桶、设置桶级阻止公共访问、创建 RAM 用户 / 自定义策略 / 策略关联与 AccessKey 的权限；创建前先在「检查并确认」页预览模板资源。
+- **配置落在哪里**：表单保存后，Endpoint / Region / Bucket / Prefix / Access Key ID 写进 `rclaw.toml` 的 `[sync.s3]` 段；`Secret Access Key` 只存数据根下的 `sync/secrets.json`，不写进 `rclaw.toml`，也不随同步上传。
+- **`Prefix` 必须与资源栈一致**：用本模板时「桶内目录」填 `Prefix` 输出（如 `rclaw`），不要留空；RAM 策略的列举与对象权限都限制在这个前缀下。
+- **桶必须从未开启过版本控制**：OSS 一旦开启 / 暂停过版本控制，`x-oss-forbid-overwrite` 会失效，「仅创建」语义不成立。模板创建时已按要求不开启，不要在控制台事后打开。
+- **密钥轮换**：资源栈输出里有长期有效的 AccessKey Secret，能读取该资源栈的 RAM 身份都能看到。填进 RClaw 后建议在 RAM 控制台给这个子账号另建一对密钥；**所有使用旧密钥的设备都换成新密钥并确认同步正常后**，再禁用旧密钥。之后加入的新设备也要用新密钥，资源栈输出里的旧 AK 已不可用。
+- **公网端点限制**：2025-03-20 之后开通 OSS 的账号，访问中国内地桶的默认公网域名可能报 `PublicEndpointForbidden`。改用自定义域名时，RClaw 会按虚拟主机式在填写域名前再拼桶名（填 `https://oss.example.com`、桶 `rclaw-sync`，实际请求 `https://rclaw-sync.oss.example.com`），DNS、OSS 域名绑定与证书都要按这个主机名配置（内地还需备案）；或用模板输出的 `OssInternalEndpoint`（仅同地域 VPC 内客户端可用）。
+- **模板尚未在真实账号执行过**：它只在本地做过 YAML 结构与字段检查。创建前用 ROS 的预览 / 校验，创建后到 OSS / RAM 控制台核对「版本控制=未开启、ACL=私有、策略只含上述权限」。
+- 完整的存储要求（WebDAV / Apache / rclone / Caddy / 网盘）、TLS 指纹核对、排障与备份恢复见 [多端同步部署与使用](docs/multi-device-sync-deploy.md)。
 
 ## 快速开始（CLI）
 
@@ -66,7 +115,7 @@ cp rclaw.toml.example rclaw.toml   # Windows: copy rclaw.toml.example rclaw.toml
 ./target/release/rclaw             # Windows: target\release\rclaw.exe
 ```
 
-最小配置只需改一处——`[[llm.providers]]` 段的 `api_key`（示例默认智谱 GLM）：
+最小配置：`[[llm.providers]]` 的 `api_key` 必填。**注意 `rclaw.toml.example` 默认是 Coding Plan 端点 `/api/coding/paas/v4`；普通 API 用户要改成 `/api/paas/v4`**（下面片段用的是普通端点）：
 
 ```toml
 [llm]
@@ -91,6 +140,7 @@ auth = "bearer"
 | [快速开始与配置](docs/getting-started.md) | 环境、编译、`rclaw.toml` 分段总览、配置文件位置、API Key 清单、日志 |
 | [平台与构建](docs/platforms.md) | CLI / Windows 桌面 / Android APK（签名、应用内更新、安装）/ Termux、CI 发布、构建脚本、profile 与 feature |
 | [图形界面](docs/gui.md) | 桌面与安卓共用前端的全部面板、桌面宿主（托盘 / 向导 / 导出）、安卓宿主（保活 / Python / whisper / 浏览器） |
+| [多端同步：部署与使用](docs/multi-device-sync-deploy.md) | 存储要求、WebDAV / 对象存储（含阿里云 OSS ROS 模板）、创建 / 加入同步空间、TLS、排障与备份 |
 | [外部通道](docs/channels.md) | 控制台、NapCat QQ、微信 iLink、个人微信 wxbot、能力矩阵、媒体与语音、会话隔离与可靠性 |
 | [模型接入与配置](docs/llm.md) | Provider 两层抽象、`[llm]` 字段、流式与工具调用解析、重试、模型/思考强度选择器、多 provider |
 | [ReAct 内核](docs/react-core.md) | turn 流程、系统提示、工具批次、熔断、完成 / 媒体闸门、插话队列、流式输出、后台唤醒、运行时选项 |
@@ -119,13 +169,14 @@ crates/
 ├── rclaw-gbrain      知识库子系统（lib-only，仅 APK 进程内集成）
 ├── rclaw-channels    外部通道适配（console / napcat / weixin / wxbot）
 ├── rclaw-runtime     AgentLoop、turn 循环、ReAct 内核、多智能体、工作流、cron
+├── rclaw-sync        多端同步引擎：操作日志、端到端加密、合入规则、WebDAV / S3 / 文件夹传输层
 ├── rclaw-cli         主二进制 rclaw（CLI 入口）；以 lib 暴露 config / bootstrap / logging
 ├── rclaw-desktop     三态 crate：桌面 Tauri GUI（bin rclaw-desktop）/ Termux 提示桩 / APK 宿主（apk-host）
 ├── rclaw-android     Android 桥接（GUI 装配、浏览器、bridge executor）
 └── rclaw-weixin-login 微信扫码登录（独立 bin）
 ```
 
-开发：先构建前端（`cd crates/rclaw-desktop/ui && npm install && npm run build`），再 `cargo check` / `cargo test` / `cargo clippy --all-targets -- -D warnings`（无参 = 默认 9 个桌面侧 crate）；详见 [架构与 Workspace 布局](docs/architecture.md)。项目术语表见 [`CONTEXT.md`](CONTEXT.md)。
+开发：先构建前端（`cd crates/rclaw-desktop/ui && npm install && npm run build`），再 `cargo check` / `cargo test` / `cargo clippy --all-targets -- -D warnings`（无参 = 默认 10 个 crate）；详见 [架构与 Workspace 布局](docs/architecture.md)。项目术语表见 [`CONTEXT.md`](CONTEXT.md)。
 
 ## 致谢
 
