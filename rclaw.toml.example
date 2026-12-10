@@ -150,9 +150,9 @@ max_tokens_key = "max_tokens"
 name = "deepseek"
 base_url = "https://api.deepseek.com/v1"
 model = "deepseek-flash"
-api_key = ""
+api_key = "your-deepseek-api-key"
 context_length = 1048576             # DeepSeek 官方 1M = 1,048,576
-max_tokens = 128000
+max_tokens = 384000
 thinking = "enabled"                 # enabled / disabled / auto；在面板里选 disabled 会同一批清空 effort（两者互斥）
 reasoning_effort = "high"            # none / low / high / max
 media_wire = "deepseek"              # 媒体 part 方言
@@ -198,7 +198,7 @@ include_answer = false        # true 时请求 Tavily 返回聚合答案；false
 # DeepSeek Search / Fetch（客户端直连 /v1/tools/search + /v1/tools/fetch）。
 # 与对话 API 共用同一把 key；按成功请求计费，失败/空结果/超时不计费。
 [web_search.deepseek]
-enabled = false
+enabled = true
 api_key = "your-deepseek-api-key"
 # base_url = "https://api.deepseek.com"
 timeout_secs = 20
@@ -232,7 +232,7 @@ access_token = "your-napcat-access-token"             # 与 NapCat 配置一致�
 # allow_from = ""               # 逗号分隔的允许用户 QQ；空=放行全部，支持 `*`
 # allow_groups = ""             # 逗号分隔的允许群号；空=放行全部群，支持 `*`
 # block_from = ""               # 逗号分隔的拉黑用户 QQ，优先级高于 allow_from，支持 `*`
-max_from = "123456"         # 逗号分隔的「max 权限」用户 QQ：这些 QQ 的私聊消息可让
+max_from = ""               # 逗号分隔的「max 权限」用户 QQ：这些 QQ 的私聊消息可让
                                # read/write/edit/list/grep/shell 操作 agent 目录外任意路径；
                                # 群消息始终受限。空=无人拥有 max 权限，支持 `*`
 group_response_mode = "at_only"   # 群消息响应模式：none(不响应) / at_only(仅@机器人时) / all(全部，默认)
@@ -297,7 +297,7 @@ interval_sec = 1800
 console_level = "info"    # 控制台日志等级：error / warn / info / debug / trace
 file_level = "info"       # 文件日志等级：error / warn / info / debug / trace
 console = false
-file = true
+file = false
 # dir = ""                  # 日志文件目录（相对 CWD 或绝对路径；留空=agent/logs，与 config/skills 平级；file=true 时使用，不存在自动创建）
 # file_name = "rclaw.log"  # 日志文件名前缀，按日轮转为 <file_name>.YYYY-MM-DD
 
@@ -657,7 +657,13 @@ GBRAIN_SEARCH_EXCLUDE = ""
 # 搜索来源加权规则，逗号分隔，每项格式为“前缀:系数”。可为空；系数必须是非负有限数。示例：projects/:1.4,daily/:0.8。
 GBRAIN_SOURCE_BOOST = ""
 
-# ── ZCode 金融 MCP（headers 为占位符；真实令牌用 scripts/zcode_tokens.py --write 本地提取填入）──
+# ── ZCode 金融 MCP（headers 为占位符；真实令牌用 scripts/zcode_tokens.py --write 本地提取填入，本示例文件不要放真实值）──
+#
+# 用法：把下面每个 [mcp.servers.*] 段整段复制到 rclaw.toml 的 [mcp] 之后；
+#      令牌随 ZCode 登录态轮换，过期/401 时重跑脚本再覆盖 rclaw.toml 即可。
+#
+# ⚠ 复制到 rclaw.toml 后即含登录凭据明文：rclaw.toml 已被 .gitignore，不要提交、不要外传；
+#    rclaw.toml.example 本身只含占位符，可以安全入库。
 [mcp.servers.hexin-stock]
 url = "https://zcode.z.ai/api/v1/mcp/server/finance_hexin_stock"
 [mcp.servers.hexin-stock.headers]

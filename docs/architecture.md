@@ -2,7 +2,7 @@
 
 [← 返回 README](../README.md)
 
-RClaw 是一个 11 crate 的 Cargo workspace。依赖方向自下而上、无环：`rclaw-core` 是根；可执行目标有三个——`rclaw-cli` 产出主二进制 `rclaw`（CLI 唯一入口）、`rclaw-desktop` 产出桌面 exe、`rclaw-weixin-login` 是独立的扫码登录工具（刻意不依赖任何 rclaw-* crate）；`rclaw-desktop` 以 feature 在桌面 GUI / Termux 桩 / APK 宿主三态之间切换。`default-members` 为 9 个桌面侧 crate，`rclaw-gbrain` / `rclaw-android` 只经 `apk-host` 链路进入构建。项目术语表见 [`CONTEXT.md`](../CONTEXT.md)。
+RClaw 是一个 12 crate 的 Cargo workspace。依赖方向自下而上、无环：`rclaw-core` 是根；可执行目标有三个——`rclaw-cli` 产出主二进制 `rclaw`（CLI 唯一入口）、`rclaw-desktop` 产出桌面 exe、`rclaw-weixin-login` 是独立的扫码登录工具（刻意不依赖任何 rclaw-* crate）；`rclaw-desktop` 以 feature 在桌面 GUI / Termux 桩 / APK 宿主三态之间切换。`default-members` 为 10 个 crate，`rclaw-gbrain` 经 Windows 桌面的 target 依赖与 `apk-host` 链路进入构建，`rclaw-android` 只经 `apk-host` 链路进入 APK 构建。项目术语表见 [`CONTEXT.md`](../CONTEXT.md)。
 
 ## crate 职责
 
@@ -13,10 +13,11 @@ crates/
 ├── rclaw-llm         Provider 两层抽象（协议层 OpenAiCompat + 方言层）、SSE 流式解析、热切换
 ├── rclaw-tools       内置工具（文件 / shell / 记忆 / 检索 / 下载）、技能运行时（Manifest 入口、台账、信号、用量）、
 │                     web_search 搜索池、CDP 浏览器、MCP 客户端、cron 工具
-├── rclaw-gbrain      知识库子系统（lib-only，仅 APK 进程内集成）
+├── rclaw-gbrain      知识库子系统（lib-only，Windows 桌面 / APK 进程内集成）
 ├── rclaw-channels    外部通道适配：console / napcat / weixin / wxbot
 ├── rclaw-runtime     AgentLoop、turn 循环与 ReAct 内核、上下文压缩、回滚、review、多智能体
 │                     （Agent / 团队 / PlanRun / 动态工作流 / bot）、动态工具集、斜杠命令、cron 调度、心跳
+├── rclaw-sync        多端同步引擎：只追加操作日志、端到端加密、合入规则、S3 / WebDAV / 文件夹传输层
 ├── rclaw-cli         主二进制 rclaw；以 lib 形式暴露 config / bootstrap / logging 供桌面与安卓复用
 ├── rclaw-desktop     三态 crate：桌面 Tauri GUI（bin rclaw-desktop）/ Termux 提示桩 / APK 宿主（feature apk-host，
 │                     staticlib + cdylib）；含共用 React 前端 ui/
@@ -73,7 +74,7 @@ cd crates/rclaw-desktop/ui && npm run typecheck   # tsc --noEmit
 ```
 
 - 只想编 CLI 时用 `cargo build --release -p rclaw-cli`，不需要前端产物。
-- `--workspace` 会把仅供 APK 的 `rclaw-gbrain` / `rclaw-android` 拉进宿主机编译，日常门禁不要加；Android 相关 crate 经 `apk-host` feature 链路进入 APK 构建，见 [平台与构建](platforms.md)。
+- `--workspace` 会把 APK 专属的 `rclaw-android` 拉进宿主机编译，日常门禁不要加；`rclaw-gbrain` 在 Windows 桌面本来就会进程内链接，`rclaw-android` 只经 `apk-host` feature 链路进入 APK 构建，见 [平台与构建](platforms.md)。
 - 测试依赖 `tempfile`；若本机 `%TEMP%` 对新建目录有权限限制，可把 `TMP` / `TEMP` 临时指到 `target/` 下。
 - 协作规范见 [`AGENTS.md`](../AGENTS.md)。
 

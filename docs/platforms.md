@@ -6,8 +6,8 @@ RClaw 的核心（`rclaw-cli` 以 lib 形式暴露 config / bootstrap / logging�
 
 | 平台 | 形态 | 说明 |
 |---|---|---|
-| Windows / Linux / macOS | CLI 二进制 `rclaw` | 全功能，`cargo build --release -p rclaw-cli` 即得 |
-| Windows | 桌面 GUI（Tauri 2 + React） | 托盘常驻 + 全部图形面板 |
+| Windows / Linux / macOS | CLI 二进制 `rclaw` | 核心 agent 全功能（无图形界面；多端同步只同步文件类数据，不同步会话 / 附件；CDP 浏览器不可用），`cargo build --release -p rclaw-cli` 即得 |
+| Windows | 桌面 GUI（Tauri 2 + React） | 托盘常驻 + 全部图形面板 + 进程内 gbrain |
 | Android | 原生 APK（arm64-v8a，包名 `ai.rclaw.app`） | Tauri Android 壳，内置 Python 3.12 技能运行时、whisper、gbrain |
 | Android | Termux CLI | 手机上直接编译运行 `rclaw`，专用低内存构建档 |
 

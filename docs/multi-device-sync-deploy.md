@@ -1,76 +1,162 @@
-# 多端同步：在第三方服务器上部署文件服务器（WebDAV）
+# 多端同步：部署与使用
 
-> 面向"自己有一台服务器 / NAS / 网盘，想让 RClaw 在多台设备之间同步"的部署与使用说明。
-> 服务端只需要是一个 **WebDAV 文件服务**，不需要安装 RClaw；RClaw 写上去的同步对象都是
-> 密文，服务端看不到会话内容、记忆内容或文件内容（两个空间标记是明文 JSON，见第 2 节）。
+[← 返回 README](../README.md)
 
-## 1. 服务器需要满足什么
+同一套数据在自己几台设备之间同步：会话（工具调用、思考与附件；bot / 群聊内部会话除外）、记忆与每日笔记、人格、用户 / 自建技能、bot、定时任务定义。每台设备保留完整本地库、离线照常可用；服务端只需要一个能列目录、读、写、删的「哑存储」，不运行 RClaw。
 
-RClaw 日常同步用到这些操作（没有 HEAD、MOVE、锁或批量接口依赖）：
+## 1. 它是怎么工作的
+
+- **本地优先**：每台设备照常运行完整的 agent，断网或关闭同步不影响使用。
+- **只追加的操作日志**：本机变更写成只追加、**端到端加密**的操作记录，按设备上传到存储；其他设备拉取解密后按规则合入。
+- **不做实时镜像**：设备不同时在线也能同步，不要求公网 IP，不监听端口。
+- **并发不交错**：两台设备离线续写同一会话时自动分成两支，不把消息交错合并；删除走回收站。
+- **服务端看不到内容**：同步对象都是密文；`space.json` / `space-closed.json` 是明文 JSON，只含 `format`、`space_id`、`check`、`closed`。服务端仍能看到对象名、大小和时间。
+
+| 存储 | 说明 |
+|---|---|
+| S3 兼容对象存储 | 阿里云 OSS / 腾讯 COS / Cloudflare R2 / MinIO |
+| WebDAV | 坚果云 / Nextcloud / 群晖 / 自建 Apache、Caddy、rclone |
+| 本机文件夹 | 由网盘客户端或 Syncthing 负责传输（手机一般不可用） |
+
+各设备可独立选择同步范围：会话、记忆、人格、附件、技能（不含内置技能）、bot、定时任务；附件需同时开启会话。定时任务默认在原设备执行。`rclaw.toml`、API Key、通道凭据与设备全局权限开关永远只留在本机（bot 定义里的工具限制会随定义同步，放宽时需在本机确认）。
+
+**配对码 / 二维码等同于同步空间的钥匙**：内含空间密钥，带存储设置时也含存储地址与凭据；不设过期时间、可重复使用。不要截图、不要经聊天软件转发，粘贴后清空剪贴板。怀疑泄露时用「重置同步空间」换密钥，其余设备用新配对码重新加入。
+
+## 2. 存储要求
+
+### 2.1 共同原则
+
+- 公网地址必须 **HTTPS**；局域网 `http://` 要在 RClaw 里显式勾选「允许不加密的 http 连接」（账号和密码会明文过网）。
+- 一个**专用目录 / 桶前缀**和一个权限仅覆盖它的专用账号；不要和别的数据混放。
+- 反向代理必须保留 S3 / WebDAV 方法、`Authorization`、`Depth`、`If-None-Match` 和请求体；同步路径绕过缓存（含读缓存）。
+- 请求体上限按**密文对象**计：默认单附件 50 MiB 原文，且要覆盖汇总包。
+- 各设备启用操作系统自动校时；S3 签名和「后写者胜」都依赖本机时间。
+- 云服务器要放行**两处**：云平台安全组 + 机内 firewalld / ufw。
+
+### 2.2 S3 兼容后端
+
+RClaw 固定使用 **AWS SigV4**、**ListObjectsV2**、GetObject / PutObject / DeleteObject，以及创建空间用的条件 `PutObject`（`If-None-Match: *`）。账号权限至少：桶级列举（`s3:ListBucket`，若限前缀要放行 `selftest/` 和空间目录）以及对象读写删（`s3:GetObject` / `s3:PutObject` / `s3:DeleteObject`）。
+
+- **阿里云 OSS**：标准条件头会被拒绝（400 `NotImplemented`），需要在 S3 表单里勾选「阿里云 OSS（用 x-oss-forbid-overwrite 防覆盖）」；桶必须**从未开启过版本控制**，不要勾路径风格；服务地址用 S3 兼容端点、区域填区域 ID。详见第 3 节。
+- **腾讯 COS**：2024-01-01 之后创建的桶必须关闭路径式寻址，更早的桶也推荐关闭。
+- 自检通过不等于条件写可用：先用同一套配置实际创建并加入一个空空间，再做双写读回验收。
+
+### 2.3 WebDAV 后端
+
+需要支持这些操作：
 
 | 操作 | 用途 |
 |---|---|
-| `PROPFIND`（`Depth: 1`） | 列目录 |
-| `PROPFIND`（`Depth: 0`） | 取对象长度（写后核对） |
+| `PROPFIND`（`Depth: 1` / `Depth: 0`） | 列目录 / 取对象长度（写后核对） |
 | `GET` / `PUT` / `DELETE` | 读写、删除对象 |
 | `MKCOL` | 创建目录（客户端会按需补建） |
-| `If-None-Match: *`（条件 PUT） | "仅创建"空间标记；服务端不实现时见下 |
+| `If-None-Match: *`（条件 PUT） | 「仅创建」空间标记 |
 
-要点：
+目录列表要能通过，DAV XML 里每个文件要带 `getcontentlength`；只支持 `PROPFIND` 一半的实现会在写后核对处失败。
 
-- **目录列表和对象长度查询都要能通过**：代理必须原样转发 `Depth` 头，DAV XML 返回里
-  每个文件要带 `getcontentlength`，否则列目录/写后核对会失败。
-- **公网地址必须 HTTPS**。局域网地址可以用 `http://`，但要在客户端显式勾选"允许不加密的
-  http 连接"（见第 8 节：账号和密码在明文 HTTP 里是裸传的）。
-- 账号用 **Basic Auth**，优先用应用专用密码（网盘支持时），不要用主账号密码。
-- 一个**专用目录**（例如 `/srv/rclaw-sync/` 或网盘里的 `/rclaw/`），不要和别的数据混放。
-- **云服务器（阿里云 ECS / 腾讯云 CVM 等）还要放行云平台的安全组**：只开机器里的
-  firewalld/ufw 不够；阿里云的具体路径见第 4 节的「阿里云安全组」。
-- 反向代理：保留 DAV 方法、`Authorization`、`Depth`、`If-None-Match` 和请求体；**同步路径
-  要绕过缓存（包括读缓存）**，`heads/` 和两个空间标记是会被反复改写的；请求体上限要大于
-  你打算同步的最大对象（密文比原文略大：默认单附件 50 MiB 原文，见第 9 节）。
-- **条件创建的真实语义**：客户端创建 `space.json` 时总是发 `If-None-Match: *`。
-  - 服务端实现了它：对象已存在时条件 PUT 返回 **412**，原内容保持原样。
-  - 服务端忽略它、按普通 PUT 覆盖：客户端靠独立的关闭墓碑 `space-closed.json` 保留关闭
-    判定（旧版客户端只认兼容标记，仍可能受迟到创建影响，请先升级 RClaw）。
-  - 服务端直接拒绝条件请求：客户端会读回并核对已有标记；目标原本不存在、请求又被拒绝时，
-    创建会失败。
-  - 需要服务端防覆盖时，用临时对象验收：首次 `PUT` + `If-None-Match: *` 成功，第二次写
-    同一对象返回 412、读回仍是第一次的内容。**「测试连接」不覆盖这一步**；同样的双写
-    验收也用于判断一个对象存储能否作为「一致性要求高」的落点。
-- 点「读取证书」时会对同源的 `/` 发一个**不带凭据**的 `OPTIONS`，只为拿到 TLS 握手证书，
-  不参与日常同步。
-- 不要求服务端一直在线：设备同步时能连上即可；连不上会退避重试（见第 9 节）。
+**条件创建的真实语义**（客户端创建 `space.json` 时总带 `If-None-Match: *`）：
 
-## 2. 目录与账号规划
+- 服务端实现：对象已存在时返回 **412**，原内容保持。
+- 服务端忽略、按普通 PUT 覆盖：客户端靠独立的 `space-closed.json` 保留关闭判定；旧版客户端仍可能受迟到创建影响。
+- 服务端直接拒绝条件请求：客户端读回核对已有标记；目标不存在且请求被拒时创建失败。
+- 需要服务端防覆盖时，用手动双写验收：第一次 `PUT If-None-Match: *` 成功，第二次返回 412、读回仍是第一次的内容。「测试连接」不覆盖这一步。
 
+目录与账号：给 RClaw 一个专用 WebDAV 根（如 `/srv/rclaw-sync/`）；账号要能列目录、读取、建目录、写入、删除。点「读取证书」会对同源 `/` 发不带凭据的 `OPTIONS`，只用于取 TLS 握手证书。
+
+### 2.4 本机文件夹
+
+填一个本机绝对路径，由网盘客户端 / Syncthing 等外部工具负责传输。要求各设备看到的是同一个逻辑目录，且不要与其它数据混放；手机一般无法使用这种方式。
+
+## 3. 阿里云 OSS：ROS 模板一键创建
+
+[`scripts/aliyun-oss-rclaw-stack.yml`](../scripts/aliyun-oss-rclaw-stack.yml) 是阿里云**资源编排 ROS** 模板，一个资源栈创建：私有 OSS 桶（不开启版本控制、阻止公共访问）、最小权限 RAM 子账号（桶级 `ListObjects` 用 `oss:Prefix` 限制到桶内目录，目录下对象可读写删）和该子账号的 AccessKey。模板已在真实阿里云账号验证过建桶、RAM、AccessKey 与输出；创建前仍建议在 ROS 预览 / 校验，创建后到 OSS / RAM 控制台核对。
+
+前置条件：
+
+- OSS 的 **S3 兼容 API（AWS Signature V4）**当前已默认支持；若请求报 `0002-00000033`，先检查 Endpoint 是否为 S3 兼容端点、账号状态是否正常，仍失败可改用 Apache WebDAV。
+- 2025-03-20 之后开通 OSS 的账号，访问中国内地桶的默认公网域名可能被拒（`400 PublicEndpointForbidden`）；这时用自定义域名或同地域 VPC 内网端点。
+- 执行资源栈的身份（或栈执行角色）要有建 OSS 桶、设置桶级阻止公共访问、创建 RAM 用户 / 自定义策略 / 策略关联与 AccessKey 的权限。
+
+### 3.1 创建资源栈
+
+1. 进入 ROS 控制台，选好**目标地域**（桶建在该地域）→「资源栈 → 创建资源栈 → 选择已有模板 → 输入模板」，粘贴模板内容。
+2. 填资源栈名称与 `BucketName`（全局唯一）；`Prefix` / `UserName` / `PolicyName` 默认 `rclaw` / `rclaw-oss` / `rclaw-oss-sync`（同账号重名就换一个）。
+3. 先点「预览模板资源」校验，再创建。
+
+### 3.2 复制输出并填进 RClaw
+
+创建完成后在资源栈「输出」页拿到 `Endpoint`、`Region`、`Bucket`、`Prefix`、`AccessKeyId`、`AccessKeySecret`。
+
+桌面 / 安卓「设置 → 多端同步 → 创建同步空间」，存储类型选 **S3 兼容对象存储**：
+
+- 服务地址填 `Endpoint`（S3 兼容端点，不是 OSS 控制台的普通访问域名，也不带桶名 / 路径）。
+- 区域填区域 ID（如 `cn-hangzhou`，不是端点里的 `oss-cn-hangzhou`）。
+- 其余按表填：
+
+| ROS 输出 | RClaw 表单字段 |
+|---|---|
+| `Endpoint` | 服务地址（Endpoint） |
+| `Region` | 区域（Region） |
+| `Bucket` | 存储桶（Bucket） |
+| `Prefix` | 桶内目录（界面标「可不填」，但本模板必须填） |
+| `AccessKeyId` | Access Key ID |
+| `AccessKeySecret` | Secret Access Key |
+
+勾选「阿里云 OSS（用 x-oss-forbid-overwrite 防覆盖）」，**不要勾**「路径风格的地址（path-style）」；点「测试连接」，六项（建目录并写入、列目录、读回比对、覆盖写、删除、上传 2 MB 的对象——实际 2 MiB）全过后再点「创建同步空间」。
+
+### 3.3 硬约束与注意事项
+
+- **`Prefix` 必须与资源栈一致**：RAM 策略的列举与对象权限都限制在这个前缀下，留空会与授权范围不一致。
+- **桶必须从未开启过版本控制**：一旦开启 / 暂停过版本控制，`x-oss-forbid-overwrite` 会失效，「仅创建」语义不成立。
+- **配置落在哪里**：Endpoint / Region / Bucket / Prefix / Access Key ID 写进 `rclaw.toml` 的 `[sync.s3]`；`Secret Access Key` 只存数据根下的 `sync/secrets.json`，不写进 `rclaw.toml`，也不随同步上传。
+- **密钥轮换**：资源栈输出里的 AccessKey Secret 能读取该资源栈的 RAM 身份都能看到。创建完成后在 RAM 控制台另建一对密钥并切换；**所有使用旧密钥的设备都切换并确认同步正常后**，再禁用旧密钥。之后加入的新设备也要用新密钥。
+- **自定义域名**：RClaw 会按虚拟主机式在填写域名前再拼桶名（填 `https://oss.example.com`、桶 `rclaw-sync`，实际请求 `https://rclaw-sync.oss.example.com`），DNS、OSS 域名绑定、证书都要按这个主机名配置（内地还需备案）；同地域 VPC 内客户端可用模板输出的 `OssInternalEndpoint`。
+- **一致性验收**：需要防覆盖时，在授权前缀下做双写读回：第一次成功，第二次返回 409 `FileAlreadyExists`，读回仍是第一次的内容。
+- **版本**：所有设备都要用包含「阿里云 OSS」开关的构建；v2.8.34 及更早的正式包没有这个选项。
+
+## 4. WebDAV 部署
+
+公共步骤只有一次：建专用目录与专用账号（能列目录 / 读 / 建目录 / 写 / 删），记下**最终客户端地址**和账号密码，然后到 [第 5 节](#5-rclaw-端创建与加入) 创建 / 加入空间并跑「测试连接」。下面先给一键脚本，再按方案只写差异。
+
+### 4.1 阿里云 ECS 一键脚本（推荐）
+
+仓库的 [`scripts/deploy-rclaw-webdav-aliyun.sh`](../scripts/deploy-rclaw-webdav-aliyun.sh) 面向阿里云 ECS（Debian / Ubuntu 与 Alibaba Cloud Linux / CentOS / RHEL），以 root 运行（`--print-only` 只打印配置，不需要 root），自动完成：装 Apache + mod_dav + mod_ssl、建专用目录与 Basic 账号、配置 HTTPS（默认自签 10 年，SAN 含主机名 / 公网 IP），并按需处理 SELinux 与 firewalld/ufw；首次创建账号或提供 `RCLAW_PASS` 时，还会用 curl 实测 PROPFIND 与条件创建（`If-None-Match`）。脚本幂等：未显式提供 `RCLAW_PASS` / 证书时，重跑沿用已有账号密码与证书，不会悄悄换掉已固定的指纹。
+
+```bash
+# 最简：自动生成密码，结束时只显示一次
+sudo bash scripts/deploy-rclaw-webdav-aliyun.sh
+
+# 指定密码（重跑时也用它重置）
+sudo RCLAW_PASS='你自己定的密码' bash scripts/deploy-rclaw-webdav-aliyun.sh
+
+# 有域名和受信任证书
+sudo RCLAW_DOMAIN=sync.example.com RCLAW_CERT=/path/fullchain.pem RCLAW_KEY=/path/privkey.pem bash scripts/deploy-rclaw-webdav-aliyun.sh
+
+# 只打印将写入的 Apache 配置，不落盘（不需要 root）
+bash scripts/deploy-rclaw-webdav-aliyun.sh --print-only
 ```
-/srv/rclaw-sync/                 <- 给 RClaw 的专用目录（WebDAV 根）
-└── <space_id>/                  <- RClaw 自己建的空间目录
-    ├── space.json               <- 明文：format / space_id / check / closed
-    ├── space-closed.json        <- 空间废弃墓碑（明文，重置后出现）
-    ├── heads/<device_id>        <- 每设备的 head（密文）
-    ├── devices/<device_id>/ops/*.seg       <- 段（密文）
-    ├── devices/<device_id>/rollups/*.pack  <- 汇总包（密文）
-    ├── blobs/<前两位>/<blob_id>            <- 附件（密文）
-    └── snapshots/<device_id>/*.snap|*.part <- 全量快照（密文）
-```
 
-- 同步内容对象都是密文；`space.json` / `space-closed.json` 是**明文 JSON**，字段为
-  `format`、`space_id`、`check`（密钥校验值）、`closed`。服务端还能看到对象名、大小和
-  时间等元数据。
-- 「测试连接」会在存储根的 `selftest/` 下试写临时对象；测试对象会尽力删除，但
-  `selftest/` 目录本身会留着（传输层没有删目录的操作）。
-- **各设备指向同一个逻辑存储根即可**：地址可以各自可达（同一域名/端口通常最省事，但
-  NAT 回环、内外网双入口时允许不同），匹配空间看的是存储根、`space_id` 和密钥校验值；
-  凭据只要有权操作该根。所用账号（或每台设备各自的账号）都要能在该目录**列目录、读取、
-  建目录、写入、删除**。
-- 网盘有"应用密码"时优先用它；自建服务用权限仅覆盖同步目录的专用账号。
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `RCLAW_PORT` | `8443` | 监听端口 |
+| `RCLAW_USER` | `rclaw` | Basic 用户名 |
+| `RCLAW_PASS` | 自动生成 | 不填则生成并只打印一次；重跑沿用已存密码 |
+| `RCLAW_DIR` | `/srv/rclaw-sync` | 同步目录 |
+| `RCLAW_HOST` | 自动探测公网 IP | 客户端填写的主机名 / IP |
+| `RCLAW_DOMAIN` | 空 | 有域名时填；配合下面两项证书 |
+| `RCLAW_CERT` / `RCLAW_KEY` | 自签 | 已有证书 / 私钥路径（两者需同时提供）；脚本不代办 ACME |
+| `RCLAW_ALLOW_IPS` | 不限制 | 只允许这些来源（空格分隔 IP/CIDR）；本机回环自动放行 |
+| `RCLAW_REGENERATE_CERT` | `0` | 设为 1 强制重签自签证书；会让所有设备已固定的指纹失效 |
 
-## 3. 方案 A：rclone serve webdav（最快上手）
+跑完后按输出做三件事：
 
-先用 htpasswd 建专用账户（bcrypt），前台命令与 systemd 共用这个文件，不要把密码写进
-命令行或单元文件：
+1. 阿里云控制台 → 该 ECS → 安全组 → 入方向，放行 TCP 8443（或你设置的 `RCLAW_PORT`），来源填各客户端的可信出口 IP/CIDR。
+2. RClaw → 多端同步 → 创建同步空间 → WebDAV：填脚本打印的地址 / 用户名 / 密码；自签证书先点「读取证书」，核对界面指纹与脚本输出一致，再点「核对过了，信任这张证书」。
+3. 「测试连接」六项全过 → 创建空间。其他设备用配对码加入；配对码不带存储设置时，各自填写相同的地址 / 账号。使用自签证书时，**每台设备都要读取证书、核对指纹后再信任**。
+
+如果账号是沿用的、脚本不知道密码，会跳过自检并明确提示；带 `RCLAW_PASS='原密码'` 重跑即可补自检。
+
+### 4.2 rclone serve webdav（最快上手）
 
 ```bash
 htpasswd -cB /etc/rclaw-webdav.htpasswd rclaw     # 交互输入密码；以后改密码去掉 -c
@@ -82,68 +168,17 @@ rclone serve webdav /srv/rclaw-sync \
   --key  /etc/letsencrypt/live/sync.example.com/privkey.pem
 ```
 
-systemd 单元（`/etc/systemd/system/rclaw-webdav.service`）：
+systemd 单元把同样的命令放进 `ExecStart`，加 `Restart=always`；用专用系统用户运行，给它同步目录的读写权限，以及证书（含私钥）、认证文件的读权限。客户端地址填 `https://sync.example.com:8443/`。
 
-```ini
-[Unit]
-Description=RClaw WebDAV
-After=network-online.target
-Wants=network-online.target
+**限制**：rclone 的 `PUT` 把 `If-None-Match` 当普通覆盖（不实现条件创建）。RClaw 用关闭墓碑兜底，正常使用不受影响；对一致性要求高的场景用 Apache 或通过双写验收的对象存储。证书续期后要重启服务（rclone 不会自己重读）。
 
-[Service]
-User=rclaw-webdav
-ExecStart=/usr/bin/rclone serve webdav /srv/rclaw-sync --addr 0.0.0.0:8443 \
-  --htpasswd /etc/rclaw-webdav.htpasswd \
-  --cert /etc/letsencrypt/live/sync.example.com/fullchain.pem \
-  --key /etc/letsencrypt/live/sync.example.com/privkey.pem
-Restart=always
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-```
-
-- 建一个专用系统用户 `rclaw-webdav`：给它 `/srv/rclaw-sync` 的写权限、**遍历证书路径**并
-  读取证书链和私钥的权限（私钥只开放给该服务的账号或组），以及**读取认证文件**的权限——
-  建议用专用组：认证文件设成 `root:rclaw-webdav`、`0640`，把系统账号加进该组；启动前用
-  `sudo -u rclaw-webdav test -r /etc/rclaw-webdav.htpasswd` 确认。漏掉这一步时前台以
-  root 跑能认证，切到 `User=` 后同样的密码会变成 401。系统级 unit 默认以 root 运行，
-  别省 `User=`。
-- `--addr 0.0.0.0:8443` 只监听 IPv4 所有接口（直接对外用，记得放行端口）；只给反向代理
-  用就改成 `127.0.0.1:8443`；要 IPv6 直连就另配 `--addr '[::]:8443'`（或以代理提供
-  IPv6 入口）。客户端地址要带实际域名与端口，例如 `https://sync.example.com:8443/`。
-- 第一次启用 systemd：先停掉前台 rclone，再 `sudo systemctl daemon-reload &&
-  sudo systemctl enable --now rclaw-webdav.service`。
-- 用 Certbot 时，续期后要重新加载证书：在续期成功的 **deploy hook** 里执行
-  `systemctl restart rclaw-webdav.service`（rclone 不会自己重读证书；重启会短暂断开同步，
-  客户端会退避重连）。
-- **已知限制**：rclone 的 WebDAV `PUT` 把 `If-None-Match` 当普通覆盖处理（不实现条件
-  创建）。RClaw 用独立的关闭墓碑兜底，正常使用不受影响；但只认兼容标记的旧版客户端在
-  "重置同步空间"与另一台设备迟到创建并发的极端情况下可能仍看到旧空间。对一致性要求高的
-  场景请用 Apache（下一节），或通过第 1 节双写验收的对象存储。
-
-## 4. 方案 B：Apache httpd + mod_dav（最标准，条件创建完整）
-
-> 阿里云 ECS（Alibaba Cloud Linux / Ubuntu / Debian）：仓库里的
-> `scripts/deploy-rclaw-webdav-aliyun.sh` 配置 Apache WebDAV——装包、建目录与账号、自签证书、
-> SELinux/firewalld 都做完。**首次建账号或提供 `RCLAW_PASS` 时**会跑本机自检（PROPFIND、
-> MKCOL、条件创建双写 + 读回）；输出「未自检」时，按第 1 节手动补做双写和读回验收。
-> 之后用脚本打印的地址、账号和证书指纹配置客户端；脚本头注释里有可选环境变量
-> （`RCLAW_ALLOW_IPS` 会自动放行本机回环，客户端来源要自己填）。
->
-> **阿里云安全组**（脚本跑完必须做，否则外网连不上）：控制台 → `ECS` → 实例 → 该实例的
-> 「安全组」→「配置规则」→ 入方向 → 手动添加：协议 `TCP`、端口范围 `8443/8443`（脚本改了
-> `RCLAW_PORT` 就填对应端口）、授权对象填**各客户端的可信公网出口 IP/CIDR**（单个地址写
-> `x.x.x.x/32`）。出口 IP 经常变（换网络、运营商 NAT）时，按第 10 节用私有组网，不要图省事
-> 开 `0.0.0.0/0`——那等于把这个只靠 Basic 认证的私人 WebDAV 暴露给全网。
-> 云服务器是**两层**防火墙：云平台安全组 + 机内 firewalld/ufw，两边都要放行。
+### 4.3 Apache httpd + mod_dav（条件创建完整）
 
 ```apache
 LoadModule dav_module      modules/mod_dav.so
 LoadModule dav_fs_module   modules/mod_dav_fs.so
 LoadModule ssl_module      modules/mod_ssl.so
 
-# DAV 锁数据库：必须在导出目录之外，运行用户可写
 DavLockDB /var/lib/rclaw-dav/DavLock
 
 <VirtualHost *:443>
@@ -160,24 +195,19 @@ DavLockDB /var/lib/rclaw-dav/DavLock
         AuthName "RClaw Sync"
         AuthUserFile /etc/apache2/rclaw.htpasswd
         Require valid-user
-        # DAV 的 XML 请求另有 LimitXMLRequestBody 上限；同步对象作为 PUT 请求体传输，
-        # 不归它管。对象上传的有效上限请在实际 Apache 版本与所有代理上核对（见第 1、9 节）。
     </Directory>
 </VirtualHost>
 ```
 
-- 先建好 `/var/lib/rclaw-dav` 和 `/srv/rclaw-sync`，让 Apache 的运行用户（Debian/Ubuntu
-  上是 `www-data`）可写这两个目录。发行版若已配置可写的 DAV 锁库，可沿用。
-- 创建账号：`htpasswd -c /etc/apache2/rclaw.htpasswd rclaw`。
-- 客户端地址填：`https://sync.example.com/rclaw/`（末尾斜杠会自动补齐，见第 9 节）。
-- Apache 2.4 的 mod_dav 实现了 `If-None-Match` 条件创建，是这里条件语义最完整的方案。
+先让 Apache 运行用户可写 `/var/lib/rclaw-dav` 和 `/srv/rclaw-sync`；`htpasswd -c /etc/apache2/rclaw.htpasswd rclaw` 建账号；客户端地址填 `https://sync.example.com/rclaw/`。Apache 2.4 的 mod_dav 实现条件创建，是这里语义最完整的方案。
 
-## 5. 方案 C：Caddy（自动 HTTPS）+ webdav 插件
+阿里云 ECS 还要在控制台安全组放行**实际使用的端口**（本示例是 443；仓库 `scripts/deploy-rclaw-webdav-aliyun.sh` 默认 8443，按其端口填），授权对象填各客户端的可信公网 IP/CIDR；只开机器内防火墙不够。
 
-`webdav` 指令来自第三方插件，需要带插件构建，并确认实际运行的二进制是 Caddy 2.8+：
+### 4.4 Caddy + webdav 插件
 
 ```bash
 xcaddy build --with github.com/mholt/caddy-webdav
+caddy hash-password --algorithm bcrypt
 ```
 
 ```caddyfile
@@ -192,285 +222,89 @@ sync.example.com {
 }
 ```
 
-先运行 `caddy hash-password --algorithm bcrypt` 交互输入密码，然后把上面那行里的
-`BCRYPT_HASH` **整个替换**为命令输出的一整行哈希（保留输出自带的前缀，不要再加
-`$2a$14$`）。占位符不能带空格或说明文字，否则 Caddy 会把它们当成多余参数拒绝加载。
+`BCRYPT_HASH` 用上一条命令的完整输出整行替换，不要保留占位符或额外空格。预建 `/srv/rclaw-sync` 并给 Caddy 运行用户读写权限。需要正确的 A/AAAA 记录与 ACME 入口；不方便开放 80/443 时用 DNS-01（还要加对应 `caddy-dns` 模块）。**限制**：该插件同样把 `If-None-Match` 当普通覆盖，与 rclone 相同；一致性要求高时用 Apache 或对象存储。
 
-- 预建 `/srv/rclaw-sync` 并授予 Caddy 运行用户读写权限；插件从 `root` 取目录。
-- 公网证书要求正确的 A/AAAA 记录和可达的 ACME 验证入口（HTTP-01 用 TCP 80，
-  TLS-ALPN-01 用 TCP 443）。不方便开放验证入口时用 DNS-01：`xcaddy` 除了
-  `github.com/mholt/caddy-webdav` 还要加入对应的 `caddy-dns` provider 模块，在站点的
-  `tls` 块按该模块文档配置 `dns <provider> ...`，并让运行中的 Caddy 能取得有权修改
-  挑战记录的 DNS 凭据；也可以直接部署一张已签发、客户端能验证的证书。
-- **已知限制**：该插件的 `PUT` 同样委托给 Go 的 WebDAV 实现，`If-None-Match` 被当成普通
-  覆盖（与 rclone 相同的限制），一致性要求高时用 Apache，或用通过第 1 节双写验收的对象存储
-  （阿里云 OSS 勾选 OSS 开关后可用，见第 6 节）。
-
-## 6. 方案 D：现成网盘 / NAS
+### 4.5 现成网盘 / NAS
 
 | 服务 | 客户端填的地址 | 备注 |
 |---|---|---|
-| 坚果云 | `https://dav.jianguoyun.com/dav/<目录>/` | 用"应用密码"；先查当前套餐的请求频率、月流量、单次列表条数与上传上限，首次同步可能耗用较多配额 |
+| 坚果云 | `https://dav.jianguoyun.com/dav/<目录>/` | 用应用专用密码；先查套餐的请求频率、流量、列表条数与上传上限 |
 | Nextcloud | `https://host/remote.php/dav/files/<用户名>/<目录>/` | 用应用密码；部署在子路径时保留安装路径 |
-| AList | `https://host/dav/<挂载路径>/` | 确认驱动支持相关操作，并按版本给账号开放 WebDAV 读取与管理、建目录/上传、删除权限 |
-| 群晖 WebDAV Server | `https://host:5006/<共享文件夹>/` | 套件里开启 HTTPS（默认 HTTPS 5006 / HTTP 5005，以套件实际设置为准）；账号要获准使用套件并对共享文件夹有读写权限 |
-| 阿里云 OSS / 腾讯 COS / R2 / MinIO | —— | 走 `s3` 后端，不是 WebDAV；见下 |
+| AList | `https://host/dav/<挂载路径>/` | 确认驱动支持相关操作，并开放 WebDAV 读取 / 管理、建目录 / 上传、删除权限 |
+| 群晖 WebDAV Server | `https://host:5006/<共享文件夹>/` | 套件里开启 HTTPS；账号要能使用套件并读写共享文件夹 |
 
-**对象存储（S3 兼容）**：RClaw 固定使用 **AWS SigV4**、**ListObjectsV2**、
-GetObject / PutObject / DeleteObject，以及创建空间用的条件 `PutObject`
-（`If-None-Match: *`）。按厂商文档填 S3 API 服务地址、区域、桶名与专用访问密钥：
-
-- **阿里云 OSS：在 S3 表单里勾选「阿里云 OSS（用 x-oss-forbid-overwrite 防覆盖）」。**
-  OSS 的 `PutObject` 会直接拒绝标准条件头（`If-None-Match` 等返回 `400
-  NotImplemented`，官方错误码 0017-00000245），所以 RClaw 在这个模式下改用 OSS 专有的
-  `x-oss-forbid-overwrite: true` 做「仅创建」（已存在返回 409 `FileAlreadyExists`）。
-  按下面填：
-  1. **服务地址**：`https://s3.oss-cn-hangzhou.aliyuncs.com`（换成你的地域；这是 **S3
-     兼容端点**，不是普通 OSS 端点，也不要带桶名或路径）。设备在**同地域 ECS** 上时可换
-     `-internal` 端点，但不经过 ECS 的客户端用不了内网端点。
-  2. **区域**：填**区域 ID** `cn-hangzhou`（不是端点里的 `oss-cn-hangzhou`）。RClaw 把它
-     原样写进 SigV4 的签名范围，填错会 `SignatureDoesNotMatch`。
-  3. **桶**：`从未开启/暂停过版本控制`——开启过之后 `x-oss-forbid-overwrite` 会失效
-     （允许覆盖），「仅创建」就不成立了。**这是 OSS 上线的硬条件**。
-  4. **不要勾**「路径风格的地址」：OSS 只支持虚拟主机式。
-  5. **账号**：先确认该账号能用 S3 兼容的 V4 签名（未开通时请求报 `0002-00000033`，
-     要联系阿里云技术支持开通）。
-  6. **权限**（RAM 子账号，最小集）：`oss:ListObjects` 授在**桶** ARN 上、用条件
-     `oss:Prefix` 限制到桶内目录（例如 `rclaw/*`）——RClaw 是在桶路径上带 `prefix` 列举的，
-     只授对象前缀会「列目录」失败；对象 ARN `<bucket>/rclaw/*` 授 `oss:GetObject` /
-     `oss:PutObject` / `oss:DeleteObject`，范围要覆盖 `selftest/` 和空间对象。
-  7. **2025-03-20 之后开通的账号**：访问**中国内地桶的默认公网域名**做数据 API 会被拒
-     （`400 PublicEndpointForbidden`）。这时要用自定义域名，而且注意 RClaw 会按虚拟主机式
-     **在填写的域名前再拼桶名**：桶 `rclaw-sync`、填 `https://oss.example.com`，实际请求的是
-     `https://rclaw-sync.oss.example.com`——OSS 绑定、CNAME 和证书都要按这个主机名配置。
-  8. **ETag 大小写**：OSS 返回的 ETag 是**大写**（S3 是小写）。RClaw 只把它当不透明的
-     版本串、只在同一个后端内比较，不依赖大小写；排障时不要按大小写去比对。
-  9. **版本**：OSS 空间的所有设备都要用**包含该开关的构建**（当前分支自 `ddf28d6` 起；
-     正式版从下一个包含它的发布开始）——`v2.8.34` 的正式包早于这个功能，装它仍会发
-     `If-None-Match` 被 400 拒绝。不勾这个选项时，OSS 会让**创建空间直接失败**（不是退化成
-     墓碑兜底）。
-  验证：在隔离前缀下跑手动验收（会写一个几十字节的对象再删）：
-
-  ```bash
-  # 先按实际配置导出（值用引号，不要留 <> 尖括号：shell 会当成重定向）
-  export RCLAW_OSS_ENDPOINT="https://s3.oss-cn-hangzhou.aliyuncs.com"
-  export RCLAW_OSS_REGION="cn-hangzhou"
-  export RCLAW_OSS_BUCKET="你的桶"
-  export RCLAW_OSS_ACCESS_KEY_ID="你的AK"
-  export RCLAW_OSS_SECRET_KEY="你的SK"
-  # 探针目录要落在 RAM 授权的前缀里：改成你的「桶内目录」（ROS 模板输出的 Prefix，
-  # 或手填时与 RClaw 表单里的桶内目录一致）
-  rclaw_ros_prefix='rclaw'
-  export RCLAW_OSS_PREFIX="${rclaw_ros_prefix}/acceptance-$(date +%s)-$$"
-
-  RCLAW_OSS_PATH_STYLE=0 RCLAW_OSS_FORBID_OVERWRITE=1 \
-    cargo test -p rclaw-sync --test oss_conditional -- --ignored --nocapture
-  ```
-
-  通过的标准是：第一次写入成功；第二次被拒、状态码是 **409** 且错误码是完整的
-  `FileAlreadyExists`；读回仍是第一次的内容。桶开过版本控制时第二次会成功，验收会明确失败。
-  默认公网端点被限制时，把 `RCLAW_OSS_ENDPOINT` 设成 RClaw 表单里填的**不带桶名**的地址
-  （按本节第 7 点）：桶 `rclaw-sync`、填 `https://oss.example.com`，并为实际请求主机
-  `rclaw-sync.oss.example.com` 配置 OSS 域名绑定、CNAME、证书（内地还需备案），再跑同一套
-  验收命令——不要直接把已绑定的桶域名填进 `RCLAW_OSS_ENDPOINT`（虚拟主机式会再加一次桶名）。
-- **一键创建 OSS（ROS 模板）**：仓库里的 `scripts/aliyun-oss-rclaw-stack.yml` 是资源编排
-  模板，导入后自动建好：私有桶（**不开启版本控制**、阻止公共访问）、RAM 子账号、最小权限
-  策略（`oss:ListObjects` 授桶 + `oss:Prefix` 限制到目录；目录下对象读写删）、以及该子账号
-  的 AccessKey。
-
-  前置条件（与模板是否成功无关，但要先确认）：账号已开通 OSS 的 S3 兼容 V4 签名（报
-  `0002-00000033` 要联系技术支持）；默认公网端点在 2025-03-20 之后新开通 OSS 的账号上访问
-  中国内地桶可能被拒（`PublicEndpointForbidden`），此时用自定义域名，或从同地域可访问 OSS
-  内网的 VPC 内客户端（ECS/函数计算等）用 `OssInternalEndpoint`。
-
-  1. 在 ROS 控制台选好**目标地域**（桶建在那里），进入「资源栈 → 创建资源栈 → 选择已有模板
-     → 输入模板」，把模板内容粘贴到 ROS 页签。
-  2. 填**资源栈名称**和全局唯一的 `BucketName`；`Prefix`、`UserName`、`PolicyName` 默认
-     `rclaw`、`rclaw-oss`、`rclaw-oss-sync`（同账号里重名就换一个）。
-  3. 确认当前部署身份（或栈执行角色）有权：建 OSS 桶（`oss:PutBucket`）、开桶级阻止公共
-     访问（`oss:PutBucketPublicAccessBlock`）、创建 RAM 用户/自定义策略/策略关联、创建
-     AccessKey；在「检查并确认」页点「预览模板资源」（或 `ValidateTemplate`）再创建。
-  4. 创建完成后在「输出」里复制 Bucket / Endpoint / Region / Prefix / AK。**这个输出里有
-     长期有效的 AccessKey Secret**——能查询这个资源栈的 RAM 身份都能看到它（包括拥有
-     `AliyunROSReadOnlyAccess` 的人），别把输出发到聊天/工单/截图/仓库。
-  5. **先把模板生成的那对密钥换掉**：在 RAM 控制台给这个子账号再新建一对 AccessKey，
-     并确认新密钥可用。**停用旧密钥要满足条件**：没有设备还在用旧密钥时才禁用/删除；
-     已有设备用旧密钥的，先把各设备切到新密钥、确认同步正常，再禁用旧的。**填表单和跑
-     验收都用新密钥**——模板输出里的 AK 只当作"拿到这个子账号"的过渡，不要长期使用。
-     怀疑泄露时立即禁用（不等设备切换）。
-  6. 用管理身份核对：OSS 控制台该桶「版本控制=未开启、读写权限=私有、阻止公共访问=已开启」；
-     RAM 里策略已附加给新用户、内容只有上面那几项权限。
-  7. 回到本节**上方**的「阿里云 OSS」使用说明与双写验收命令：勾「阿里云 OSS」，用**第 5 步
-     的新 AccessKey ID/Secret** 填表单；探针前缀用**你这个栈的 `Prefix` 输出**（命令里的
-     `rclaw_ros_prefix`）。
-  > 这个模板只在本地做过 YAML 结构/字段检查，**没有在真实账号里执行过**，也没有经过 ROS 的
-  > 资源属性校验；请按第 3 步先预览/校验，再按第 7 步完成六项自检、空空间创建/加入与双写
-  > 验收。
-- **COS**：2024-01-01 之后创建的桶必须关闭路径式寻址，更早的桶也推荐关闭。
-- 自检通过不等于条件写可用：先用同一套配置**实际创建并加入一个空空间**，再按第 1 节做
-  双写读回验收（创建/加入只证明条件请求被接受，不证明已有对象不会被覆盖；OSS 的完整验收
-  命令见上）。
-
-## 7. RClaw 端配置（各设备按需）
+## 5. RClaw 端创建与加入
 
 第一台设备（创建）：
 
-1. 打开「多端同步」→「创建同步空间」。
-2. 存储类型选 **WebDAV**：填「地址」「用户名」「密码」；局域网 `http://` 勾选"允许不
-   加密的 http 连接"（勾选前先看第 8 节的凭据风险）。
-   选 **S3**：先在云端建好桶。「服务地址（Endpoint）」填**不带桶名、不带路径**的 S3 API
-   端点（例如 `https://s3.example.com:9000`）；再填「区域（Region）」「桶名」「桶内目录
-   （可不填）」「Access Key ID」「Secret Access Key」；按实际后端设置「路径风格的地址
-   （path-style）」（用 IP 作服务地址时勾上）。**阿里云 OSS 还要勾选「阿里云 OSS（用
-   x-oss-forbid-overwrite 防覆盖）」，并且不要勾路径风格**（OSS 只支持虚拟主机式；桶也不能
-   开启过版本控制，见第 6 节）。局域网 `http://` 的 S3（如 MinIO）也要在 S3 表单里勾选
-   「允许不加密的 http 连接」，并满足第 8 节的地址范围——不勾会报「公网地址必须使用 HTTPS」。账号权限至少要能桶级列举加对象的读、写、删
-   （AWS：`s3:ListBucket`、`s3:GetObject`、`s3:PutObject`、`s3:DeleteObject`）；如果限制到
-   某个前缀，该根下的 `selftest/` 和空间对象都要放行。
-3. 点「测试连接」。成功时依次显示六项：**建目录并写入、列目录、读回比对、覆盖写、删除、
-   上传 2 MB 的对象**（实际 2 MiB）。配置本身不合法时只显示「连接设置」；操作失败时先处理
-   第一个失败项，后面的不再做。六项通过后仍建议实际创建并加入一个空空间，并按计划使用的
-   上传大小再验收一次。
-4. 「创建同步空间」→ 在「多端同步 → 添加设备」里点「显示配对码」（可显示二维码）。
-   WebDAV 和 S3 都默认把存储地址、账号、密码和相关连接选项装进配对码，可以取消"配对码里
-   带上存储的地址和密码"；取消后另一台设备要自己填存储设置（WebDAV 含明文开关、证书指纹，
-   S3 含区域/桶/前缀/路径风格）。配对码等同于全部同步数据的钥匙：不要截图、不要经聊天
-   软件转发，粘贴用完清空剪贴板。
+1. 「设置 → 多端同步」→「创建同步空间」。
+2. 选存储类型并填连接参数；「测试连接」六项全过后创建。
+3. 「添加设备」里点「显示配对码」（可显示二维码）。
 
 其余设备（加入）：
 
-1. 「多端同步」→「加入同步空间」。
-2. 粘贴配对码到「配对码」输入框，或「从图片识别」一张二维码图片；Android 还可以「拍照
-   扫码」。**配对码自带存储设置时，先核对界面显示的地址/桶是不是你要连的那个**（配对码
-   来自谁，地址就是谁填的）。码里不带存储设置时，按创建时的字段在本机填：WebDAV 填
-   地址、账号及适用的证书/明文设置；S3 填服务地址、区域、桶名、桶内目录、密钥、路径风格
-   和适用的明文设置。
-3. 加入后通常先拉取并合入可用的远端内容，再发布本机存量。如果新设备一直没看到其他设备的
-   日志，首次发布可能先等待约 10 分钟（防止把"别处已有的旧样子"当存量再发出去）。
-4. 首次同步优先用非计费网络；Android 在计费网络上的首次实际同步会要求确认。开启附件后，
-   界面若问已有附件，按需选全部、最近 30 天或都不上传。
+1. 「多端同步」→「加入同步空间」，粘贴配对码或扫码。
+2. 配对码自带存储设置时，先核对界面显示的地址 / 桶是不是你要连的那个；不带存储设置时按创建时的字段手填。
+3. 加入后先拉取并合入远端内容，再发布本机存量；新设备首次发布可能先等约 10 分钟，防止把「别处已有的旧样子」当存量发出去。
+4. 首次同步优先用非计费网络；Android 在计费网络上的首次实际同步会要求确认。
 
-各设备在「同步哪些内容」里独立选择：会话、记忆与每日笔记、人格、附件、技能、智能体定义、
-定时任务。附件需要同时开启会话；定时任务默认在原设备执行，不会因为同步直接在另一台设备
-运行。配置里的 API Key、设备全局权限和 `rclaw.toml` 永远保留在本机；智能体定义里的工具
-限制会随定义同步，放宽限制时要在本机确认。
+各设备在「同步哪些内容」里独立选择范围；附件需要同时开启会话；定时任务默认在原设备执行。CLI 用 `rclaw --sync-join` 粘贴配对码加入，`/sync status` 查看状态（命令行没有会话列表，只同步文件类数据，不同步会话与附件）。
 
-## 8. TLS 与证书
+## 6. TLS 与证书
 
-- 公网：用受信任证书（Let's Encrypt / 商业证书）。RClaw 走系统与内置的公共 CA。
-- **自签证书**：先从服务器控制台或可信管理员处**带外取得**叶证书的 SHA-256 指纹，再在
-  RClaw 点「读取证书」，核对界面显示的指纹与你手上的完全一致，才点「核对过了，信任这张
-  证书」。信任之后只认这一张证书，证书换发后各设备要重新核对。只从连接结果抄指纹再信任
-  会漏掉独立核对这一步。
-- 普通 HTTPS 校验失败时，检查域名、有效期和完整证书链；对象存储没有 WebDAV 的指纹选项，
-  必须用客户端信任的证书链。
-- 明文 HTTP 只允许**解析结果全部**属于这些地址：IPv4 `10/8`、`172.16/12`、`192.168/16`、
-  `127/8`、`169.254/16`；IPv6 `::1`、`fc00::/7`、`fe80::/10`；IPv4 映射 IPv6 按内嵌
-  IPv4 判定。主机名可用，但解析出的每个地址都要合规。
-  **`100.64/10`（CGNAT，Tailscale 常用网段）不算私网**——组网方案请看第 10 节。
-- 即使填的是私网地址，**没勾选**"允许不加密的 http 连接"也会收到"公网地址必须使用 HTTPS"
-  提示。勾选后 Basic 的用户名和密码在请求里是明文过网的：只在可信局域网或受控加密组网
-  里使用。
-- 凭据只随**同源**（协议 + 主机 + 端口）请求发送。跨源的 `GET` 下载会改用不带 WebDAV
-  凭据的 HTTPS 客户端重新取（要求目标允许匿名访问并通过默认 TLS 校验）；跨源写入、列目录
-  和其他 DAV 操作不会被跟随——请让代理把请求直接送到后端。
+- 公网用受信任证书（Let's Encrypt / 商业证书），RClaw 走系统与内置公共 CA。
+- **自签证书**：先从服务器控制台或可信管理员处**带外取得**叶证书的 SHA-256 指纹，再在 RClaw 点「读取证书」，核对界面指纹与手上的完全一致，才点「核对过了，信任这张证书」。信任后只认这一张，换发后各设备重新核对。
+- 对象存储没有 WebDAV 的指纹选项，必须用客户端信任的证书链。
+- 明文 HTTP 只允许解析结果全部属于这些地址：IPv4 `10/8`、`172.16/12`、`192.168/16`、`127/8`、`169.254/16`；IPv6 `::1`、`fc00::/7`、`fe80::/10`。`100.64/10`（CGNAT / Tailscale 常用）**不算私网**。
+- 即使填私网地址，没勾「允许不加密的 http 连接」也会收到「公网地址必须使用 HTTPS」提示；勾选后 Basic 凭据明文过网，只在可信局域网或受控加密组网里使用。
 
-## 9. 常见问题
+## 7. 常见问题
 
 | 现象 | 原因与处理 |
 |---|---|
-| 测试连接 401 / 403 | 用户名或应用密码不对；账号没有该目录权限；服务端禁了 `PUT`/`PROPFIND`。按失败步骤检查 Basic 凭据与对应目录权限 |
-| 测试连接 404，或"列目录里没有刚写入的对象" | 地址不是刚建的专用目录，或代理没把 DAV 路由到后端。客户端会自动补末尾斜杠，手补 `/` 不解决 404 |
-| 测试连接 409 / "上级目录不存在" | 父目录缺失：客户端只补建有限层级。先在服务端建好存储根与父目录，再确认 `MKCOL`/`PUT` 送到正确后端 |
-| OSS 报 `0002-00000033` | 账号没开通 S3 兼容的 V4 签名：联系阿里云技术支持开通，或改用 Apache WebDAV |
-| OSS 报 `PublicEndpointForbidden` | 2025-03-20 之后开通的账号访问内地桶的默认公网域名受限：用自定义域名（按 `<bucket>.<域名>` 绑定并配证书），或在同地域 VPC 内用 `-internal` 端点 |
-| OSS 报 `NotImplemented`（400） | 没勾「阿里云 OSS」开关，客户端发的仍是 `If-None-Match`（见第 6 节） |
-| OSS 上第二次写同一对象仍成功 | 桶开启/暂停过版本控制，`x-oss-forbid-overwrite` 失效；换一个从未开过版本控制的桶 |
-| 提示"这个地址不支持 WebDAV（服务端拒绝了 PROPFIND），请检查地址" | 路由不对，或服务端缺 DAV 扩展模块（如 nginx 自带 dav 模块不支持 `PROPFIND`，换 Apache / Caddy / rclone） |
-| 提示"公网地址必须使用 HTTPS" | 没勾选允许明文，或指定 IP / 域名的**任一 DNS 解析地址**超出第 8 节允许范围。改用 HTTPS，或让地址及所有解析结果符合第 8 节并勾选允许明文 |
-| 提示证书错误 | 自签证书没带外核对并信任指纹，或指纹已变；公网证书检查域名/有效期/证书链 |
-| 大附件传不上去 / HTTP 413 | 服务端、反代或隧道的请求体上限按**密文对象**计（默认单附件 50 MiB 原文）且要覆盖汇总包；报告 413 时查整条链路的上限。也可能是超过 RClaw 本地上限 |
-| 上传停滞或一直等响应 | 先分清三种：**建连**失败约 20 秒超时；上传对象没有固定总时长，但**进度停滞约 60 秒**判超时（大文件慢网络不受总时长限制）；请求体交完后等响应的时限随对象大小增加、**最多 15 分钟**。分别检查网络/端口、上传链路上的服务端落盘与代理超时、后端响应 |
-| 重置后旧设备还能打开旧空间 | 条件创建被服务端忽略：rclone / Caddy 插件都有这个限制，改用 Apache，或用通过第 1 节双写验收的对象存储；并确认旧设备已升级 RClaw。OSS 要勾选「阿里云 OSS」开关，否则会被 400 拒绝（见第 6 节） |
-| 同步偶尔慢/停 | 服务端不可达时会退避重试：普通网络错误从 5 秒起指数退避、最长 5 分钟；429/503 按 `Retry-After` 处理——同步轮把服务端给的时长限制在 **5 秒至 15 分钟**，没给出有效值时按普通退避。恢复后不会收到推送，靠后续重试或下一次同步触发继续。前台默认每 60 秒轮询；Android 后台默认每 15 分钟且只在非计费网络做定时轮询。证书、权限或地址错误要先把配置改对 |
+| 测试连接 401 / 403 | S3：Access Key / Secret 不对，或 RAM 没有桶级列举与对象读写删权限；WebDAV：用户名 / 应用密码不对，或账号没有该目录权限 |
+| 提示「公网地址必须使用 HTTPS」 | 没勾允许明文，或地址的任一 DNS 解析结果超出第 6 节范围 |
+| 提示证书错误 | 自签证书没带外核对并信任指纹，或指纹已变；公网证书检查域名 / 有效期 / 证书链 |
+| 大附件传不上去 / HTTP 413 | 服务端、反代或隧道的请求体上限按密文对象计（默认单附件 50 MiB 原文），且要覆盖汇总包 |
+| 上传停滞或一直等响应 | 建连失败约 20 秒超时；上传进度停滞约 60 秒判超时；请求体交完后等响应最多 15 分钟。分别查网络 / 端口、服务端落盘与代理超时 |
+| 同步偶尔慢 / 停 | 服务端不可达会退避重试（普通错误 5 秒起、最长 5 分钟；429/503 按 `Retry-After`，限制在 5 秒至 15 分钟）。恢复后靠后续重试或下一次同步继续 |
+| OSS 报 `0002-00000033` | 当前 OSS 默认支持 S3 兼容 API（AWS Signature V4）；先检查 Endpoint 是否为 S3 兼容端点、账号状态是否正常，仍失败可改用 Apache WebDAV |
+| OSS 报 `PublicEndpointForbidden` | 2025-03-20 后开通的账号访问内地桶默认公网域名受限：用自定义域名（按 `<bucket>.<域名>` 绑定并配证书），或同地域 VPC 用 `-internal` 端点 |
+| OSS 报 `NotImplemented`（400） | 没勾「阿里云 OSS」开关，客户端发的仍是 `If-None-Match` |
+| OSS 上第二次写同一对象仍成功 | 桶开启 / 暂停过版本控制，`x-oss-forbid-overwrite` 失效；换一个从未开过版本控制的桶 |
+| 测试连接 404，或「列目录里没有刚写入的对象」 | 地址不是刚建的专用目录，或代理没把 DAV 路由到后端；客户端会自动补末尾斜杠 |
+| 测试连接 409 /「上级目录不存在」 | 父目录缺失；先在服务端建好存储根与父目录，再确认 `MKCOL` / `PUT` 送到正确后端 |
+| 提示「这个地址不支持 WebDAV」或 `PROPFIND` 失败 | 路由不对，或服务端缺 DAV 模块（nginx 自带 dav 不支持 `PROPFIND`，换 Apache / Caddy / rclone） |
+| 重置后旧设备还能打开旧空间 | 条件创建被服务端忽略：rclone / Caddy 插件都有这个限制；改用 Apache 或通过双写验收的对象存储，并升级旧设备 |
 
-## 10. 没有公网 IP 怎么办（家庭电脑 / NAS / 手机）
+## 8. 没有公网 IP 怎么办
 
-存储服务器可以是家里的电脑、NAS 甚至手机，只要**同步时**设备能连上它。无论选下面哪种
-方式，**每台设备都要从它实际使用的网络完成六项自检**（家里 Wi-Fi、公司网、蜂窝网各验
-一次，出口不同可能被防火墙或运营商挡）。自检入口：用**不带存储设置**的配对码时，加入页
-填好存储后可以直接点「测试连接」；用**带存储设置**的配对码时，加入页只显示地址和加入
-按钮，加入后到「多端同步 → 存储 → 修改」点「测试连接」，验完点「取消」即可（不改配置），
-要加入前就验收就改用不带存储设置的配对码。
+存储服务器可以是家里的电脑、NAS 甚至手机，只要**同步时**设备能连上它。每台设备都要从它实际使用的网络完成一次「测试连接」。
 
-常见做法：
+1. **组网（推荐）**：Tailscale / ZeroTier / WireGuard 把设备放进同一个虚拟局域网，填服务真实可达的虚拟 IP。Tailscale 的 `100.64/10` 不在私网判定里：启用 MagicDNS + HTTPS，用 `Serve` 代理到 `https://<机器>.<tailnet>.ts.net/`，或给 DAV 监听器部署该证书。
+2. **隧道**：Cloudflare Tunnel / frp / ngrok 把本机 WebDAV 映射到公网域名。注意请求体大小、超时和并发限制；额外访问控制必须对客户端透明（RClaw 无法完成浏览器登录 / 验证码 / 专用请求头认证），保留专用 Basic Auth，再用私有组网或来源 IP 规则限制。
+3. **IPv6**：服务端有公网可路由 IPv6、DAV 监听该地址、客户端实际可达，三点同时满足；配 AAAA + DDNS + 防火墙放行，仍然用 HTTPS。
+4. **路由器端口映射**：需要公网 IPv4；先确认 WAN 地址可入站（不少宽带是 CGNAT）。
+5. **手机当服务器**：临时可用，受 Doze / 省电 / 后台限制，不适合长期；长期用 NAS / 迷你主机 7×24。
 
-1. **组网（推荐）**：Tailscale / ZeroTier / WireGuard 把设备放进同一个虚拟局域网。
-   - WireGuard / ZeroTier 的虚拟网段由实际配置决定（常见是 `10.x` / `172.16-31.x`），
-     选与现网不冲突的网段；组网后填服务真实可达的虚拟 IP。裸 WireGuard 还需要一个对端
-     可达的 UDP 入口（公网端口映射或中继）。
-   - Tailscale 的 `100.64/10` **不在** RClaw 的私网判定里：在 Tailscale 里启用 MagicDNS
-     与 HTTPS，用 `Serve` 把本地 DAV 代理到 `https://<机器>.<tailnet>.ts.net/`，或直接给
-     DAV 监听器部署该证书。只有 DAV 监听 Tailscale 的 ULA IPv6 且两端可达时，才能用其
-     字面地址配合明文开关。
-2. **隧道**：Cloudflare Tunnel / frp / ngrok 把本机 WebDAV 映射到公网域名。
-   - 不需要公网 IP；注意隧道对请求体大小、超时和并发的限制（Cloudflare 免费档单请求
-     100 MB，且站点可以调低）。
-   - **额外访问控制必须对客户端透明**：普通 RClaw 请求无法完成浏览器登录、验证码或
-     Cloudflare Access 服务令牌那种专用请求头认证。保留专用 Basic Auth，再加限制时用
-     私有组网或来源 IP 规则这类网络层手段。
-   - frp 需要一台可公网访问的 `frps` 作中继，对客户端提供 HTTPS。
-3. **IPv6**：家里宽带和手机蜂窝都有 IPv6 时用直连——但要同时满足三点：**服务端有公网
-   可路由的 IPv6 地址、DAV（或代理）监听该地址、客户端到该地址实际可达**；再配 AAAA
-   记录 + DDNS + 防火墙放行端口，并且仍然用 HTTPS。只有"有 IPv6"不足以确认这三项。
-4. **路由器端口映射**：需要公网 IPv4；先检查实际 WAN 地址是否可入站（不少家庭宽带是
-   CGNAT，拿不到）。同一域名在内外网都用时，两边都要验证实际可达性。
-5. **手机当服务器**：临时可用（Android 上的 WebDAV Server 类应用 + 组网），但受 Doze、
-   省电和后台限制，不适合长期。长期方案用 NAS / 迷你主机 7×24。
+家里电脑睡眠 / 关机时同步暂停（客户端退避重试，恢复后继续）；动态 IP 用 DDNS 或组网工具解决。
 
-注意：家里电脑睡眠/关机时同步会暂停（客户端退避重试，恢复后继续）；动态 IP 用 DDNS 或
-组网工具解决。
+## 9. 检查清单与备份
 
-## 11. 部署检查清单
-
-- [ ] WebDAV 目录专用、可写，父目录存在；运行用户对该目录和 DAV 锁库有写权限
-- [ ] 代理保留 DAV 方法、`Depth`、`Authorization`、`If-None-Match` 和请求体；同步路径
-      绕过缓存（含读缓存）
-- [ ] 目录列表和对象长度查询都能通过（`Depth: 1/0`，DAV XML 带 `getcontentlength`）
-- [ ] HTTPS 证书有效（或已**带外核对**并固定 WebDAV 证书指纹）
-- [ ] 账号权限：WebDAV 专用账号 / 应用密码能列目录、读取、建目录、写入和删除；S3 访问
-      密钥有桶级 `s3:ListBucket`——若用 `s3:prefix` 限定，要允许 `selftest/` 和空间目录下
-      各子前缀（桶内目录为 `rclaw` 时可用 `StringLike` 匹配 `rclaw/*`，只放行目录本身会在
-      自检「列目录」处 403），同一范围内的 `selftest/` 对象和空间对象可读、写、删
-- [ ] 请求体上限按密文对象核对，并覆盖汇总包；按计划上限实际传过一个大对象
-- [ ] 条件创建已验收（第二次 `PUT If-None-Match: *` 返回 412、读回仍是第一次的内容；
-      OSS 模式下对应的是 409 `FileAlreadyExists`），或已知服务端不实现并接受墓碑兜底的边界
-- [ ] 用 OSS 时：勾选「阿里云 OSS」开关、桶从未开启过版本控制、未勾路径风格；服务地址是
-      S3 兼容端点、区域填 `cn-hangzhou` 这种区域 ID；账号已开通 S3 V4 签名；RAM 授权
-      `oss:ListObjects`（桶 ARN + `oss:Prefix`）与对象读写删；所有设备用**包含该开关的构建**
-      （当前分支自 `ddf28d6` 起；`v2.8.34` 正式包没有它）；在授权前缀下跑双写验收（409 +
-      `FileAlreadyExists`、读回第一次内容）
-- [ ] 防火墙只放行需要的端口；公网暴露时限制来源 IP。云服务器要放行**两处**：云控制台的
-      安全组（如阿里云 ECS 的 入方向规则）和机内 firewalld/ufw
+- [ ] 专用目录 / 桶前缀、专用账号；父目录存在；运行用户对目录与 DAV 锁库有写权限
+- [ ] 代理保留 S3 / WebDAV 方法、`Depth`、`Authorization`、`If-None-Match` 和请求体；同步路径绕过缓存
+- [ ] HTTPS 证书有效，或自签证书已**带外核对**并固定指纹
+- [ ] 账号权限：S3 有桶级 `ListBucket` 与对象读写删（限前缀时覆盖 `selftest/` 和空间目录）；WebDAV 能列目录 / 读 / 建目录 / 写 / 删
+- [ ] 请求体上限按密文对象核对，并覆盖汇总包；实际传过一个大对象
+- [ ] OSS：勾选「阿里云 OSS」、桶从未开启版本控制、未勾 path-style；服务地址是 S3 兼容端点、区域填区域 ID；账号支持 S3 兼容 API 的 AWS Signature V4（当前 OSS 默认支持）；RAM 授权覆盖 `selftest/` 与空间目录；在授权前缀下完成双写验收；资源栈输出的 AK 已轮换（所有设备切到新密钥后再禁用旧密钥）
+- [ ] 目录列表与对象长度查询都能通过（`Depth: 1/0`，DAV XML 带 `getcontentlength`）
+- [ ] 条件创建已验收（第二次 `PUT If-None-Match: *` 返回 412、读回第一次内容；OSS 模式对应 409 `FileAlreadyExists`），或已知服务端不实现并接受墓碑兜底
+- [ ] 防火墙只放行需要的端口；公网暴露时限制来源 IP；云服务器安全组与机内防火墙两处都放行
 - [ ] 在 RClaw 里「测试连接」六项全过，并实际创建 / 加入一个空空间
 - [ ] 第一台设备创建空间后，配对码只在自己设备之间传递
-- [ ] 各设备同步范围按需选择（附件/技能/智能体等），附件记得同时开启会话
-- [ ] 各设备启用操作系统自动校时（时钟偏差会影响"后写者胜"，S3 签名也用本机时间）
-- [ ] 服务端目录有备份策略，按空间状态分别对待：
-      - **关闭前的空间**：用同一时间点的存储快照备份，或在所有写入和清理都暂停时完整复制
-        （普通文件级复制可能跨越 `heads/` 的更新、漏掉它引用的新对象）。按 space_id 单独
-        保存对应的配对码——**不带存储密码**、离线或加密保存，并记下恢复位置和登录方式。
-      - **已关闭的空间**（`space.json` 的 `closed: true` 或存在 `space-closed.json`）：
-        即使密钥匹配，加入也会返回「空间已关闭」；这类副本只作归档，别删标记、别改
-        `closed`，也别把它覆盖回生产根。
-      - **恢复演练**：在隔离、可写的存储根还原**关闭前**的快照（保留 `<space_id>/` 层级），
-        用**空白本机数据根**启动的客户端（避免本机原有数据掩盖缺件）指向它的父根，用
-        **不带存储设置**的配对码加手填地址「加入」；到「同步哪些内容」**开启「会话」与
-        「附件」**（干净客户端默认附件关闭），等拉取完成后抽查一个备份前已知同步完成的
-        会话，并**实际下载、打开**它引用的附件——只看得到会话不能证明附件齐全。
-        「空白」要真的空白：用新系统账号、干净虚拟机或备用设备；Windows 上若用
-        `RCLAW_HOME` 指到临时目录，先确认当前账号的 `%APPDATA%\rclaw` 下没有旧
-        `rclaw.toml`——有的话启动会尝试把旧数据迁进来（整体移动失败时还会复制），演练就
-        带了历史数据。
-        空间重置会换密钥，旧备份只能用旧配对码恢复；Android 禁止应用系统备份，最后一台
-        设备丢失时只有这些材料能恢复。
+- [ ] 各设备按需选择同步范围；附件记得同时开启会话
+- [ ] 各设备启用操作系统自动校时
+- [ ] 服务端有备份策略：
+      - **关闭前的空间**：用同一时间点的存储快照，或在所有写入 / 清理暂停时完整复制（普通文件级复制可能跨 `heads/` 更新、漏掉新对象）。按 `space_id` 保存对应配对码（不带存储密码、离线或加密保存）和恢复位置。
+      - **已关闭的空间**（`space.json` 的 `closed: true` 或存在 `space-closed.json`）：只作归档，别删标记、别改 `closed`，也别覆盖回生产根。
+      - **恢复演练**：在隔离、可写的存储根还原关闭前快照（保留 `<space_id>/` 层级），用空白本机数据根启动客户端，用不带存储设置的配对码加手填地址「加入」，开启「会话」与「附件」，等拉取完成后实际下载并打开一个附件。空间重置会换密钥，旧备份只能用旧配对码恢复。
