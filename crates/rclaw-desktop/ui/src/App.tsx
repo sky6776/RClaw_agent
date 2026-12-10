@@ -365,6 +365,26 @@ export default function App() {
   }, [multiOpen]);
   /** 视图注册的外部删除通知器（codex r2 P2 App:412）：视图未挂载时为 no-op。 */
   const notifyMultiDeletedRef = useRef<(id: string) => void>(() => undefined);
+  /** 视图注册的异步离开调用器（codex r9 P1）：侧栏显式导航等它把取消交给
+   *  后端并接纳后再关页。未注册时为恒 true 的 no-op。 */
+  const leaveInvokerRef = useRef<(() => Promise<boolean>) | null>(null);
+  /** 对比页活动快照（视图经 onBusyChanged 上报）：busy=发送/总结/轮次运行/
+   *  预览签票任一在途；gen=「空闲→忙碌」上升沿计数（codex r3 P1）——异步
+   *  回执（Bot revive/仅本机）的许可绑定到它：旧轮结束又开新轮时 gen 前进，
+   *  旧许可自然过期，不会取消新轮。卸载上报 busy=false（gen 保留）。 */
+  const multiActivityRef = useRef({ busy: false, gen: 0 });
+  /** 前景导航代次（codex r2 P2）：所有**显式**前景入口（侧栏会话/Bot 行、
+   *  新建对话、群聊、对比会话/新建对比）各 +1。异步回执（Bot revive、
+   *  仅本机落库）据此判断「发起后用户是否已有更新的导航意图」——有则放弃
+   *  回执，不覆盖、不清令牌。keepForeground 后台刷新不推进。 */
+  const fgEpochRef = useRef(0);
+  /** 群聊 ⋯ 菜单「重命名」请求（问题 1）：nonce 变化触发 Sidebar 进入该行编辑。 */
+  const roomRenameNonceRef = useRef(0);
+  const [roomRenameRequest, setRoomRenameRequest] = useState<{
+    id: string;
+    name: string;
+    nonce: number;
+  } | null>(null);
   /** 在途新建回执的导航令牌（codex r3 P2 App:389）：普通会话导航/对比页关闭
    *  都会使它失效——迟到的新建回执不得盖住用户已改选的会话或重新拉开视图。 */
   const multiCreatePendingRef = useRef<number | null>(null);
@@ -393,6 +413,10 @@ export default function App() {
    *  **不回落打开旧会话**（防重复点击把旧会话当新会话复用）。 */
   const openNewMultiChat = useCallback(async () => {
     if (multiCreatingRef.current) return;
+    // 显式前景导航（codex r2 P2）：推进代次，让在途的 Bot revive/仅本机
+    // 回执放弃覆盖。放在创建单飞检查**之后**（codex r3 P2）：连点被拦下的
+    // 第二次点击不能推进代次，否则第一次已获许可的回执会被自己弄成过期。
+    fgEpochRef.current += 1;
     // 视图已打开（桌面侧栏可见）：走**当前视图**自己的新建流程（自带离开
     // 守卫，确认后创建并切换）——App 不凭空创建空会话（codex r4 P2 App:401）。
     if (multiOpenRef.current) {
@@ -407,8 +431,12 @@ export default function App() {
     multiCreatePendingRef.current = seqAtStart;
     try {
       const created = await api.multiChatCreate();
-      // Bot revive 在途：等它结算再判定（codex r6 P2 App:4566）。
-      if (reviveGateRef.current) await reviveGateRef.current;
+      // Bot revive 在途：等它结算再判定（codex r6 P2 App:4566 / r3 P2）：
+      // 等待结束后可能已有新闸门（连续打开两个缺行 Bot）——循环等到没有
+      // 闸门为止，避免跳过仍应等待的复活。
+      while (reviveGateRef.current) {
+        await reviveGateRef.current;
+      }
       const pendingValid =
         multiCreatePendingRef.current === seqAtStart &&
         multiNavRef.current === seqAtStart &&
@@ -419,6 +447,8 @@ export default function App() {
         return;
       }
       setDrawerOpen(false);
+      // 同 openMultiChatSession：群聊视图与对比页不叠加（codex r8）。
+      setRoomId(null);
       setMultiTarget(created.id);
       bumpMultiNav();
       setMultiOpen(true);
@@ -433,6 +463,11 @@ export default function App() {
   }, [bumpMultiNav, loadMultiChats]);
   const openMultiChatSession = useCallback(
     (id: string) => {
+      // 显式前景导航：推进代次（同 openNewMultiChat）。
+      fgEpochRef.current += 1;
+      // 群聊视图与对比页同为 z-40 全屏层（codex r8）：同时挂载会叠层，
+      // 抽屉遮罩也挡不住底层。对比页打开即关闭群聊视图。
+      setRoomId(null);
       setDrawerOpen(false);
       setMultiTarget(id);
       bumpMultiNav();
@@ -471,6 +506,104 @@ export default function App() {
     },
     [loadMultiChats],
   );
+  /** 对比页离开许可（codex r1 P1-2/P2-1）：只做 busy 确认、**不关页**——
+   *  「仅本机」标记落库、分享/转发消费等要先拿到许可再动数据，标记/消费
+   *  失败时对比页不被误关。true=许可已取得（含对比页未打开）。 */
+  const approveMultiNav = useCallback((): boolean => {
+    if (!multiOpenRef.current) return true;
+    if (
+      multiActivityRef.current.busy &&
+      !window.confirm("当前对比会话有进行中的请求，切换将取消它，继续？")
+    ) {
+      return false;
+    }
+    return true;
+  }, []);
+  /** 许可快照（codex r3 P1）：绑定对比页的「打开代次 / 页内会话 / 活动代次 /
+   *  前景代次」——异步回执只在四项全部未变时关页；任何一项变化（重开/切换
+   *  会话/又开始了新轮/其它显式导航）都视为许可过期，保留当前页面。 */
+  const captureMultiApproval = useCallback(
+    () => ({
+      fg: fgEpochRef.current,
+      nav: multiNavRef.current,
+      chat: multiActiveRef.current,
+      gen: multiActivityRef.current.gen,
+    }),
+    [],
+  );
+  /**
+   * 许可是否仍然有效：四项快照全部未变。**不含 multiOpen 判断**——许可
+   * 取得时对比页可能本来就是关着的（Bot revive 的常规场景），关页步骤在
+   * 调用侧按 `multiOpenRef.current` 自行决定；期间**重开**对比页会让
+   * multiNav 前进，已由 nav 项拦截。
+   */
+  const multiApprovalStillValid = useCallback(
+    (approval: { fg: number; nav: number; chat: string | null; gen: number }) =>
+      fgEpochRef.current === approval.fg &&
+      multiNavRef.current === approval.nav &&
+      multiActiveRef.current === approval.chat &&
+      multiActivityRef.current.gen === approval.gen,
+    [],
+  );
+  /** 侧栏显式导航越过对比覆盖层（2026-12-09 问题 4）：对比页有在途请求
+   *  （视图经 onBusyChanged 上报）时先确认——确认后关闭视图，视图的卸载
+   *  清理会取消当前会话的在途请求（MultiChatView 卸载 effect 的
+   *  multiChatCancel），与页内 leaveCurrent 的「确认→取消」同语义；拒绝则
+   *  留在对比页，不导航（返回 false，调用方据此中止）。**只用于显式入口**
+   *  （侧栏会话/Bot/群聊行、新建对话、导入落地）；归档/删除后的自动接替
+   *  与 keepForeground 后台刷新不经过它——用户正看着对比页时，后台接替
+   *  不该拉走视图（codex 评审）。nav 同步调用：返回 true 保证已进入导航。 */
+  /** 显式导航越过对比页（问题 4 / codex r8-r10）：空闲直接关闭；忙碌先
+   *  确认，再**等视图把取消交给后端并接纳**后关页——取消失败时导航不提交，
+   *  用户留在本页。返回 Promise<boolean>：true=已准入（nav 会在关闭后执行，
+   *  或已同步执行），false=用户拒绝/许可过期/取消失败。调用方应 await。 */
+  const requestMultiNav = useCallback(
+    (
+      nav?: () => void,
+      pre?: () => boolean,
+      gate?: () => Promise<boolean> | boolean,
+    ): Promise<boolean> => {
+      // 关页前的终判（codex r11 P2）：载荷已被改投/丢弃时不必关页。
+      if (pre && !pre()) return Promise.resolve(false);
+      if (!multiOpenRef.current) {
+        nav?.();
+        return Promise.resolve(true);
+      }
+      if (!multiActivityRef.current.busy) {
+        setMultiOpen(false);
+        nav?.();
+        return Promise.resolve(true);
+      }
+      if (!approveMultiNav()) return Promise.resolve(false);
+      const approval = captureMultiApproval();
+      const invoker = leaveInvokerRef.current;
+      if (!invoker) {
+        setMultiOpen(false);
+        nav?.();
+        return Promise.resolve(true);
+      }
+      return invoker().then((ok) => {
+        if (!ok || !multiApprovalStillValid(approval)) return false;
+        // 终判在**关页前**重跑（codex r12 P2）：取消回执可能等了几秒，
+        // 分享/转发载荷已被改投或丢弃时不再关页。
+        if (pre && !pre()) return false;
+        // 关页前的异步终判（codex r13 dsh P2-3）：等待回执期间新增的未保存
+        // 编辑在这里确认——拒绝时不关页（对比页保持打开，与仅本机分支同
+        // 语义）。确认期间用户又发起导航/重开页面时许可同样作废。
+        const afterGate = gate ? Promise.resolve(gate()) : Promise.resolve(true);
+        return afterGate.then((allowed) => {
+          if (!allowed || !multiApprovalStillValid(approval)) return false;
+          // gate 可能等了一次文件确认（codex r13 dsh P2）：目标存在性在
+          // 关页前再验一次，避免确认期间被同步删除后仍关页。
+          if (pre && !pre()) return false;
+          setMultiOpen(false);
+          nav?.();
+          return true;
+        });
+      });
+    },
+    [approveMultiNav, captureMultiApproval, multiApprovalStillValid],
+  );
   // 侧栏摘要等 agent 就绪再拉（codex r1 P1-2）：挂载时 agent 往往还没启动，
   // multi_chat_list_brief 会报「agent 尚未启动」且摘要请求被静默吞掉——
   // 冷启动后已有对比会话可能一直不显示。就绪翻转即加载（可能已就绪则立即）。
@@ -485,6 +618,34 @@ export default function App() {
   const [roomMenu, setRoomMenu] = useState<{ room: GroupRoom; x: number; y: number } | null>(
     null,
   );
+
+  // 菜单外按下 / Esc 关闭（2026-12-09 问题 2；chatMenu 同款，但外点用
+  // pointerdown——安卓左滑收抽屉不产生 mousedown，菜单会残留在 App 层继续
+  // 可点，codex r1 P2）。roomRow 没有右键处理器，contextmenu 一律视为外部
+  // ——右键别处时旧菜单先关。安卓返回已由 useBackClose 处理，Esc 只补桌面
+  // 键盘。抽屉关闭时同时清菜单与未消费的重命名请求（属于那一次抽屉）。
+  useEffect(() => {
+    if (!roomMenu) return;
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Element | null;
+      if (t?.closest?.("[data-room-menu]")) return;
+      setRoomMenu(null);
+    };
+    const onCtx = (e: MouseEvent) => {
+      const t = e.target as Element | null;
+      if (t?.closest?.("[data-room-menu]")) return;
+      setRoomMenu(null);
+    };
+    // Esc 由 useBackClose 的返回栈统一处理（codex r11 P2）：不再注册第二条
+    // window 监听（输入法组合中的 Esc 也会被全局处理器早退）。
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("contextmenu", onCtx);
+    return () => {
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("contextmenu", onCtx);
+    };
+  }, [roomMenu]);
+
   /** 删除群聊确认（侧栏菜单与设置「智能体」共用）。 */
   const [roomDeleteConfirm, setRoomDeleteConfirm] = useState<{ room: GroupRoom } | null>(null);
   const [botsForRoom, setBotsForRoom] = useState<BotEntry[]>([]);
@@ -546,13 +707,56 @@ ${event.payload.command}
   // Windows TitleBar。Context 下发给 Chat/FilePanel/MediaPreviews/Picker。
   const isMobile = useIsMobile();
   const compactLayout = isMobile || isAndroidDevice();
+  /** 桌面 Esc 的处理在空依赖 effect 里（codex r5 P2）：布局模式取 ref。 */
+  const compactLayoutRef = useRef(compactLayout);
+  compactLayoutRef.current = compactLayout;
   const [drawerOpen, setDrawerOpen] = useState(false);
+  // 抽屉收起（安卓左滑/返回）：清 App 层的群聊菜单与未消费的改名请求——
+  // 否则请求会留到下次打开抽屉才被消费，编辑的对象可能已经变了（codex r1 P2）。
+  useEffect(() => {
+    if (drawerOpen) return;
+    setRoomMenu(null);
+    setRoomRenameRequest(null);
+  }, [drawerOpen]);
   const drawerViaBack = useRef(false);
   const chatWrapRef = useRef<HTMLDivElement | null>(null);
   const [groupCreateOpen, setGroupCreateOpen] = useState(false);
+  /** 建群弹窗代次令牌（codex r5 基线 P1）：打开弹窗时记录 fgEpoch——创建
+   *  回执只在弹窗仍开着且之后没有新的显式导航时才自动打开群聊，否则只刷新
+   *  列表（用户已关闭弹窗/改去设置编辑文件）。 */
+  const groupCreateOpenRef = useRef(false);
+  useEffect(() => {
+    groupCreateOpenRef.current = groupCreateOpen;
+  }, [groupCreateOpen]);
+  const groupCreateFgRef = useRef(0);
+  /** 弹窗实例代次（codex r6 P2）：每次打开 +1 并作为 key 重挂载——旧实例
+   *  的创建回执带自己的代次，重开弹窗后旧回执不得借用新令牌自动开群聊。 */
+  const groupCreateSeqRef = useRef(0);
+  const [groupCreateSeq, setGroupCreateSeq] = useState(0);
   const [importInFlight, setImportInFlight] = useState(false);
   const importLock = useRef(false);
-  const [fileDirty, setFileDirty] = useState(false);
+  const [fileDirty, setFileDirtyState] = useState(false);
+  /** 最新未保存编辑标记（codex r12 P1）：异步导航在等待取消回执/标记落库
+   *  期间可能产生新的未保存修改——最终导航前按 ref 读取当次真实状态并
+   *  重跑离开守卫。 */
+  const fileDirtyRef = useRef(fileDirty);
+  // 不在渲染期回写 fileDirtyRef（codex r13 dsh P2）：被中断/并发提交的
+  // 旧状态渲染会把包装里同步写入的新值覆盖回旧值，gate 会读到旧 false。
+  // 包装 setFileDirty 是唯一写入方，也是唯一权威。
+  /** 未保存编辑状态的版本（保存、再编辑各推进一次，codex r13 dsh P2）：
+   *  入口守卫的确认只覆盖**当时那份**脏状态——等待期间保存后又产生的新
+   *  编辑版本已变，终判需要重新确认。版本在编辑器回调里**同步**推进
+   *  （不走 passive effect，避免合并/延迟导致版本漏涨）。 */
+  const fileDirtyVersionRef = useRef(0);
+  const fileDirtyMirrorRef = useRef(fileDirty);
+  const setFileDirty = useCallback((next: boolean) => {
+    if (fileDirtyMirrorRef.current !== next) {
+      fileDirtyMirrorRef.current = next;
+      fileDirtyRef.current = next;
+      fileDirtyVersionRef.current += 1;
+    }
+    setFileDirtyState(next);
+  }, []);
   const [leaveConfirm, setLeaveConfirm] = useState<{
     after: () => void;
     onCancel?: () => void;
@@ -632,6 +836,32 @@ ${event.payload.command}
 
   const requestLeaveRef = useRef(requestLeave);
   requestLeaveRef.current = requestLeave;
+  /** 异步导航的「等待期间新增未保存编辑」终判（codex r13 dsh P1）：入口
+   *  守卫通过后（dirtyAtEntry=false 表示当时干净），等待取消回执/落库的
+   *  窗口里用户可能开始在设置文件编辑器里编辑——最终关页/切会话前再确认
+   *  一次；入口时已脏（用户刚确认过放弃）则不重复弹窗（dsh P2）。
+   *  经 requestLeaveRef 调用，保证读到当次真实的 fileDirty。 */
+  const makeFileLeaveGate = useCallback(
+    (dirtyAtEntry: boolean, dirtyVerAtEntry: number) =>
+      async (): Promise<boolean> => {
+        if (!(fileDirtyRef.current && settingsRef.current?.section === "files")) {
+          return true;
+        }
+        // 入口脏且此后未保存/再编辑：入口守卫已确认过，不重复弹窗。
+        // 入口干净→等待期间变脏、或入口脏→期间保存后又新编辑（版本变化），
+        // 都要重新确认（codex r13 dsh P2）。
+        if (dirtyAtEntry && fileDirtyVersionRef.current === dirtyVerAtEntry) {
+          return true;
+        }
+        return await new Promise<boolean>((resolve) => {
+          requestLeaveRef.current(
+            () => resolve(true),
+            () => resolve(false),
+          );
+        });
+      },
+    [],
+  );
 
   /** 结算当前离开确认；接受则执行 after，否则执行 onCancel，然后显示排队请求。 */
   const settleLeave = useCallback((accepted: boolean) => {
@@ -650,30 +880,52 @@ ${event.payload.command}
   const handleBack = useCallback((): boolean => {
     const s = settingsRef.current;
     if (s) {
-      if (compactLayout && s.view === "section") setSettings({ ...s, view: "list" });
-      else setSettings(null);
+      // 未保存文件先过离开守卫（codex r4 基线 P1）：与设置内按钮同一语义
+      // ——files 分区有脏文件时先确认，拒绝则留在原页。leaveSettingsRef 在
+      // 本组件后文赋值，回调执行时已就绪。
+      leaveSettingsRef.current(() => {
+        // 设置内离开也是前景导航（codex r7 P2）：推进代次，恢复/revive 的
+        // 迟到回执不得再把用户拉走（与设置内按钮同一约定）。
+        fgEpochRef.current += 1;
+        if (compactLayout && s.view === "section") {
+          setSettings({ ...s, view: "list" });
+        } else {
+          setSettings(null);
+        }
+      });
       return true;
     }
-    if (multiOpenRef.current) {
-      setMultiOpen(false);
-      return true;
-    }
+    // 覆盖层从最上层往下处理（codex r5/r6 基线 P2/P1）：活动盖在对比页
+    // 之上时先关活动——先关对比页会无确认取消其底层在途任务。
     const a = activityRef.current;
     if (a) {
       if (a.view === "detail") backActivityDetail();
       else setActivity(null);
       return true;
     }
-    if (roomIdRef.current) {
-      setRoomId(null);
-      return true;
-    }
+    // 抽屉叠在对比页上时先关抽屉：返回应作用于最上层。
     if (drawerOpenRef.current) {
       if (drawerViaBack.current) {
         void api.appExit().catch(() => {});
         return true;
       }
       closeDrawer();
+      return true;
+    }
+    if (multiOpenRef.current) {
+      // 兜底关闭与页内 requestClose 同一离开守卫（codex r6 P1）：视图的
+      // 返回钩子在 suspendBack 时不注册，这里必须同样确认忙碌的取消。
+      if (
+        multiActivityRef.current.busy &&
+        !window.confirm("当前对比会话有进行中的请求，切换将取消它，继续？")
+      ) {
+        return true;
+      }
+      setMultiOpen(false);
+      return true;
+    }
+    if (roomIdRef.current) {
+      setRoomId(null);
       return true;
     }
     drawerViaBack.current = true;
@@ -689,12 +941,28 @@ ${event.payload.command}
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      // 输入法组合中的 Esc 只取消组合（codex r10 P2）：不进入返回分派，
+      // 免得关掉前景页并丢掉未发送的草稿。
+      if (event.isComposing) return;
       if (dispatchBackKey()) return;
       const s = settingsRef.current;
       if (s) {
         event.preventDefault();
-        if (s.view === "section") setSettings({ ...s, view: "list" });
-        else setSettings(null);
+        // 未保存文件先过离开守卫（codex r4 基线 P1）：与设置内按钮同一
+        // 语义——files 分区有脏文件时先确认，拒绝则留在原页。
+        leaveSettingsRef.current(() => {
+          // 桌面 Esc 直接关闭设置（codex r5 P2）：桌面始终渲染当前分区，
+          // 只把 view 改回 list 仍停在同一页、脏文件还会再问一次。紧凑布局
+          // 保留「分区 → 列表」的层级返回。
+          // 推进前景代次（codex r7 P2）：与设置内按钮一致，迟到恢复回执
+          // 不得再把用户拉走。
+          fgEpochRef.current += 1;
+          if (compactLayoutRef.current && s.view === "section") {
+            setSettings({ ...s, view: "list" });
+          } else {
+            setSettings(null);
+          }
+        });
         return;
       }
       const a = activityRef.current;
@@ -733,6 +1001,63 @@ ${event.payload.command}
     };
   }, [agentState, refreshRooms]);
   const loadBots = useCallback(() => api.botsList(), []);
+
+  /** 同目标改名串行链（codex r1 P2-3）：同一行的连续提交按发起顺序落库。
+   *  群聊改名占 GroupRuns 登记槽——不串行的话后一次提交会撞上「进行中的
+   *  编排」误报；对比改名的 UPDATE 也可能乱序（旧提交最后落库盖掉新名）。
+   *  列表回读（refreshRooms/loadMultiChats 自带序号守卫）留在写链之外。 */
+  const renameQueueRef = useRef<Map<string, Promise<void>>>(new Map());
+  const enqueueRename = useCallback((key: string, run: () => Promise<void>) => {
+    const prev = renameQueueRef.current.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(run);
+    renameQueueRef.current.set(key, next);
+    // 清理用 then(ok, err) 双分支：finally 的派生 Promise 会跟随拒绝，
+    // void 掉后成为未处理拒绝（run 失败时对调用方仍按 rethrow 语义）。
+    const cleanup = () => {
+      if (renameQueueRef.current.get(key) === next) {
+        renameQueueRef.current.delete(key);
+      }
+    };
+    void next.then(cleanup, cleanup);
+    return next;
+  }, []);
+  /** 重命名群聊（2026-12-09 问题 1）：后端校验（长度/配对码/在途编排），
+   *  成功刷新侧栏摘要；开着的群聊视图标题经 rooms 快照即时更新（视图顶栏
+   *  用 nameOverride 显示 App 侧房间名，不重新拉整份历史）。 */
+  const renameRoom = useCallback(
+    (id: string, name: string) =>
+      enqueueRename(`room:${id}`, async () => {
+        try {
+          await api.groupRename(id, name);
+          void refreshRooms();
+        } catch (error) {
+          setErrorToast(String(error));
+          throw error;
+        }
+      }).then(
+        () => true,
+        () => false,
+      ),
+    [enqueueRename, refreshRooms],
+  );
+  /** 重命名对比会话（2026-12-09 问题 1）：成功刷新侧栏 briefs——对比页
+   *  顶栏/页内「会话」面板经 briefs prop 即时显示新名，不推进详情代次。 */
+  const renameMulti = useCallback(
+    (id: string, title: string) =>
+      enqueueRename(`multi:${id}`, async () => {
+        try {
+          await api.multiChatRename(id, title);
+          void loadMultiChats();
+        } catch (error) {
+          setErrorToast(String(error));
+          throw error;
+        }
+      }).then(
+        () => true,
+        () => false,
+      ),
+    [enqueueRename, loadMultiChats],
+  );
   useEffect(() => {
     if (!roomId && !groupCreateOpen) return;
     let alive = true;
@@ -2555,18 +2880,50 @@ ${event.payload.command}
   // 多个空会话并反复切换。桌面菜单点击后立即收起，不需要这层保护；普通新建
   // 是同步的，且分享/转发的「新对话」会紧接着往里追加内容，也不能被拦掉。
   const localChatInFlight = useRef(false);
+  /** 无守卫的普通新建（codex r1 P1-2/P1-3）：给**已取得**对比页许可或不需要
+   *  守卫的调用方复用（分享/转发「新会话」、归档接替）。建号 + prepareChat +
+   *  列表插入；不做「仅本机」标记、不过任何确认。 */
+  const createChatPlain = useCallback(
+    (id: string, keepForeground = false) => {
+      prepareChat(id, keepForeground);
+      setChats((prev) => [
+        { chat_id: id, title: "新对话", updated_at: Date.now(), archived: false },
+        ...prev.filter((c) => c.chat_id !== id),
+      ]);
+    },
+    [prepareChat],
+  );
+
   const newChat = useCallback(
     async (localOnly = false, singleFlight = false) => {
       if (singleFlight) {
         if (localChatInFlight.current) return;
         localChatInFlight.current = true;
       }
+      // 显式前景导航：推进代次（同 openNewMultiChat）。放在单飞检查**之后**
+      // （codex r3 P2）：安卓连点被单飞拦下的第二次点击不能推进代次，否则
+      // 第一次已获许可的回执会被自己的双击弄成过期。
+      fgEpochRef.current += 1;
       // 直接改 ID 的新建也是前景导航（codex r6 P2 App:2734）：撤销在途
       // 对比新建回执，否则迟到回执会盖住刚建的新对话。
       multiCreatePendingRef.current = null;
+      // 入口时的脏文件状态（codex r13 dsh P1/P2）：入口守卫已确认过的旧脏
+      // 不在终判里重复弹窗，只处理等待期间的新增编辑（版本有变也算新增）。
+      const dirtyAtEntry = fileDirtyRef.current;
+      const dirtyVerAtEntry = fileDirtyVersionRef.current;
       try {
-        const id = freshChatId();
         if (localOnly) {
+          // 仅本机（codex r1 P2-1）：**许可先行**——确认被拒时不标记不建号；
+          // 标记失败也不关对比页（旧顺序是确认后立即关页，落库失败时两头
+          // 落空：既没打开新会话，也丢了旧视图）。
+          if (!approveMultiNav()) return;
+          // 许可快照（codex r3 P1）：落库往返期间的前景导航/页内会话/活动
+          // 代次任一变化都视为许可过期。过期回执**整个丢弃**（codex r3 P1）：
+          // 连 createChatPlain 都不做——否则仍会切换底层会话、关掉用户后来
+          // 打开的群聊/设置、丢掉未保存的编辑器内容。仅本机标记是一条无害
+          // 的 kv 记录，会话行要等首条消息才建，丢弃无副作用。
+          const approval = captureMultiApproval();
+          const id = freshChatId();
           try {
             await api.syncSetLocalOnly(id, true);
           } catch (e) {
@@ -2574,17 +2931,52 @@ ${event.payload.command}
             return;
           }
           void loadSyncMarks();
+          if (!multiApprovalStillValid(approval)) return;
+          if (multiOpenRef.current && multiActivityRef.current.busy) {
+            // 忙碌（许可时确认过取消）：等取消被后端接纳再关页（codex r9
+            // P1），且**在 try 内 await**——单飞锁覆盖标记、取消与导航提交
+            //（codex r10 P2：提前释放会让连点把第一次导航弄失效）。
+            const invoker = leaveInvokerRef.current;
+            if (invoker) {
+              const ok = await invoker();
+              if (!ok || !multiApprovalStillValid(approval)) return;
+            }
+          }
+          // 最终导航前的脏文件终判（codex r12 P1 / r13 dsh P1）：入口时干净、
+          // 等待期间才开始编辑的，先确认再关页导航；拒绝则留在原页。
+          if (!(await makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry)())) return;
+          // gate 弹层停留期间许可可能过期（codex r13 dsh P2）：再复核一次。
+          if (!multiApprovalStillValid(approval)) return;
+          setMultiOpen(false);
+          createChatPlain(id);
+          return;
         }
-        prepareChat(id);
-        setChats((prev) => [
-          { chat_id: id, title: "新对话", updated_at: Date.now(), archived: false },
-          ...prev.filter((c) => c.chat_id !== id),
-        ]);
+        // 对比页开着时先越过它（问题 4）：侧栏「新建对话」是显式导航，有
+        // 在途请求先确认，取消被后端接纳后再建号（codex r8-r10）。
+        const id = freshChatId();
+        if (
+          !(await requestMultiNav(
+            () => createChatPlain(id),
+            undefined,
+            // 关页前的脏文件终判（codex r13 dsh P1/P2-3）：拒绝时不关页，
+            // 与仅本机分支同一语义。
+            makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry),
+          ))
+        )
+          return;
       } finally {
         if (singleFlight) localChatInFlight.current = false;
       }
     },
-    [prepareChat, loadSyncMarks],
+    [
+      approveMultiNav,
+      captureMultiApproval,
+      createChatPlain,
+      makeFileLeaveGate,
+      multiApprovalStillValid,
+      requestMultiNav,
+      loadSyncMarks,
+    ],
   );
 
   const archiveChat = useCallback(
@@ -2618,20 +3010,28 @@ ${event.payload.command}
       }
       await refreshChats();
           if (chatId === activeIdRef.current) {
-            setChats((list) => {
-              const next = mostRecentChat(list.filter((c) => !c.archived));
-              if (next) {
-                void openChat(next.chat_id);
-              } else {
-                void newChat();
-              }
-              return list;
-            });
+            // 归档接替在更新器外执行（codex r1 P1-3）：updater 里带副作用既
+            // 不纯，也会让守卫版 newChat 在归档时误关前景对比页。接替是自动
+            // 切换：对比页开着时不该拉走它——走无守卫直建/直开。
+            const next = mostRecentChat(
+              chatsRef.current.filter(
+                (c) => !c.archived && c.chat_id !== chatId,
+              ),
+            );
+            if (next) {
+              // 归档接替是自动切换：keepForeground 只换底层会话，不关闭用户
+              // 后来打开的设置/活动（codex r5 基线 P1）。
+              void openChat(next.chat_id, { keepForeground: true });
+            } else {
+              // 无接替时的空白工作会话同样保留前景（codex r6 基线 P1）：
+              // 否则归档 IPC 期间打开并编辑的文件会被卸载。
+              createChatPlain(freshChatId(), true);
+            }
           }
         })();
       });
     },
-    [activeId, busyByChat, newChat, openChat, refreshChats, requestLeave],
+    [activeId, busyByChat, createChatPlain, openChat, refreshChats, requestLeave],
   );
 
   const restoreChat = useCallback(
@@ -2715,11 +3115,14 @@ ${event.payload.command}
               chatsRef.current.filter((c) => !c.archived && c.chat_id !== chatId),
             );
             if (next) {
-              void openChat(next.chat_id);
+              // 删除接替同归档（codex r5 基线 P1）：keepForeground 只换底层
+              // 会话，不关闭用户后来打开的设置/活动、不丢未保存文件。
+              void openChat(next.chat_id, { keepForeground: true });
             } else {
               // 全部删空：不再自动补「新对话」条目，侧栏显示「暂无会话」；主区挂
               // 一个不进列表的空白工作会话，发出首条消息时 handleSend 会补进列表。
-              prepareChat(freshChatId());
+              // keepForeground 同理由（空白工作会话只是底层占位）。
+              prepareChat(freshChatId(), true);
             }
           }
           bumpChatEpoch(chatId);
@@ -3804,6 +4207,10 @@ ${event.payload.command}
       return;
     }
     requestLeave(() => {
+      // 导航代次快照（codex r4 P2）：导入是异步长操作，期间用户可能已建立
+      // 新的导航意图（打开对比页/其它会话）——过期回执只刷新数据，不硬拉
+      // 当前页。
+      const fgAtImport = fgEpochRef.current;
       setImportBusy(true);
       bundleImportInFlight.current = true;
       file
@@ -3831,6 +4238,8 @@ ${event.payload.command}
           }
           await refreshChats();
           void loadSyncMarks();
+          // 数据已刷新；导航仅在同一批意图仍有效时执行（codex r4 P2）。
+          if (fgEpochRef.current !== fgAtImport) return;
           if (imported.channel === "desktop") openChatChecked(imported.chat_id);
         })
         .catch((e) => setErrorToast(String(e)))
@@ -4050,6 +4459,9 @@ ${event.payload.command}
         // 同一批选择只提交一次（重复点击/回调重入不重复追加）。
         if (claimed) return;
         chooserOwnerRef.current = null;
+        // 等待窗口的新增脏文件终判用（codex r13 dsh P1）。
+        const dirtyAtEntry = fileDirtyRef.current;
+        const dirtyVerAtEntry = fileDirtyVersionRef.current;
         if (
           target !== "new" &&
           (!chatsRef.current.some((c) => c.chat_id === target) ||
@@ -4067,20 +4479,50 @@ ${event.payload.command}
           return;
         }
         const actualText = actual.map((q) => q.text).join("\n");
+        // 「新会话」：许可与取消接纳都完成后再消费与建号（codex r1-r10）：
+        // 拒绝/取消失败时保留载荷并恢复选择器，不把文本写进旧会话草稿。
+        if (target === "new") {
+          // 分享「新会话」也是前景导航（codex r13 dsh P2）：与其它入口共用
+          // 取消回执时，后发起的入口让前一个许可过期，防止双建空白会话。
+          // 副作用：若随后的文件 gate 被拒绝，这次推进仍会让先前在途的
+          // revive/导航许可过期——只造成保守放弃，无数据损失，接受。
+          fgEpochRef.current += 1;
+          void requestMultiNav(() => {
+            if (claimed) return;
+            // 提交时重新认领队列（codex r10 P2）：等待取消期间选择器可能
+            // 因新载荷重开，旧回执不得写入用户已改投/丢弃的内容。
+            const latest = shareQueueRef.current.filter((q) => ids.has(q.id));
+            if (latest.length === 0) return;
+            claimed = true;
+            const latestText = latest.map((q) => q.text).join("\n");
+            const remaining = consumeShare(new Set(latest.map((q) => q.id)));
+            if (remaining > 0) setShareChooserPending(true);
+            createChatPlain(freshChatId());
+            setChatDraft((prev) => (prev ? prev + "\n" + latestText : latestText));
+          }, () => shareQueueRef.current.some((q) => ids.has(q.id)), makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry)).then(
+            (admitted) => {
+              if (!admitted) setShareChooserPending(true);
+            },
+          );
+          return;
+        }
         claimed = true;
         const remaining = consumeShare(new Set(actual.map((q) => q.id)));
         if (remaining > 0) setShareChooserPending(true);
-        if (target === "new") {
-          void newChat();
-        } else {
-          void openChat(target, { preserveDraft: target === activeIdRef.current });
-        }
+        void openChat(target, { preserveDraft: target === activeIdRef.current });
         setChatDraft((prev) => (prev ? prev + "\n" + actualText : actualText));
       };
       // 设置里编辑文件未保存时先确认；取消则恢复选择器，载荷保留在队列里。
       leaveSettingsRef.current(commit, () => setShareChooserPending(true));
     },
-    [consumeShare, newChat, openChat, refreshChats],
+    [
+      consumeShare,
+      createChatPlain,
+      makeFileLeaveGate,
+      openChat,
+      refreshChats,
+      requestMultiNav,
+    ],
   );
 
   // 消息选择「发送到会话」：与系统分享同款目标选择器；选中后把打包文本并入
@@ -4171,6 +4613,9 @@ ${event.payload.command}
         // 同一批选择只提交一次（重复点击/回调重入不重复追加）。
         if (claimed) return;
         chooserOwnerRef.current = null;
+        // 等待窗口的新增脏文件终判用（codex r13 dsh P1）。
+        const dirtyAtEntry = fileDirtyRef.current;
+        const dirtyVerAtEntry = fileDirtyVersionRef.current;
         if (
           target !== "new" &&
           (!chatsRef.current.some((c) => c.chat_id === target) ||
@@ -4188,19 +4633,46 @@ ${event.payload.command}
           return;
         }
         const actualText = actual.map((q) => q.text).join("\n");
+        // 「新会话」：同分享路径（codex r1-r10）——许可与取消接纳都完成后
+        // 再消费与建号。
+        if (target === "new") {
+          // 同分享路径（codex r13 dsh P2）：推进前景代次防许可并存。
+          // gate 拒绝时该推进只造成保守放弃（同分享路径注释），接受。
+          fgEpochRef.current += 1;
+          void requestMultiNav(() => {
+            if (claimed) return;
+            // 同分享路径：提交时重新认领队列（codex r10 P2）。
+            const latest = forwardQueueRef.current.filter((q) => ids.has(q.id));
+            if (latest.length === 0) return;
+            claimed = true;
+            const latestText = latest.map((q) => q.text).join("\n");
+            const remaining = consumeForward(new Set(latest.map((q) => q.id)));
+            if (remaining > 0) setForwardChooserPending(true);
+            createChatPlain(freshChatId());
+            setChatDraft((prev) => (prev ? prev + "\n" + latestText : latestText));
+          }, () => forwardQueueRef.current.some((q) => ids.has(q.id)), makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry)).then(
+            (admitted) => {
+              if (!admitted) setForwardChooserPending(true);
+            },
+          );
+          return;
+        }
         claimed = true;
         const remaining = consumeForward(new Set(actual.map((q) => q.id)));
         if (remaining > 0) setForwardChooserPending(true);
-        if (target === "new") {
-          void newChat();
-        } else {
-          void openChat(target, { preserveDraft: target === activeIdRef.current });
-        }
+        void openChat(target, { preserveDraft: target === activeIdRef.current });
         setChatDraft((prev) => (prev ? prev + "\n" + actualText : actualText));
       };
       leaveSettingsRef.current(commit, () => setForwardChooserPending(true));
     },
-    [consumeForward, newChat, openChat, refreshChats],
+    [
+      consumeForward,
+      createChatPlain,
+      makeFileLeaveGate,
+      openChat,
+      refreshChats,
+      requestMultiNav,
+    ],
   );
 
   // ---------------------------------------------------------------------------
@@ -4540,18 +5012,40 @@ ${event.payload.command}
   /** 列表入口打开会话：进守卫前预检（失效目标不弹放弃草稿），确认后再用
    *  最新列表复核（确认期间可能被删/重建）；bot 会话不在列表里，直接放行。 */
   const openChatChecked = useCallback(
-    (id: string, opts?: { skipNewIdentity?: boolean }) => {
+    (
+      id: string,
+      opts?: {
+        skipNewIdentity?: boolean;
+        skipMultiLeave?: boolean;
+        skipLeaveGuard?: boolean;
+      },
+    ) => {
+      // 显式前景导航：推进代次（receive 回执用它判断导航意图是否已被更新
+      // 的点击取代；codex r2 P2）。递归重入再 +1 无副作用（回执在递归前
+      // 已结算）。
+      fgEpochRef.current += 1;
       if (!id.startsWith("bot-") && !chatsRef.current.some((c) => c.chat_id === id)) {
         setErrorToast("会话已经不存在了");
         void refreshChats();
         return;
       }
-      leaveSettingsRef.current(() => {
+      const openBody = () => {
+        // 等待窗口的新增脏文件终判用（codex r13 dsh P1）：入口守卫刚确认
+        // 过的旧脏不重复弹窗（版本变化视为新脏）。
+        const dirtyAtEntry = fileDirtyRef.current;
+        const dirtyVerAtEntry = fileDirtyVersionRef.current;
         if (!id.startsWith("bot-") && !chatsRef.current.some((c) => c.chat_id === id)) {
           setErrorToast("会话已经不存在了");
           void refreshChats();
           return;
         }
+        // 对比页离开**异步准入**（codex r1-r10 收口）：忙碌时确认后等取消被
+        // 后端接纳再关页；取消失败/许可过期时导航不提交、用户留在本页。
+        // revive/换代/墓碑清理都在准入之后执行——拒绝时不白白复活 Bot。
+        // 递归重入带 skipMultiLeave（准入已在首次调用完成）。
+        void (async () => {
+        const needsApproval = !opts?.skipMultiLeave;
+        let approval: ReturnType<typeof captureMultiApproval> | null = null;
         if (
           !opts?.skipNewIdentity &&
           id.startsWith("bot-") &&
@@ -4565,6 +5059,14 @@ ${event.payload.command}
           !pendingFirstSend.current.has(id) &&
           !localChatIds.current.has(id)
         ) {
+          // 许可先行、**不关页**（codex r5/r10 P1）：复活失败/许可过期时用户
+          // 留在原对比页、轮次不被误取消；复活成功且许可仍有效后才等取消被
+          // 后端接纳并关页。非 revive 路径没有前置 await，由 requestMultiNav
+          // 统一确认（避免双弹窗，codex r11）。
+          if (needsApproval) {
+            if (!approveMultiNav()) return;
+            approval = captureMultiApproval();
+          }
           // revive 先行（r53 P2-1）：bump（清同键队列 / 墓碑）与 gone 标记
           // 清理都在确认开门成功之后——拒绝 / 异常不再留下已推进的代次与
           // 被清掉的本地标记。【只发起一次】解除——重入带 skipNewIdentity：
@@ -4582,50 +5084,159 @@ ${event.payload.command}
           });
           reviveGateRef.current = reviveGate;
           const reopenedFrom = activeIdRef.current;
+          // 许可/导航代次快照（codex r2）：回执仅在「发起时的意图仍是
+          // 最新意图」时生效——期间任何显式前景导航（侧栏点击/新建对比等）
+          // 都会推进 fgEpoch，旧回执不得清令牌/换代/覆盖导航。
+          // 许可快照由分支入口统一捕获（codex r11：非 revive 路径由
+          // requestMultiNav 自行确认，避免双弹窗）。
           api.sessionRevive(id)
             // IPC 异常按【未复活】处理（r51 P2-1）。
             .catch(() => false)
             .then((revived) => {
-              if (activeIdRef.current !== reopenedFrom) {
-                reviveGateRef.current = null;
+              // 闸门只在**终局**时结算（codex r13 dsh P2）：若在文件 gate /
+              // 许可终判之前放行，等待中的对比新建回执会在「令牌未清 +
+              // 对比页关着」的瞬间抢先拉开对比页，把随后建立的 Bot 导航盖
+              // 在下面。只结算**自己这一笔**的闸门（codex r3 P2）——期间
+              // 用户又发起另一笔 revive 时，旧回执不得清掉新闸门。
+              const settleReviveGate = () => {
+                if (reviveGateRef.current === reviveGate) {
+                  reviveGateRef.current = null;
+                }
                 resolveReviveGate();
+              };
+              if (activeIdRef.current !== reopenedFrom) {
+                settleReviveGate();
                 return;
               }
-              // 先结闸门：回执恢复后按当时的令牌/导航状态判定。
-              if (revived) {
-                // revive 成功 = 导航到 Bot：撤销在途新建回执。
-                multiCreatePendingRef.current = null;
+              // 许可过期（前景导航/页内会话/活动代次任一变化）：放弃回执后
+              // 续——不换代、不清令牌、不覆盖用户已建立的导航（revive 已在
+              // 服务端发生，无法撤销，也不影响既有数据）。
+              if (approval && !multiApprovalStillValid(approval)) {
+                settleReviveGate();
+                return;
               }
-              reviveGateRef.current = null;
-              resolveReviveGate();
               if (!revived) {
                 // 清理占位中（r47 P2-1）：身份尚未恢复——不打开、不把该键
-                // 标成可发送（restoredChats 不加），给用户可见提示。
+                // 标成可发送（restoredChats 不加），给用户可见提示。对比页
+                // 未被关闭（许可不关页，r2 P1）：用户留在原页面。
                 setErrorToast("系统正在执行清理 / 维护操作，请稍后重试。");
+                settleReviveGate();
                 return;
               }
-              // 确认开门成功：推进代次（旧删除确认立即失效）并结算旧身份的
-              // 消失标记（goneChatIds 不清掉的话，新行首次进入列表会被当作
-              // 「重现」再次换代，误清新首轮的队列）。
-              bumpChatEpoch(id);
-              goneChatIds.current.delete(id);
-              // 统一走守卫入口（skipNewIdentity 维持单次 revive）：行已出现 →
-              // 正常打开；持续缺行 → skip 分支直接打开，但离开守卫按当时状态
-              // 复核（等待期间打开的文件编辑不会被打断）。
-              openChatChecked(id, { skipNewIdentity: true });
+              // 复活成功且许可仍有效才关对比页（codex r10 P1）：忙碌时先等
+              // 视图把取消交给后端并接纳，失败则留在原页。
+              void (async () => {
+                try {
+                  if (needsApproval && approval && multiOpenRef.current) {
+                    const invoker = leaveInvokerRef.current;
+                    if (invoker && multiActivityRef.current.busy) {
+                      const ok = await invoker();
+                      if (!ok || !multiApprovalStillValid(approval)) return;
+                    }
+                    // 关页前的脏文件终判（codex r13 dsh P2）：revive 期间新增
+                    // 的未保存编辑在这里确认——拒绝时不关页。
+                    if (!(await makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry)())) {
+                      return;
+                    }
+                    if (!multiApprovalStillValid(approval)) return;
+                    setMultiOpen(false);
+                  } else if (needsApproval) {
+                    // 无对比页可关，但设置文件可能仍在编辑：同样终判（codex
+                    // r13 dsh P2）。
+                    if (!(await makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry)())) {
+                      return;
+                    }
+                  }
+                  // 许可/终判全部通过后才提交副作用（codex r13 dsh P2）：
+                  // gate 拒绝或许可过期时，代次/令牌/消失标记不得先行推进。
+                  // revive 成功 = 导航到 Bot：撤销在途新建回执。
+                  multiCreatePendingRef.current = null;
+                  // 确认开门成功：推进代次（旧删除确认立即失效）并结算旧
+                  // 身份的消失标记（goneChatIds 不清掉的话，新行首次进入列表
+                  // 会被当作「重现」再次换代，误清新首轮的队列）。
+                  bumpChatEpoch(id);
+                  goneChatIds.current.delete(id);
+                  // 统一走守卫入口（skipNewIdentity 维持单次 revive；入口
+                  // 文件守卫已在上面按最新状态终判过，skipLeaveGuard 避免
+                  // 二次弹窗）。
+                  openChatChecked(id, {
+                    skipNewIdentity: true,
+                    skipMultiLeave: true,
+                    skipLeaveGuard: true,
+                  });
+                } finally {
+                  // 所有终局（含 gate 拒绝/许可过期提前 return）都放行等待中
+                  // 的新建回执（codex r13 dsh P2）：只有提交路径先清了令牌，
+                  // 其他路径令牌保留，回执按原判据继续。
+                  settleReviveGate();
+                }
+              })();
             });
           return;
         }
+        if (needsApproval) {
+          // 终判在关页之前（codex r12 P2）：等待取消回执期间目标被删时
+          // 不关对比页。
+          const admitted = await requestMultiNav(
+            undefined,
+            () =>
+              id.startsWith("bot-") ||
+              chatsRef.current.some((c) => c.chat_id === id),
+            // 关页前的脏文件终判（codex r13 dsh P1）。
+            makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry),
+          );
+          if (!admitted) {
+            // 终判/许可失败时目标可能已消失（codex r13 dsh P2）：可见提示。
+            if (
+              !id.startsWith("bot-") &&
+              !chatsRef.current.some((c) => c.chat_id === id)
+            ) {
+              setErrorToast("会话已经不存在了");
+              void refreshChats();
+            }
+            return;
+          }
+          // 等待取消回执期间目标可能已被删除（codex r11 P2）：提交导航前
+          // 重新核对身份。
+          if (
+            !id.startsWith("bot-") &&
+            !chatsRef.current.some((c) => c.chat_id === id)
+          ) {
+            setErrorToast("会话已经不存在了");
+            void refreshChats();
+            return;
+          }
+        }
         void openChat(id);
-      });
+        })();
+      };
+      // revive 递归重入时入口守卫已由调用方按最新状态终判（codex r13
+      // dsh P2）：跳过重复弹窗；其余入口照常先过 leaveSettings。
+      if (opts?.skipLeaveGuard) openBody();
+      else leaveSettingsRef.current(openBody);
     },
-    [bumpChatEpoch, openChat, refreshChats],
+    [
+      approveMultiNav,
+      bumpChatEpoch,
+      captureMultiApproval,
+      makeFileLeaveGate,
+      multiApprovalStillValid,
+      openChat,
+      refreshChats,
+      requestMultiNav,
+    ],
   );
 
   /** 打开活动覆盖层（可选直达某条执行详情）。 */
   const openActivity = useCallback(
     (tab: "tasks" | "agents", agentId?: string) => {
       requestLeave(() => {
+        // 显式前景导航（codex r3 P2）：活动/设置不改变 activeId，但同样是
+        // 用户意图——推进前景代次，让在途的 revive/仅本机回执放弃覆盖。
+        fgEpochRef.current += 1;
+        // 同时撤销在途对比新建令牌（codex r4 基线 P2）：迟到的新建回执
+        // 不得在设置/活动之下重新拉开对比页。
+        multiCreatePendingRef.current = null;
         closeDrawer();
         setSettings(null);
         setRoomId(null);
@@ -4647,6 +5258,11 @@ ${event.payload.command}
       if (allowed.length > 0 && !allowed.includes(next)) next = "models";
       const explicit = section !== undefined || allowed.length > 0;
       requestLeave(() => {
+        // 显式前景导航（codex r3 P2）：同 openActivity——设置/活动不改
+        // activeId，但用户意图同样要推进前景代次；在途对比新建令牌一并
+        // 撤销（codex r4 基线 P2）。
+        fgEpochRef.current += 1;
+        multiCreatePendingRef.current = null;
         try {
           localStorage.setItem("rclaw_settings_section", next);
         } catch {
@@ -4667,28 +5283,61 @@ ${event.payload.command}
   /** 打开群房间（关闭设置/活动/抽屉）。确认后再复核房间仍在——守卫打开期间
    *  列表可能被同步刷新删掉；复用的快照/闭包不可信。 */
   const openRoom = useCallback(
-    (id: string) => {
+    (id: string, options?: { skipLeaveGuard?: boolean }) => {
+      // 显式前景导航：推进代次（同 openNewMultiChat）。
+      fgEpochRef.current += 1;
       if (!roomsRef.current.some((room) => room.id === id)) {
         setErrorToast("这个群聊已经不存在了");
         void refreshRooms();
         return;
       }
-      requestLeave(() => {
+      const openBody = () => {
+        // 等待窗口的新增脏文件终判用（codex r13 dsh P1）。
+        const dirtyAtEntry = fileDirtyRef.current;
+        const dirtyVerAtEntry = fileDirtyVersionRef.current;
         if (!roomsRef.current.some((room) => room.id === id)) {
           setErrorToast("这个群聊已经不存在了");
           void refreshRooms();
           return;
         }
-        closeDrawer();
-        setSettings(null);
-        setActivity(null);
-        // 群聊导航已确立（codex r5 P2 App:4652）：重选当前房间不触发
-        // [roomId] effect，这里同步撤销在途新建回执。
-        multiCreatePendingRef.current = null;
-        setRoomId(id);
-      });
+        // 对比页开着时先越过它（问题 4，第二次存在性检查之后——确认弹层
+        // 期间房间可能被删）：忙碌确认后等取消被后端接纳再关页导航
+        //（codex r8-r10）。
+        void requestMultiNav(
+          () => {
+            // 等待取消回执期间房间可能被删（codex r11 P2）：提交导航前复核。
+            if (!roomsRef.current.some((room) => room.id === id)) {
+              setErrorToast("这个群聊已经不存在了");
+              void refreshRooms();
+              return;
+            }
+            closeDrawer();
+            setSettings(null);
+            setActivity(null);
+            // 群聊导航已确立（codex r5 P2 App:4652）：重选当前房间不触发
+            // [roomId] effect，这里同步撤销在途新建回执。
+            multiCreatePendingRef.current = null;
+            setRoomId(id);
+          },
+          // 终判在关页之前（codex r12 P2）：回执到达时房间已不存在则不关页。
+          () => roomsRef.current.some((room) => room.id === id),
+          // 关页前的脏文件终判（codex r13 dsh P1）。
+          makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry),
+        ).then((admitted) => {
+          if (admitted) return;
+          // 终判/许可失败时房间可能已消失（codex r13 dsh P2）：可见提示。
+          if (!roomsRef.current.some((room) => room.id === id)) {
+            setErrorToast("这个群聊已经不存在了");
+            void refreshRooms();
+          }
+        });
+      };
+      // 外层入口（侧栏/设置）可能已经跑过 leaveSettings 守卫（codex r13
+      // dsh P2）：跳过内层重复弹窗，其余入口仍走自带守卫。
+      if (options?.skipLeaveGuard) openBody();
+      else requestLeave(openBody);
     },
-    [closeDrawer, refreshRooms, requestLeave],
+    [closeDrawer, makeFileLeaveGate, refreshRooms, requestLeave, requestMultiNav],
   );
 
   /** 删除群聊：统一确认后执行（侧栏菜单 / 设置智能体分区同一入口）。 */
@@ -4707,6 +5356,11 @@ ${event.payload.command}
       .groupDelete(room.id)
       .then(() => {
         if (roomIdRef.current === room.id) setRoomId(null);
+        // 快照同步摘除（codex r12 P2）：列表回读完成前，导航终判不得再把
+        // 已删房间当作存在——否则会在删除传播窗口里打开失效目标。
+        const next = roomsRef.current.filter((r) => r.id !== room.id);
+        roomsRef.current = next;
+        setRooms(next);
         return refreshRooms();
       })
       .catch((e) => setErrorToast(String(e)));
@@ -4819,7 +5473,9 @@ ${event.payload.command}
                 onRenameRequestStart={beginRenameRequestEdit}
                 homePath={status?.home}
                 onOpenChat={openChatChecked}
-                onOpenRoom={(id) => leaveSettings(() => openRoom(id))}
+                onOpenRoom={(id) =>
+                  leaveSettings(() => openRoom(id, { skipLeaveGuard: true }))
+                }
                 onChatMenu={(chatId, title, recordId, x, y, trigger) =>
                   setChatMenu({
                     chatId,
@@ -4849,13 +5505,23 @@ ${event.payload.command}
                 onNewLocalChat={() => leaveSettings(() => void newChat(true, true))}
                 onImportBundle={importBundle}
                 onOpenBotChat={(name) => openChatChecked(`bot-${name}`)}
-                onOpenGroupCreate={() => setGroupCreateOpen(true)}
+                onOpenGroupCreate={() => {
+                  fgEpochRef.current += 1;
+                  groupCreateFgRef.current = fgEpochRef.current;
+                  groupCreateSeqRef.current += 1;
+                  setGroupCreateSeq(groupCreateSeqRef.current);
+                  setGroupCreateOpen(true);
+                }}
                 // 窄屏（r4-P1）：抽屉 z 高于对比页，开对比页必须一并关抽屉
                 //（openNewMultiChat 创建成功后自行关抽屉；失败不打开视图）。
                 onOpenMultiChat={() => void openNewMultiChat()}
                 multiChats={multiChats}
                 onOpenMultiChatSession={openMultiChatSession}
                 onDeleteMultiChat={(id, title) => void deleteMultiChat(id, title)}
+                onRoomRename={renameRoom}
+                onMultiRename={renameMulti}
+                roomRenameRequest={roomRenameRequest}
+                onRoomRenameRequestConsumed={() => setRoomRenameRequest(null)}
                 onManageBots={() => openSettings("bots")}
                 onOpenActivity={() => openActivity("tasks")}
                 onOpenBrowser={() => {
@@ -4894,7 +5560,9 @@ ${event.payload.command}
               onRenameRequestStart={beginRenameRequestEdit}
               homePath={status?.home}
               onOpenChat={openChatChecked}
-              onOpenRoom={(id) => leaveSettings(() => openRoom(id))}
+              onOpenRoom={(id) =>
+                leaveSettings(() => openRoom(id, { skipLeaveGuard: true }))
+              }
               onChatMenu={(chatId, title, recordId, x, y, trigger) =>
                   setChatMenu({
                     chatId,
@@ -4924,11 +5592,21 @@ ${event.payload.command}
               onNewLocalChat={() => leaveSettings(() => void newChat(true))}
               onImportBundle={importBundle}
               onOpenBotChat={(name) => openChatChecked(`bot-${name}`)}
-              onOpenGroupCreate={() => setGroupCreateOpen(true)}
+              onOpenGroupCreate={() => {
+                  fgEpochRef.current += 1;
+                  groupCreateFgRef.current = fgEpochRef.current;
+                  groupCreateSeqRef.current += 1;
+                  setGroupCreateSeq(groupCreateSeqRef.current);
+                  setGroupCreateOpen(true);
+                }}
               onOpenMultiChat={() => void openNewMultiChat()}
               multiChats={multiChats}
               onOpenMultiChatSession={openMultiChatSession}
               onDeleteMultiChat={(id, title) => void deleteMultiChat(id, title)}
+              onRoomRename={renameRoom}
+              onMultiRename={renameMulti}
+              roomRenameRequest={roomRenameRequest}
+              onRoomRenameRequestConsumed={() => setRoomRenameRequest(null)}
               onManageBots={() => openSettings("bots")}
               onOpenActivity={() => openActivity("tasks")}
               loadBots={loadBots}
@@ -5027,6 +5705,10 @@ ${event.payload.command}
                   id={roomId}
                   bots={botsForRoom}
                   titleScroll={titleScroll}
+                  // 顶栏房间名优先用 App 的 rooms 快照（问题 1）：侧栏 ⋯ 改名
+                  // 成功后 refreshRooms 即更新，开着的视图标题即时跟随，不必
+                  // 为一个标题重拉整份历史（codex 评审）。
+                  nameOverride={rooms.find((room) => room.id === roomId)?.name}
                   onError={(msg) => {
                     if (msg) setErrorToast(msg);
                   }}
@@ -5054,10 +5736,41 @@ ${event.payload.command}
                 }}
                 onExternalDeleted={(id) => notifyMultiDeletedRef.current(id)}
                 onAfterCreate={closeDrawer}
+                // 侧栏改名的最新标题（问题 1）：顶栏与页内「会话」面板优先
+                // 显示 briefs 里的标题，App 刷新 briefs 后改名立即可见。
+                briefs={multiChats}
+                // 在途请求上报（问题 4 / r3 P1）：侧栏显式导航据此决定是否
+                // 先确认；gen 供异步回执校验许可是否仍属于同一个活动段。
+                onBusyChanged={(busyFlag, gen) => {
+                  multiActivityRef.current = { busy: busyFlag, gen };
+                }}
+                // 页内新建的导航意图（r3 P2）：App 推进前景代次，让较早的
+                // revive/仅本机回执作废。
+                onNavigateIntent={() => {
+                  fgEpochRef.current += 1;
+                }}
+                // 页内切换/新建在等待取消回执后复核前景代次（codex r12
+                // P2）：等待期间点了侧栏则页内导航让位。
+                getForegroundEpoch={() => fgEpochRef.current}
+                onRegisterLeaveInvoker={(invoke) => {
+                  leaveInvokerRef.current = invoke;
+                }}
+                // 被设置/活动/抽屉覆盖时暂停本页的返回处理（r5 基线 P2 /
+                // r6 基线 P2：安卓右滑抽屉叠在对比页上时，底层不得先消费
+                // 返回；抽屉自身的菜单返回处理不受影响）。
+                suspendBack={
+                  settings !== null || activity !== null || drawerOpen
+                }
+                // 抽屉 scrim 与本页同为 z-40 且本页后渲染：抽屉开时本页
+                // 不接收指针，点击落到遮罩上收起抽屉（codex r7 基线 P1）。
+                blockPointer={drawerOpen}
               />
             )}
             {settings && (
-              <SettingsOverlay
+              // 抽屉 scrim 与设置同为 z-40 且设置后渲染（codex r8 基线 P2）：
+              // 抽屉开时设置层不接收指针，点击落到遮罩上收起抽屉。
+              <div className={drawerOpen ? "pointer-events-none" : undefined}>
+                <SettingsOverlay
                 compact={compactLayout}
                 state={settings}
                 agentState={agentState}
@@ -5082,15 +5795,33 @@ ${event.payload.command}
                 onRoomsChanged={() => void refreshRooms()}
                 onDeleteRoom={requestRoomDelete}
                 onOpenChat={openChatChecked}
-                onOpenRoom={(id) => leaveSettings(() => openRoom(id))}
+                onOpenRoom={(id) =>
+                  leaveSettings(() => openRoom(id, { skipLeaveGuard: true }))
+                }
                 syncPending={syncPending}
                 captureBusy={captureInFlight}
                 onError={setErrorToast}
-                onSyncOpenChat={(id, rowId) => {
+                onSyncRestoreIntent={() => {
+                  // 回收站恢复的点击意图（codex r5 P2）：两段 IPC 期间用户的
+                  // 新导航会让恢复回执只刷新数据。返回点按时的代次令牌，
+                  // 恢复→复活→刷新三段共用。
+                  fgEpochRef.current += 1;
+                  return fgEpochRef.current;
+                }}
+                onGroupCreateIntent={() => {
+                  // 设置里「建群」弹窗（codex r5 基线 P2）：推进前景代次，
+                  // 较早的 Bot revive 回执不得在弹窗打开后关掉设置。
+                  fgEpochRef.current += 1;
+                }}
+                onSyncOpenChat={(id, rowId, fgToken) => {
                   // 回收站恢复可能重建了同键记录：revive 先行（r49 P2-1）——
                   // 核验通过（true）才推进代次 / 清草稿 / 打开；false 提示并
                   // 中止，不动同键页面状态。行身份经回调传入（r47 P1-4）：
                   // 行不在 / 换代 → 运行时幂等 false。
+                  // 导航代次快照（codex r4/r5 P2）：恢复是异步操作，期间
+                  // 用户可能已改选页面——过期回执只刷新数据。令牌由点按时
+                  // 传入（三段共用同一代次）；缺省时退化为此刻的快照。
+                  const fgAtRestore = fgToken ?? fgEpochRef.current;
                   api.sessionRevive(id, rowId ?? null)
                     // IPC 异常按【未复活】处理（r51 P2-1）。
                     .catch(() => false)
@@ -5108,6 +5839,7 @@ ${event.payload.command}
                       }
                       void refreshChats().then(() => {
                         void loadSyncMarks();
+                        if (fgEpochRef.current !== fgAtRestore) return;
                         openChatChecked(id);
                       });
                     });
@@ -5118,15 +5850,27 @@ ${event.payload.command}
                 home={status?.home ?? ""}
                 about={<About home={status?.home ?? ""} />}
                 onSection={(section) =>
-                  leaveSettings(() => setSettings({ view: "section", section }))
+                  leaveSettings(() => {
+                    // 设置内导航也是前景意图（codex r6 P2）：推进代次，
+                    // 较迟的恢复/revive 回执不得把用户从设置里拉走。
+                    fgEpochRef.current += 1;
+                    setSettings({ view: "section", section });
+                  })
                 }
                 onBack={() =>
-                  leaveSettings(() =>
-                    setSettings((prev) => (prev ? { ...prev, view: "list" } : prev)),
-                  )
+                  leaveSettings(() => {
+                    fgEpochRef.current += 1;
+                    setSettings((prev) => (prev ? { ...prev, view: "list" } : prev));
+                  })
                 }
-                onClose={() => leaveSettings(() => setSettings(null))}
-              />
+                onClose={() =>
+                  leaveSettings(() => {
+                    fgEpochRef.current += 1;
+                    setSettings(null);
+                  })
+                }
+                />
+              </div>
             )}
             {activity && (
               <ActivityOverlay
@@ -5224,20 +5968,33 @@ ${event.payload.command}
       )}
       {groupCreateOpen && (
         <GroupCreateDialog
+          key={groupCreateSeq}
           bots={botsForRoom}
           onClose={() => setGroupCreateOpen(false)}
           onCreated={(room) => {
-            setGroupCreateOpen(false);
             // 先用创建回执更新 App 快照，已校验的 openRoom 才不会误判不存在。
             roomsRef.current = [room, ...roomsRef.current.filter((r) => r.id !== room.id)];
             setRooms(roomsRef.current);
-            openRoom(room.id);
+            // 自动打开许可（codex r5 基线 P1 / r6 P2）：弹窗已被关闭（遮罩/
+            // 关闭钮）、已被**重开**（实例代次前进），或之后又发生了新的显式
+            // 导航时，回执只刷新列表——不得替用户打开群聊并关掉设置里正在
+            // 编辑的文件。本闭包捕获的是发起创建的实例代次。
+            const sameInstance = groupCreateSeqRef.current === groupCreateSeq;
+            const stillValid =
+              sameInstance &&
+              groupCreateOpenRef.current &&
+              fgEpochRef.current === groupCreateFgRef.current;
+            // 过期实例的回执不关闭（用户已重开的）新弹窗（codex r6 P2）。
+            if (sameInstance) setGroupCreateOpen(false);
+            if (stillValid) openRoom(room.id);
             void refreshRooms();
           }}
         />
       )}
       {toast && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2 text-sm text-red-300">
+        // z-[60]：错误提示必须压在前景覆盖层（群聊/对比/设置 z-40/50）之上
+        // ——改名/移除失败等错误正是发生在前景页里（codex r1 基线 P2）。
+        <div className="fixed bottom-4 left-1/2 z-[60] -translate-x-1/2 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2 text-sm text-red-300">
           {toast}
         </div>
       )}
@@ -5494,6 +6251,7 @@ ${event.payload.command}
       {/* 群房间操作菜单（打开 / 取消运行 / 刷新 / 删除）。 */}
       {roomMenu && (
         <div
+          data-room-menu
           className="fixed z-50 min-w-40 rounded-lg border border-[#2a2f3a] bg-[#141821] py-1 shadow-xl"
           style={{
             left: Math.min(roomMenu.x, window.innerWidth - 176),
@@ -5509,6 +6267,21 @@ ${event.payload.command}
             }}
           >
             打开群聊
+          </button>
+          <button
+            className={CHAT_MENU_ITEM}
+            onClick={() => {
+              const room = roomMenu.room;
+              setRoomMenu(null);
+              roomRenameNonceRef.current += 1;
+              setRoomRenameRequest({
+                id: room.id,
+                name: room.name,
+                nonce: roomRenameNonceRef.current,
+              });
+            }}
+          >
+            重命名
           </button>
           {roomMenu.room.running && (
             <button

@@ -57,6 +57,7 @@ export default function BotsPanel({
   onDeleteRoom,
   onOpenChat,
   onOpenRoom,
+  onCreateIntent,
 }: {
   agentReady: boolean;
   /** App 持有的群房间快照（单一数据源）。 */
@@ -66,12 +67,19 @@ export default function BotsPanel({
   onDeleteRoom: (room: GroupRoom) => void;
   onOpenChat: (chatId: string) => void;
   onOpenRoom: (roomId: string) => void;
+  /** 「建群」弹窗的导航意图（codex r5 基线 P2）：App 推进前景代次，较早的
+   *  Bot revive 回执不得在弹窗打开后关掉设置、丢掉建群输入。 */
+  onCreateIntent?: () => void;
 }) {
   const compact = useCompactLayout();
   const [bots, setBots] = useState<BotEntry[]>([]);
   const [providers, setProviders] = useState<string[]>([]);
   const [draft, setDraft] = useState<BotDraft | null>(null);
   const [creatingGroup, setCreatingGroup] = useState(false);
+  /** 建群弹窗实例代次（codex r7 P2）：每次打开 +1 并作为 key——上一实例
+   *  的迟到回执不得关闭（用户已重开的）新弹窗、丢掉新输入。 */
+  const [creatingSeq, setCreatingSeq] = useState(0);
+  const creatingSeqRef = useRef(0);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
@@ -140,10 +148,15 @@ export default function BotsPanel({
     <div className="flex h-full min-h-0 gap-3 p-3 max-md:flex-col max-md:overflow-y-auto">
       {creatingGroup && (
         <GroupCreateDialog
+          key={creatingSeq}
           bots={bots}
           onClose={() => setCreatingGroup(false)}
           onCreated={() => {
-            setCreatingGroup(false);
+            // 只有发起创建的实例仍是最新实例时才关闭弹窗（codex r7 P2）：
+            // 过期回执只刷新群聊列表。
+            if (creatingSeqRef.current === creatingSeq) {
+              setCreatingGroup(false);
+            }
             onRoomsChanged();
           }}
         />
@@ -223,6 +236,9 @@ export default function BotsPanel({
               disabled={bots.length < 2}
               title={bots.length < 2 ? "至少需要 2 个 bot" : "新建群聊"}
               onClick={() => {
+                onCreateIntent?.();
+                creatingSeqRef.current += 1;
+                setCreatingSeq(creatingSeqRef.current);
                 setCreatingGroup(true);
                 setError(null);
               }}

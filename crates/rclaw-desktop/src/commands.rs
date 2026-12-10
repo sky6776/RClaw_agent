@@ -8759,6 +8759,58 @@ pub async fn group_delete(state: State<'_, AppState>, id: String) -> Result<(), 
     Ok(())
 }
 
+/// 重命名群聊（2026-12-09 问题 1）。与删除同一互斥：持登记槽位期间新编排
+/// 无法启动；在途编排会被槽位占用拒绝——崩溃残留的文件 running 标志不阻塞
+/// 改名（进程内登记才是权威，同 group_delete）。名称校验与 `GroupRoom::new`
+/// 的 `validate_room_header` 对齐（trim 后 1..=40 字符）；配对码校验前置——
+/// `group_create` 不查名字，但改名把房间变成发送/总结必然拒绝的状态没有意义，
+/// 在改名时拦下并说明。
+#[tauri::command]
+pub async fn group_rename(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<GroupDto, String> {
+    let layout = state.layout().ok_or("agent 尚未启动")?;
+    let Some(_guard) = state.group_runs.try_delete_guard(&id) else {
+        return Err("该群聊有进行中的编排，请先取消或等待收敛".into());
+    };
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 40 {
+        return Err("群聊名须为 1..=40 字符".to_string());
+    }
+    if rclaw_store::redact::contains_pairing_code_in_filename(name) {
+        return Err(
+            "群聊名包含多端同步配对码，已拦截；配对码请只在「设置 → 多端同步」中使用".to_string(),
+        );
+    }
+    let store = rclaw_store::GroupStore::new(&layout.base);
+    let mut room = store.get(&id).map_err(|e| e.to_string())?;
+    let original_instance = room.instance_id.clone();
+    room.name = name.to_string();
+    // 持删除守卫后版本冲突只剩编排收尾的迟到保存这一极小窗口：**仅**对
+    // 同一实例的版本冲突重读一次再提交（codex r1 P2）——已删、IO、实例
+    // 变化（删除重建）等错误按原语义直接返回，绝不把旧请求的改名套到
+    // 重建后的新群上。「已被其他操作修改」是 bots.rs write_cas 的版本冲突
+    // 文案（自家错误串，改动该文案时同步这里）。
+    if let Err(first) = store.save(&mut room) {
+        if !first.to_string().contains("已被其他操作修改") {
+            return Err(first.to_string());
+        }
+        let mut latest = store
+            .get(&id)
+            .map_err(|_| first)
+            .map_err(|e| e.to_string())?;
+        if latest.instance_id != original_instance {
+            return Err(format!("群聊 {id} 已被删除重建，请刷新后重试"));
+        }
+        latest.name = name.to_string();
+        store.save(&mut latest).map_err(|e| e.to_string())?;
+        room = latest;
+    }
+    Ok(GroupDto::from(room))
+}
+
 /// 群聊完整历史（转录 + 活动流）。
 #[tauri::command]
 pub async fn group_history(state: State<'_, AppState>, id: String) -> Result<GroupDto, String> {

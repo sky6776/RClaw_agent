@@ -78,12 +78,15 @@ export default function SyncPanel({
   captureBusy,
   onError,
   onOpenChat,
+  onRestoreIntent,
 }: {
   agentReady: boolean;
   /** 会话那边正在等一次拍摄的结果（与拍照扫码共用采集通道）。 */
   captureBusy: boolean;
   onError: (message: string) => void;
-  onOpenChat: (chatId: string) => void;
+  onOpenChat: (chatId: string, rowId?: number | null, fgToken?: number) => void;
+  /** 回收站「恢复」点击时的导航意图上报（codex r5 P2），返回代次令牌。 */
+  onRestoreIntent?: () => number;
 }) {
   const [data, setData] = useState<SyncState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -446,6 +449,7 @@ export default function SyncPanel({
         onError={onError}
         onNotice={(text) => setNotice({ text, clipboard: false })}
         onOpenChat={onOpenChat}
+        onRestoreIntent={onRestoreIntent}
       />
 
       {active && (

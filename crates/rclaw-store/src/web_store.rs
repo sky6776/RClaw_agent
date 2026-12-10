@@ -1242,6 +1242,22 @@ impl FreeMultiStore {
         })
     }
 
+    /// 重命名对比会话（2026-12-09 问题 1）：只改 title，不动 updated_ts——
+    /// 与普通会话改名一致（写 kv 标题不碰记录时间），改名不应把会话顶到
+    /// 列表最上面。0 行受影响 = 会话不存在（与 detail() 的同文案对齐）。
+    pub fn rename_chat(&self, id: &str, title: &str) -> Result<()> {
+        self.store.db().transaction(|tx| {
+            let n = tx.execute(
+                "UPDATE free_multi_chats SET title = ?2 WHERE id = ?1",
+                params![id, title],
+            )?;
+            if n == 0 {
+                return Err(crate::StoreError::Other("会话不存在".into()));
+            }
+            Ok(())
+        })
+    }
+
     pub fn delete_chat(&self, id: &str) -> Result<()> {
         self.store.db().transaction(|tx| {
             // 外键级联删除 participants/rounds/attempts/messages/summaries/previews。
@@ -2218,5 +2234,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(value["established"], serde_json::json!(false));
+    }
+
+    /// 2026-12-09 问题 1：对比会话改名只改 title、不动 updated_ts（改名不是
+    /// 活动，不把会话顶到列表最上面）；会话不存在时报「会话不存在」。
+    #[test]
+    fn rename_chat_updates_title_and_rejects_missing() {
+        let (_dir, s) = store();
+        let multi = FreeMultiStore::new(s);
+        let created = multi.create_chat("mc-1", "多模型对比", 100).unwrap();
+        multi.rename_chat("mc-1", "新名字").unwrap();
+        let row = multi.get_chat("mc-1").unwrap().unwrap();
+        assert_eq!(row.title, "新名字");
+        assert_eq!(row.updated_ts, created.updated_ts);
+        let err = multi.rename_chat("mc-404", "x").unwrap_err();
+        assert!(err.to_string().contains("会话不存在"), "{err}");
     }
 }

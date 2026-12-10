@@ -32,6 +32,7 @@ export default function GroupRoomView({
   id,
   bots,
   titleScroll,
+  nameOverride,
   onError,
   onClose,
 }: {
@@ -39,6 +40,10 @@ export default function GroupRoomView({
   bots: BotEntry[];
   /** 长群名是否滚动显示（设置 → 通用与外观，与侧栏同一开关）。 */
   titleScroll: boolean;
+  /** 顶栏房间名的 App 侧覆盖（2026-12-09 问题 1）：侧栏 ⋯ 改名成功后
+   *  App 刷新 rooms 快照，本 prop 随即带上新名——顶栏即时跟随，不为一个
+   *  标题重拉整份历史。App 尚未列出该房间时回落本页自己的快照名。 */
+  nameOverride?: string;
   onError: (msg: string | null) => void;
   onClose: () => void;
 }) {
@@ -355,7 +360,11 @@ export default function GroupRoomView({
           <div className="min-w-0">
           <div className="flex min-w-0 items-center gap-1 text-sm font-medium text-gray-100">
             <span className="shrink-0">👥</span>
-            <ScrollingTitle text={room.name} enabled={titleScroll} className="min-w-0 flex-1" />
+            <ScrollingTitle
+              text={nameOverride || room.name}
+              enabled={titleScroll}
+              className="min-w-0 flex-1"
+            />
             {room.running && (
               <span className="shrink-0 text-xs text-emerald-400">编排进行中…</span>
             )}
@@ -621,7 +630,9 @@ export default function GroupRoomView({
             disabled={room.running}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              // 输入法用回车确认候选时不发送（codex r9 基线 P1）：与对比页/
+              // 会话页同一 isComposing 守卫。
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void send();
               }

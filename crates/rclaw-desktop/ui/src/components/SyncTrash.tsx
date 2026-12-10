@@ -35,6 +35,7 @@ export default function SyncTrash({
   onError,
   onNotice,
   onOpenChat,
+  onRestoreIntent,
 }: {
   /** 变一下就重新读列表（面板在收到同步事件时递增它）。 */
   refresh: number;
@@ -44,7 +45,11 @@ export default function SyncTrash({
   quiet: boolean;
   onError: (message: string) => void;
   onNotice: (text: string) => void;
-  onOpenChat: (chatId: string, rowId?: number | null) => void;
+  onOpenChat: (chatId: string, rowId?: number | null, fgToken?: number) => void;
+  /** 点击「恢复」的导航意图（codex r5 P2）：在**第一段恢复 IPC 之前**同步
+   *  上报并返回代次令牌——恢复期间的其它导航会让回执作废（令牌原样回传给
+   *  onOpenChat，App 三段共用一个代次）。 */
+  onRestoreIntent?: () => number;
 }) {
   const [sessions, setSessions] = useState<SyncTrashItem[]>([]);
   const [memory, setMemory] = useState<SyncTrashMemory[]>([]);
@@ -70,12 +75,15 @@ export default function SyncTrash({
   }, [load, refresh]);
 
   const restore = async (item: SyncTrashItem) => {
+    // 导航意图先行（codex r5 P2）：恢复要跑两段 IPC（恢复 + 复活），期间
+    // 用户打开的对比页不该被恢复回执关闭。令牌随恢复结果回传给 App。
+    const fgToken = onRestoreIntent?.();
     setBusy(item.id);
     try {
       const imported = await api.syncTrashRestore(item.id);
       if (imported.channel === "desktop") {
         // 先通知 App 换代/清草稿/打开，再刷新回收站列表，缩短旧草稿可发送窗口。
-        onOpenChat(imported.chat_id, imported.session_id);
+        onOpenChat(imported.chat_id, imported.session_id, fgToken);
         await load();
       } else {
         await load();

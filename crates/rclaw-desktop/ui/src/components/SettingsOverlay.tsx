@@ -95,6 +95,8 @@ export default function SettingsOverlay({
   onDeleteRoom,
   onOpenChat,
   onOpenRoom,
+  onSyncRestoreIntent,
+  onGroupCreateIntent,
   syncPending,
   captureBusy,
   onError,
@@ -133,7 +135,11 @@ export default function SettingsOverlay({
   syncPending: number;
   captureBusy: boolean;
   onError: (message: string) => void;
-  onSyncOpenChat: (chatId: string, rowId?: number | null) => void;
+  onSyncOpenChat: (chatId: string, rowId?: number | null, fgToken?: number) => void;
+  /** 回收站「恢复」意图（codex r5 P2）：推进 App 的前景代次。 */
+  onSyncRestoreIntent?: () => number;
+  /** 设置「智能体」里「建群」弹窗的导航意图（codex r5 基线 P2）。 */
+  onGroupCreateIntent?: () => void;
   onEditorDirtyChange: (dirty: boolean) => void;
   onRequestLeave: (after: () => void) => void;
   home: string;
@@ -186,6 +192,7 @@ export default function SettingsOverlay({
             onDeleteRoom={onDeleteRoom}
             onOpenChat={onOpenChat}
             onOpenRoom={onOpenRoom}
+            onCreateIntent={onGroupCreateIntent}
           />
         ) : null;
       case "tools":
@@ -203,6 +210,7 @@ export default function SettingsOverlay({
             captureBusy={captureBusy}
             onError={onError}
             onOpenChat={onSyncOpenChat}
+            onRestoreIntent={onSyncRestoreIntent}
           />
         ) : null;
       case "files":

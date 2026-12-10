@@ -130,6 +130,15 @@ export interface SidebarProps {
   onOpenMultiChatSession: (id: string) => void;
   /** 删除某个对比会话（App 弹确认并级联删除）。 */
   onDeleteMultiChat: (id: string, title: string) => void;
+  /** 重命名群聊（App 调 groupRename + 刷新列表；失败 toast 并返回 false）。 */
+  onRoomRename: (id: string, name: string) => Promise<boolean>;
+  /** 重命名对比会话（App 调 multiChatRename + 刷新摘要；失败 toast 并返回 false）。 */
+  onMultiRename: (id: string, title: string) => Promise<boolean>;
+  /** 群聊 ⋯ 菜单「重命名」发起的行内编辑请求（菜单在 App 层渲染）：nonce 变化
+   *  即进入该群聊行的编辑态。与普通会话的 renameRequest 同模式；本行的编辑
+   *  状态留在 Sidebar 内（安卓抽屉关闭会丢编辑，重开菜单可再发起）。 */
+  roomRenameRequest?: { id: string; name: string; nonce: number } | null;
+  onRoomRenameRequestConsumed?: () => void;
   onManageBots: () => void;
   onOpenActivity: () => void;
   onOpenBrowser?: () => void;
@@ -194,6 +203,10 @@ export default function Sidebar({
   multiChats,
   onOpenMultiChatSession,
   onDeleteMultiChat,
+  onRoomRename,
+  onMultiRename,
+  roomRenameRequest,
+  onRoomRenameRequestConsumed,
   onManageBots,
   onOpenActivity,
   onOpenBrowser,
@@ -216,6 +229,18 @@ export default function Sidebar({
   /** 本次编辑在 App 的跨挂载代次 token：retry 时带回，App 据此拒绝覆盖更新的编辑。 */
   const editToken = useRef<number | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+  /** 群聊/对比会话行的行内改名（2026-12-09 问题 1）：kind=room|multi。两者
+   *  都不用双击进入——双击的首击会先触发打开会话/群聊（覆盖层页挡住第二击，
+   *  codex 评审 P1），群聊走 ⋯ 菜单的「重命名」，对比行有 ✎ 按钮。编辑状态
+   *  留在本组件（安卓抽屉关闭会丢编辑，重开菜单可再发起，与批量勾选的提升
+   *  不同：改名是单行短操作）。 */
+  const [kindedRename, setKindedRename] = useState<
+    { kind: "room" | "multi"; id: string; initial: string } | null
+  >(null);
+  const [kindedDraft, setKindedDraft] = useState("");
+  /** 行内改名编辑代次（codex r5 P2）：每次进入编辑 +1——失败回执只在
+   *  「仍是同一次编辑」时恢复目标与草稿，绝不把 A 的草稿填进 B 的编辑。 */
+  const kindedEditSeqRef = useRef(0);
   // 批量勾选删除：多选模式与勾选集合在 App 持有（compact 抽屉关闭会卸载本组件，
   // 状态提升后才不会丢）。勾选按 (chat_id, record_id) 身份记录——同键重建的新行
   // 不继承旧勾选。正在工作的会话禁勾（后端也会跳过）。勾中的会话全部消失（删除
@@ -284,6 +309,9 @@ export default function Sidebar({
   // 对应行的编辑态。依赖整个请求对象：同一行连续重命名（nonce 递增）也会重新进入。
   useEffect(() => {
     if (!renameRequest) return;
+    // 菜单入口的普通会话改名也是「新的编辑」（codex r7 P2）：让群聊/对比行
+    // 的待恢复失败回填作废，避免 autoFocus 抢焦点触发误提交。
+    kindedEditSeqRef.current += 1;
     const token = renameRequest.token;
     // 消费时再校验一次代次：请求已渲染下来、effect 还没跑的间隙里，用户可能双击了
     // 另一行（代次已推进）——此时旧请求作废，不能把编辑态抢回来。
@@ -410,6 +438,9 @@ export default function Sidebar({
 
   const startRename = (chat: ChatMeta) => {
     renameSeq.current += 1;
+    // 普通会话改名也是「新的编辑」（codex r6 P2）：群聊/对比行的失败回执
+    // 不得再恢复本行的编辑态抢走焦点（autofocus 会让普通行失焦并提交）。
+    kindedEditSeqRef.current += 1;
     editToken.current = onRenameEditStart(chat.chat_id);
     setRenamingId(chat.chat_id);
     setRenameDraft(chat.title || chat.chat_id);
@@ -446,6 +477,51 @@ export default function Sidebar({
       setRenameDraft(rawDraft);
       setRenamingRecord(recordId);
     }
+  };
+
+  // ⋯ 菜单的「重命名」由 App 发起（菜单在 App 层渲染）：请求到达即进入对应
+  // 群聊行的编辑态（镜像普通会话 renameRequest 的消费模式）。
+  useEffect(() => {
+    if (!roomRenameRequest) return;
+    kindedEditSeqRef.current += 1;
+    // 反向同理（codex r7 P2）：普通行未完成的失败回填作废，避免它抢焦点。
+    renameSeq.current += 1;
+    setKindedRename({
+      kind: "room",
+      id: roomRenameRequest.id,
+      initial: roomRenameRequest.name,
+    });
+    setKindedDraft(roomRenameRequest.name);
+    onRoomRenameRequestConsumed?.();
+    // 依赖整个请求对象：同一行连续重命名（nonce 递增）也会重新进入。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomRenameRequest]);
+
+  /** 群聊/对比会话改名提交（2026-12-09 问题 1）：服务端 trim 后的值是唯一
+   *  裁决（长度/配对码在 Rust 侧校验），失败已由 App toast——不回填草稿、
+   *  不搬普通会话那套跨挂载重试（单行短操作，重试可从菜单/按钮再发起）。 */
+  const commitKindedRename = async () => {
+    const target = kindedRename;
+    if (!target) return;
+    const value = kindedDraft;
+    const editSeq = kindedEditSeqRef.current;
+    setKindedRename(null);
+    setKindedDraft("");
+    // 与进入编辑时的初始值相同则跳过（codex r2 P2）：第一次改名回读前
+    // 重开同一行会带旧标题，未改字符的失焦提交会排进串行写队列，把用户
+    // 随后看到的新标题再写回旧值。
+    if (value === target.initial) return;
+    const ok =
+      target.kind === "room"
+        ? await onRoomRename(target.id, value)
+        : await onMultiRename(target.id, value);
+    if (ok) return;
+    // 失败保留草稿（codex r4 P2）：服务端拒绝（编排进行中/校验失败）已由
+    // App toast；恢复编辑态免得重输。只在**编辑代次未变**时恢复（codex r5
+    // P2）——期间用户已开始别的行编辑时，目标与草稿都不动。
+    if (kindedEditSeqRef.current !== editSeq) return;
+    setKindedRename(target);
+    setKindedDraft(value);
   };
 
   const rowClass = (active: boolean) =>
@@ -487,8 +563,17 @@ export default function Sidebar({
             onChange={(e) => setRenameDraft(e.target.value)}
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
-              if (e.key === "Enter") void commitRename();
+              // 输入法用回车确认候选时不提交（codex r7 基线 P2）。
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                void commitRename();
+              }
               else if (e.key === "Escape") {
+                // Esc 在此消费（codex r1 P1-4）：不再冒泡到 document 的全局
+                // Esc 处理器——否则同一次 Esc 会穿过侧栏关掉前景覆盖层
+                // （群聊/对比页）。IME 组合中的 Esc 交给输入法取消组合：
+                // 照样消费冒泡，但不退出编辑。
+                e.stopPropagation();
+                if (e.nativeEvent.isComposing) return;
                 const token = editToken.current;
                 if (token !== null) {
                   if (editToken.current === token) editToken.current = null;
@@ -588,26 +673,51 @@ export default function Sidebar({
           room.running ? "animate-pulse bg-emerald-400" : "bg-emerald-500/60"
         }`}
       />
-      <button
-        onClick={() => onOpenRoom(room.id)}
-        onFocus={() => setFocusedRow(`room:${room.id}`)}
-        onBlur={() => setFocusedRow(null)}
-        className="min-w-0 flex-1 px-2 py-1.5 text-left max-md:py-2.5"
-        title={`${room.name}（${room.members.length} 个成员）`}
-      >
-        <span className="flex min-w-0 items-center gap-1 truncate text-xs max-md:text-[13px]">
-          <span className="shrink-0 text-gray-500">
-            <UsersIcon />
+      {kindedRename?.kind === "room" && kindedRename.id === room.id ? (
+        <input
+          ref={renameInputRef}
+          autoFocus
+          value={kindedDraft}
+          onChange={(e) => setKindedDraft(e.target.value)}
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              void commitKindedRename();
+            } else if (e.key === "Escape") {
+              // Esc 在此消费（codex r1 P1-4）：不冒泡到 document 的全局 Esc
+              // 处理器（否则会关掉前景覆盖层）。IME 组合中的 Esc 交给输入法
+              // 取消组合：照样消费冒泡，但不退出编辑。
+              e.stopPropagation();
+              if (e.nativeEvent.isComposing) return;
+              setKindedRename(null);
+            }
+          }}
+          onBlur={() => void commitKindedRename()}
+          placeholder={room.name}
+          className="min-w-0 flex-1 rounded-md border border-indigo-500/50 bg-[#161a22] px-2 py-1 text-xs text-gray-200 outline-none"
+        />
+      ) : (
+        <button
+          onClick={() => onOpenRoom(room.id)}
+          onFocus={() => setFocusedRow(`room:${room.id}`)}
+          onBlur={() => setFocusedRow(null)}
+          className="min-w-0 flex-1 px-2 py-1.5 text-left max-md:py-2.5"
+          title={`${room.name}（${room.members.length} 个成员，⋯ 菜单可重命名）`}
+        >
+          <span className="flex min-w-0 items-center gap-1 truncate text-xs max-md:text-[13px]">
+            <span className="shrink-0 text-gray-500">
+              <UsersIcon />
+            </span>
+            <ScrollingTitle
+              text={room.name}
+              enabled={titleScroll}
+              active={room.id === activeRoomId}
+              engaged={focusedRow === `room:${room.id}`}
+              className="min-w-0 flex-1"
+            />
           </span>
-          <ScrollingTitle
-            text={room.name}
-            enabled={titleScroll}
-            active={room.id === activeRoomId}
-            engaged={focusedRow === `room:${room.id}`}
-            className="min-w-0 flex-1"
-          />
-        </span>
-      </button>
+        </button>
+      )}
       <button
         onClick={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
@@ -639,22 +749,60 @@ export default function Sidebar({
           <rect x="8.8" y="3" width="5.4" height="10" rx="1.2" />
         </svg>
       </span>
+      {kindedRename?.kind === "multi" && kindedRename.id === item.id ? (
+        <input
+          ref={renameInputRef}
+          autoFocus
+          value={kindedDraft}
+          onChange={(e) => setKindedDraft(e.target.value)}
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              void commitKindedRename();
+            } else if (e.key === "Escape") {
+              // Esc 在此消费（同上）：不冒泡到 document 的全局 Esc 处理器。
+              // IME 组合中的 Esc 交给输入法取消组合：照样消费冒泡，不退出。
+              e.stopPropagation();
+              if (e.nativeEvent.isComposing) return;
+              setKindedRename(null);
+            }
+          }}
+          onBlur={() => void commitKindedRename()}
+          placeholder={item.title || "多模型对比"}
+          className="min-w-0 flex-1 rounded-md border border-indigo-500/50 bg-[#161a22] px-2 py-1 text-xs text-gray-200 outline-none"
+        />
+      ) : (
+        <button
+          onClick={() => onOpenMultiChatSession(item.id)}
+          onFocus={() => setFocusedRow(`multi:${item.id}`)}
+          onBlur={() => setFocusedRow(null)}
+          className="min-w-0 flex-1 px-2 py-1.5 text-left max-md:py-2.5"
+          title={`${item.title || "多模型对比"}（${item.participants} 个模型，✎ 可重命名）`}
+        >
+          <span className="flex min-w-0 items-center gap-1 truncate text-xs max-md:text-[13px]">
+            <ScrollingTitle
+              text={item.title || "多模型对比"}
+              enabled={titleScroll}
+              active={false}
+              engaged={focusedRow === `multi:${item.id}`}
+              className="min-w-0 flex-1"
+            />
+          </span>
+        </button>
+      )}
       <button
-        onClick={() => onOpenMultiChatSession(item.id)}
-        onFocus={() => setFocusedRow(`multi:${item.id}`)}
-        onBlur={() => setFocusedRow(null)}
-        className="min-w-0 flex-1 px-2 py-1.5 text-left max-md:py-2.5"
-        title={`${item.title || "多模型对比"}（${item.participants} 个模型）`}
+        onClick={(e) => {
+          e.stopPropagation();
+          const initial = item.title || "多模型对比";
+          kindedEditSeqRef.current += 1;
+          renameSeq.current += 1;
+          setKindedRename({ kind: "multi", id: item.id, initial });
+          setKindedDraft(initial);
+        }}
+        title="重命名此对比会话"
+        className="shrink-0 rounded px-1 text-[10px] text-gray-500 transition hover:text-gray-200"
       >
-        <span className="flex min-w-0 items-center gap-1 truncate text-xs max-md:text-[13px]">
-          <ScrollingTitle
-            text={item.title || "多模型对比"}
-            enabled={titleScroll}
-            active={false}
-            engaged={focusedRow === `multi:${item.id}`}
-            className="min-w-0 flex-1"
-          />
-        </span>
+        ✎
       </button>
       <button
         onClick={() => onDeleteMultiChat(item.id, item.title || "多模型对比")}

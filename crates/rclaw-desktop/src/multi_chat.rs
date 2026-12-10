@@ -663,18 +663,28 @@ struct ChatRun {
     live_attempts: HashSet<String>,
 }
 
+/// 「取消早于运行登记」的意图驻留窗口（codex r7/r8 P1）：离开确认发出的
+/// 取消可能先于派发 IPC 的运行登记到达；短暂驻留让紧接着开跑的 run 立即
+/// 撤销，避免确认离开后仍派发模型请求。窗口覆盖派发 IPC 在令牌校验/库写
+/// 上的排队（3 秒）；更长的登记延迟（极端负载）仍是已知有界残余，见交接
+/// 文档。超过窗口后的正常发送不会被旧取消命中。
+const CANCEL_INTENT_TTL: std::time::Duration = std::time::Duration::from_millis(3000);
+
 #[derive(Default)]
 pub struct MultiRuns {
     inner: Mutex<HashMap<String, ChatRun>>,
     /// 正在删除的会话：期间拒绝新 run（Idle/Running/Deleting 三态里的 Deleting，R5）。
     deleting: Mutex<std::collections::HashSet<String>>,
+    /// 无运行可取消时驻留的取消意图（chat_id → 时间戳），由 begin_chat 消费。
+    pending_cancel: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 impl MultiRuns {
     /// 开始一次会话级运行；已有运行中任务返回 None。
     fn begin_chat(&self, chat_id: &str, run_id: &str) -> Option<CancellationToken> {
         // 两个登记表都在同一临界区判断+写入：先读 deleting 再释放、后插 run 的写法
-        // 会把「删除刚刚开始」漏过去（R16 R5 P0）。锁序固定 inner → deleting。
+        // 会把「删除刚刚开始」漏过去（R16 R5 P0）。锁序固定 inner → deleting
+        // → pending_cancel。
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if self
             .deleting
@@ -687,6 +697,18 @@ impl MultiRuns {
         if guard.contains_key(chat_id) {
             return None;
         }
+        // 消费早到的取消意图（codex r7/r8 P1）：与插入 run 在同一临界区——
+        // 「查无运行→登记意图」与「登记运行」之间不存在可插队的窗口。
+        let cancelled_early = {
+            let mut pending = self
+                .pending_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match pending.remove(chat_id) {
+                Some(at) => at.elapsed() <= CANCEL_INTENT_TTL,
+                None => false,
+            }
+        };
         let token = CancellationToken::new();
         guard.insert(
             chat_id.to_string(),
@@ -698,7 +720,38 @@ impl MultiRuns {
                 live_attempts: HashSet::new(),
             },
         );
+        drop(guard);
+        if cancelled_early {
+            tracing::info!(%chat_id, "取消先于运行登记：本轮在开跑前即撤销");
+            token.cancel();
+        }
         Some(token)
+    }
+
+    /// 整会话取消的原子入口（codex r8）：在**同一临界区**判断「有没有 run」
+    /// 与「登记取消意图」——否则查无运行与登记之间插进的新 run 既看不到意图、
+    /// 意图又会误伤下一次派发。返回 true=有 run（调用方走 cancel_within_run），
+    /// false=已将意图登记给下一次 begin_chat。
+    fn whole_chat_cancel_or_mark(&self, chat_id: &str) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // 只有**真实运行**（run_id 有值）才走正常取消；修复占位（run_id
+        // 为 None，reconcile_stale_in_idle 期间防止新 run 插入）视为空闲
+        // （codex r9 P1）：登记意图，占位结束后的真实派发由 begin_chat
+        // 消费并立即撤销。
+        if guard
+            .get(chat_id)
+            .map(|run| run.run_id.is_some())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let mut pending = self
+            .pending_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.retain(|_, at| at.elapsed() <= CANCEL_INTENT_TTL);
+        pending.insert(chat_id.to_string(), std::time::Instant::now());
+        false
     }
 
     /// 为某个参与者派生该轮的独立取消令牌。
@@ -1622,6 +1675,34 @@ pub async fn multi_chat_delete(state: State<'_, AppState>, id: String) -> Result
     // 退役后（或本就没有 run）：级联删除。删除仍持 Deleting 占位——失败时
     // DeleteGuard Drop 释放，状态可重试（R5）。
     store.delete_chat(&id).map_err(|e| e.to_string())
+}
+
+/// 重命名对比会话（2026-12-09 问题 1）。标题是纯展示字段：写 title 不触
+/// 在途 run 的轮次数据，也不动 updated_ts（改名不应把会话顶到列表最上面，
+/// 与普通会话改名的语义一致）。上限 120 字符与 `chat_rename` 对齐；trim 后
+/// 空串拒绝——对比会话没有「恢复自动派生标题」的语义。
+#[tauri::command]
+pub async fn multi_chat_rename(
+    state: State<'_, AppState>,
+    id: String,
+    title: String,
+) -> Result<(), String> {
+    let (store, _, _) = components(&state)?;
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("会话名不能为空".to_string());
+    }
+    if title.chars().count() > 120 {
+        return Err("会话名过长（上限 120 字符）".to_string());
+    }
+    store
+        .rename_chat(&id, title)
+        .map_err(|e: rclaw_store::StoreError| {
+            // StoreError::Other 的 Display 带「其它: 」前缀；去掉它对齐
+            // detail() 的「会话不存在」文案（并发删除时给用户可理解的提示）。
+            let text = e.to_string();
+            text.strip_prefix("其它: ").unwrap_or(&text).to_string()
+        })
 }
 
 #[tauri::command]
@@ -2878,6 +2959,13 @@ pub async fn multi_chat_cancel(
     let (store, _, _) = components(&state)?;
     // 取消与提交共用同一运行闸门：在同一 run 身份下先落库（queued/running →
     // cancelled）、再置令牌，之后到达的完成事务无法再写 done；期间也不会串到下一轮。
+    // 整会话取消：先原子地判断「有 run / 无 run 登记意图」（codex r8）。
+    // 单席取消不登记意图——避免把「取消一个已收尾席位」误伤下一次派发。
+    if participant_id.is_none() && !state.multi_runs.whole_chat_cancel_or_mark(&chat_id) {
+        // 无 run 可取消（最常见的是派发 IPC 尚未登记）：意图已登记，
+        // 紧接着的 begin_chat 会在开跑瞬间撤销本轮。
+        return Ok(false);
+    }
     let mut failure: Option<String> = None;
     let cancelled = state
         .multi_runs

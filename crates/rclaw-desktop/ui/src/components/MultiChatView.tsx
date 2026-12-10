@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   effortLabel,
+  type MultiChatBrief,
   type MultiChatDto,
   type MultiPreviewDto,
   type WebModelDto,
@@ -47,6 +48,123 @@ function timeLabel(ts: number): string {
   return `${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
+// ---------------------------------------------------------------------------
+// 面板拖高（2026-12-09 问题 3）：「会话」/「＋模型」两个上盖板的底缘原本
+// 是固定 max-h-% 的死线，用户无法调整上下分界。这里用 Pointer Events 实现
+// 纵向拖拽（触摸与鼠标同路），高度偏好拖动**结束**才写 localStorage，双击
+// 手柄清除自定义高度回到默认（max-h-% 自动高度）。
+// ---------------------------------------------------------------------------
+
+const MULTI_LIST_PANEL_H_KEY = "rclaw_multi_list_panel_h";
+const MULTI_ADD_PANEL_H_KEY = "rclaw_multi_add_panel_h";
+/** 面板高度夹取下限（px）。 */
+const PANEL_H_MIN = 96;
+/** 面板与对比页其余区域（顶栏/输入区/最小正文）之间的余量（px）：拖动时
+ *  按对比页容器实时高度夹取，另一个面板开着时按它**当前**的渲染高度扣除
+ *  （两个面板可同时打开，不能把正文区压成 0）。 */
+const PANEL_H_RESERVED = 140;
+/** 拖拽手柄占位（px，随开合面板数累加）。 */
+const PANEL_HANDLE_H = 12;
+/** 极端短视口下的绝对下限：预算连两个 96 都放不下时同步降低下限，
+ *  保证两块面板 + 手柄 + 正文预留的总和不超过容器（codex r6 P2）。 */
+const PANEL_H_FLOOR = 48;
+
+/** 从 localStorage 读面板高度偏好：缺失/非法/低于下限回退 null（默认
+ *  max-h-% 行为）。写侧只存夹取过的值。 */
+function readStoredPanelHeight(key: string): number | null {
+  const raw = Number.parseInt(localStorage.getItem(key) ?? "", 10);
+  // 拖动下限是硬底 24（与 clampPanelHeight 同口径，codex r7/r8 P2）：
+  // 读写同一有效范围，显示时再按视口夹取。
+  if (!Number.isFinite(raw) || raw < 24) return null;
+  return raw;
+}
+
+/** 面板拖高手柄：贴在面板底缘之下的一条窄带（视觉线仍是面板的 border-b）。
+ *  Pointer Events + setPointerCapture：鼠标与触摸同路；touch-action:none 只
+ *  施加在手柄上，不挡面板滚动。
+ *
+ *  多指/多手柄仲裁（codex r2 P2）：宿主持有 dragOwnerRef（当前拖拽的所有者
+ *  记号）与 dragCleanupRef（中断恢复闭包）。onPointerDown 先抢所有权——同一
+ *  时刻只有一个手柄、一个指针在拖；第二指/另一手柄的按下被忽略。收尾
+ *  （pointerup / pointercancel / lostpointercapture / 宿主清理）共用同一份
+ *  幂等 restore：只清理仍是自己所有权的槽位，不会把别的拖拽状态清掉。 */
+function PanelResizeHandle({
+  onDrag,
+  onEnd,
+  onReset,
+  dragOwnerRef,
+  dragCleanupRef,
+}: {
+  onDrag: (clientY: number) => void;
+  onEnd: () => void;
+  onReset: () => void;
+  /** 宿主级所有权槽（同一时刻只允许一个手柄拖拽）。 */
+  dragOwnerRef: React.MutableRefObject<object | null>;
+  /** 宿主级中断恢复槽（面板关闭/卸载时统一恢复全局样式）。 */
+  dragCleanupRef: React.MutableRefObject<(() => void) | null>;
+}) {
+  const owner = useRef({});
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    // 同一时刻只接受一个指针（含另一手柄的拖拽）：已有所有者时忽略。
+    if (dragOwnerRef.current !== null) return;
+    e.preventDefault();
+    const target = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      target.setPointerCapture(pointerId);
+    } catch {
+      // 已释放的指针（自动化/快速连点）：放弃本次拖拽。
+      return;
+    }
+    dragOwnerRef.current = owner.current;
+    document.body.style.cursor = "row-resize";
+    document.body.style.userSelect = "none";
+    let finished = false;
+    // 全部事件按发起指针 ID 过滤（codex r3 P2）：隐式指针捕获下，第二根
+    // 手指的移动/抬起也会命中手柄，不过滤会抢改高度或提前结束第一根的拖拽。
+    const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      if (ev.clientY > 0) onDrag(ev.clientY);
+    };
+    // 幂等收尾：指针抬起/取消/失去捕获/宿主清理共用；解绑用**注册时的同一
+    // 引用**（codex r3 P2：此前后两处引用不一致会残留监听器）。
+    const teardown = () => {
+      if (finished) return;
+      finished = true;
+      target.removeEventListener("pointermove", move);
+      target.removeEventListener("pointerup", end);
+      target.removeEventListener("pointercancel", end);
+      target.removeEventListener("lostpointercapture", end);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      if (dragOwnerRef.current === owner.current) {
+        dragOwnerRef.current = null;
+        dragCleanupRef.current = null;
+      }
+    };
+    const end = (ev?: PointerEvent) => {
+      if (ev && ev.pointerId !== pointerId) return;
+      if (finished) return;
+      teardown();
+      onEnd();
+    };
+    dragCleanupRef.current = teardown;
+    target.addEventListener("pointermove", move);
+    target.addEventListener("pointerup", end);
+    target.addEventListener("pointercancel", end);
+    target.addEventListener("lostpointercapture", end);
+  };
+  return (
+    <div
+      onPointerDown={onPointerDown}
+      onDoubleClick={onReset}
+      title="拖动调整面板高度（双击恢复默认）"
+      className="h-3 shrink-0 cursor-row-resize bg-transparent transition-colors hover:bg-indigo-400/30"
+      style={{ touchAction: "none" }}
+    />
+  );
+}
+
 /** 厂商小 logo（r3-UI-D/E）：会话列表/详情头部区分对话归属；轮次未结束时闪烁。 */
 function VendorBadge({
   vendor,
@@ -80,6 +198,13 @@ export default function MultiChatView({
   onRegisterCreateInvoker,
   onExternalDeleted,
   onAfterCreate,
+  briefs,
+  onBusyChanged,
+  onNavigateIntent,
+  onRegisterLeaveInvoker,
+  getForegroundEpoch,
+  suspendBack,
+  blockPointer,
 }: {
   onClose: () => void;
   onError?: (message: string) => void;
@@ -108,6 +233,35 @@ export default function MultiChatView({
    *  抽屉——安卓在对比页打开时滑开抽屉再点侧栏入口，新会话不能切到抽屉
    *  底下。 */
   onAfterCreate?: () => void;
+  /** 侧栏 briefs 摘要（2026-12-09 问题 1）：侧栏改名成功后 App 刷新 briefs，
+   *  顶栏与页内「会话」面板优先显示它的标题——改名立即可见，不必推进详情
+   *  代次（codex 评审）。 */
+  briefs?: MultiChatBrief[];
+  /** 在途请求上报（2026-12-09 问题 4）：App 的侧栏显式导航据此决定是否
+   *  先确认再关页。发送/总结/轮次运行/预览签票任一在途即 true；gen 在每次
+   *  「空闲→忙碌」上升沿 +1——异步回执（Bot revive/仅本机）用它区分「同一
+   *  个轮次」与「结束后又开始了新轮次」（codex r3 P1），避免旧许可取消新轮。
+   */
+  onBusyChanged?: (busy: boolean, gen: number) => void;
+  /** 页内显式导航意图（codex r3/r4 P2）：新建与切换在本页通过离开守卫后、
+   *  发起 IPC 前同步上报——App 推进前景代次，较早的 revive/仅本机回执据此
+   *  作废，不会在回执到达前把页面卸载掉；A→B→A 往返也能作废旧许可。 */
+  onNavigateIntent?: () => void;
+  /** 注册「离开本页」的异步调用器（codex r9 P1）：App 的侧栏显式导航在
+   *  忙碌确认后调用它——等取消被后端接纳再关页导航；失败（false）时 App
+   *  留在本页。卸载时回收为恒 true 的 no-op。 */
+  onRegisterLeaveInvoker?: (invoke: () => Promise<boolean>) => void;
+  /** App 的前景导航代次读取器（codex r12 P2）：页内切换/新建在等待取消
+   *  回执后复核它是否仍等于意图时刻的值——等待期间用户点了侧栏（推进
+   *  代次）时，先发起的页内导航让位给后点的跨页入口。 */
+  getForegroundEpoch?: () => number;
+  /** 被上层覆盖（设置/活动打开在其上）：暂停本页对这些事件的全局返回处理
+   *  （codex r5 基线 P2）——安卓返回与桌面 Esc 应由最上层消费。 */
+  suspendBack?: boolean;
+  /** 上层遮罩与本报同层（安卓抽屉 scrim 也 z-40、本页后渲染盖住它）：
+   *  暂停本页的指针命中，让点击落到遮罩上收起抽屉，而不是命中本页按钮
+   *  （codex r7 基线 P1）。 */
+  blockPointer?: boolean;
 }) {
   const [chats, setChats] = useState<MultiChatDto[]>([]);
   const [chat, setChat] = useState<MultiChatDto | null>(null);
@@ -125,6 +279,9 @@ export default function MultiChatView({
   const [addSearch, setAddSearch] = useState(false);
   /** 草稿按会话隔离（R24-09）：切页/新建不会把 A 的正文带进 B。 */
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  /** 添加面板实例代次（codex r8 P2）：每次打开 +1——迟到的添加回执只关闭
+   *  发起它的那次面板，不关用户后来重开的面板。 */
+  const addPanelSeqRef = useRef(0);
   /** 已确认删除的会话 ID（R25-10）：迟到的详情回执不得把它们加回列表/选中。 */
   const deletedIdsRef = useRef<Set<string>>(new Set());
   /** 当前目标会话详情加载失败（R25-12）：给出可重试的错误态。 */
@@ -148,6 +305,35 @@ export default function MultiChatView({
     effort: string;
     search: boolean;
     label: string;
+  } | null>(null);
+  /** 派发 IPC 在途（codex r11 P1 / r12 P1）：广播/重试的**受理回执到达之前**
+   *  也必须按忙碌处理——否则同会话重选可能读回上一轮终态把 sending 清掉，
+   *  用户在新轮详情到达前无确认离开，广播留在后台继续跑。绑定发起派发的
+   *  会话：期间切到空闲的 B 时不得把 A 的在途标记算到 B 头上（否则离开 B
+   *  会向空闲会话登记取消意图，误杀 B 的下一次正常派发）。 */
+  const [dispatchPending, setDispatchPending] = useState<{ chatId: string } | null>(
+    null,
+  );
+  /** 重试已被后端受理、但详情尚未确认它（codex r5 基线 P1）：重试分支
+   *  不像发送那样 setSending，受理回执后 previewBusy 清零、旧详情仍显示
+   *  终态——聚合 busy 会瞬间为假，侧栏切换就会无确认卸载页面并取消重试。
+   *  这个标记在详情成功应用/离开确认取消/成功切页时清除，期间按忙碌处理。 */
+  const [retrySettling, setRetrySettling] = useState(false);
+  /** 重试受理的详情确认条件（codex r6 P1）：{roundId, minAttempts}——只有
+   *  包含「本回合尝试数 ≥ 受理时+1」的快照才能清除 retrySettling。添加席位
+   *  等旁路回执可能带回旧快照，不能让它提前清掉忙碌。 */
+  const retrySettleRef = useRef<{ roundId: string; minAttempts: number } | null>(
+    null,
+  );
+  /** 参与者卡片右键菜单（2026-12-09 问题 5）：「移除席位」直达，不必先开
+   *  详情浮层。切会话/开预览时收起（effect），Esc 与安卓返回走 useBackClose。
+   *  chatId 记录菜单所属会话（codex r2 P2）：detailReady 是渲染值，加载切换
+   *  窗口里旧 DOM 的点击闭包仍可能通过——执行时改读实时 chatIdRef 核对。 */
+  const [cardMenu, setCardMenu] = useState<{
+    participantId: string;
+    chatId: string;
+    x: number;
+    y: number;
   } | null>(null);
 
   const chatIdRef = useRef<string | null>(null);
@@ -186,6 +372,244 @@ export default function MultiChatView({
   useEffect(() => {
     onAfterCreateRef.current = onAfterCreate;
   });
+  /** 在途请求上报回调（ref 持有）：busy 计算变化时上报最新版（问题 4）。 */
+  const onBusyChangedRef = useRef(onBusyChanged);
+  useEffect(() => {
+    onBusyChangedRef.current = onBusyChanged;
+  });
+  /** 页内新建的导航意图回调（ref 持有，codex r3 P2）。 */
+  const onNavigateIntentRef = useRef(onNavigateIntent);
+  useEffect(() => {
+    onNavigateIntentRef.current = onNavigateIntent;
+  });
+  /** 异步离开调用器注册回调（ref 持有，codex r9 P1）。 */
+  const onRegisterLeaveInvokerRef = useRef(onRegisterLeaveInvoker);
+  useEffect(() => {
+    onRegisterLeaveInvokerRef.current = onRegisterLeaveInvoker;
+  });
+  /** leaveCurrent 的渲染期镜像（ref 持有）：挂载时注册给 App 的调用器
+   *  经它转发到最新闭包，读到的是当次真实的忙碌/状态。 */
+  const leaveCurrentRef = useRef<
+    (options?: { skipConfirm?: boolean }) => Promise<boolean>
+  >(() => Promise.resolve(true));
+  /** 侧栏改名的最新标题（问题 1）：briefs 由 App 持有并刷新，顶栏与页内
+   *  「会话」面板优先显示 briefs 里的标题——App 刷新后改名立即可见，不必
+   *  推进详情代次。briefs 缺该行/标题为空时回落详情或列表自己的标题。 */
+  const briefTitle = (chatId: string, fallback?: string): string => {
+    const title = briefs?.find((item) => item.id === chatId)?.title?.trim();
+    if (title) return title;
+    return fallback?.trim() || "多模型对比";
+  };
+  /** 对比页根容器（absolute inset-0）：拖高夹取用它的高度，避免把正文区
+   *  与输入区压没（问题 3）。 */
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const listPanelRef = useRef<HTMLDivElement | null>(null);
+  const addPanelRef = useRef<HTMLDivElement | null>(null);
+  /** 面板拖高（问题 3）：null = 默认行为（max-h-% 自动高度）；拖过后为
+   *  显式 px 高度（内联 style 覆盖 max-h）。偏好拖动结束时才写盘。ref 镜像
+   *  供手柄的收尾回调读取当次最终值。 */
+  const [listPanelH, setListPanelH] = useState<number | null>(() =>
+    readStoredPanelHeight(MULTI_LIST_PANEL_H_KEY),
+  );
+  const [addPanelH, setAddPanelH] = useState<number | null>(() =>
+    readStoredPanelHeight(MULTI_ADD_PANEL_H_KEY),
+  );
+  const listPanelHRef = useRef<number | null>(listPanelH);
+  listPanelHRef.current = listPanelH;
+  const addPanelHRef = useRef<number | null>(addPanelH);
+  addPanelHRef.current = addPanelH;
+  /** 拖拽仲裁与中断兜底（codex r1/r2 P2）：dragOwnerRef 是当前拖拽的所有者
+   *  记号（同一时刻只允许一个手柄/指针），dragCleanupRef 是它的中断恢复闭包
+   *  ——面板开合（被拖的那个可能随之卸载，收不到 pointerup）与视图卸载时
+   *  统一恢复全局光标/禁选样式。 */
+  const dragOwnerRef = useRef<object | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+      dragOwnerRef.current = null;
+    };
+  }, [listOpen, addOpen]);
+  /** 面板可用高度（codex r1 P2 / r2 P2 / r3 P2）：**偏好不动、显示取
+   *  min(偏好, 可用)**——容器变矮（安卓旋转/软键盘）时收敛显示值、空间
+   *  恢复自动回弹；localStorage 偏好与拖动值不受影响。两块面板同时有自定义
+   *  高度时**在同一次计算里分配同一份预算**（按偏好比例，各保下限）——各自
+   *  按对方上一帧高度夹取会在窗口恢复时双双重叠超预算。初始 Infinity 避免
+   *  首帧误夹（effect 首跑即校正）。 */
+  const [listPanelMaxH, setListPanelMaxH] = useState(Number.POSITIVE_INFINITY);
+  const [addPanelMaxH, setAddPanelMaxH] = useState(Number.POSITIVE_INFINITY);
+  useEffect(() => {
+    const measure = () => {
+      const total = rootRef.current?.clientHeight ?? 0;
+      if (total <= 0) return;
+      const handles =
+        (listOpen ? PANEL_HANDLE_H : 0) + (addOpen ? PANEL_HANDLE_H : 0);
+      // 预留量随容器收缩（codex r8 P2）：极短容器里固定 140px 会把预算
+      // 压到下限以下，反过来溢出可用空间。
+      const reserved = Math.min(PANEL_H_RESERVED, Math.floor(total / 3));
+      const budget = Math.max(PANEL_H_FLOOR, total - reserved - handles);
+      // 短视口动态下限（codex r6 P2）：预算不足两个 96 时按预算/2 收缩，
+      // 保证面板+手柄+正文预留不超容器。
+      // 短视口下限（codex r6/r7 P2）：预算不足两个 96 时按预算/2 收缩，
+      // 极短视口（预算 < 96）允许降到硬底 24——面板+手柄+正文预留永不超容器。
+      const min = Math.max(
+        24,
+        Math.min(PANEL_H_MIN, Math.floor(budget / 2)),
+      );
+      const listPref = listPanelH;
+      const addPref = addPanelH;
+      if (listOpen && addOpen && listPref != null && addPref != null) {
+        // 双自定义高度：一次分配，两项之和不超过预算（codex r4 P2）：
+        // 一侧偏好已在/低于下限 → 它按偏好原样显示，另一侧吃剩余；两侧都
+        // 高于下限 → 按偏好比例缩放，份额不足下限的一侧改以下限保底、
+        // 另一侧取剩余（预算 ≥ 2×下限时总和恰为预算）。
+        const sum = listPref + addPref;
+        if (sum <= budget) {
+          setListPanelMaxH(Number.POSITIVE_INFINITY);
+          setAddPanelMaxH(Number.POSITIVE_INFINITY);
+        } else if (listPref <= min) {
+          setListPanelMaxH(listPref);
+          setAddPanelMaxH(Math.max(min, budget - listPref));
+        } else if (addPref <= min) {
+          setAddPanelMaxH(addPref);
+          setListPanelMaxH(Math.max(min, budget - addPref));
+        } else {
+          const listShare = Math.floor((budget * listPref) / sum);
+          if (listShare < min) {
+            setListPanelMaxH(min);
+            setAddPanelMaxH(Math.max(min, budget - min));
+          } else if (budget - listShare < min) {
+            setAddPanelMaxH(min);
+            setListPanelMaxH(Math.max(min, budget - min));
+          } else {
+            setListPanelMaxH(listShare);
+            setAddPanelMaxH(budget - listShare);
+          }
+        }
+        return;
+      }
+      if (listOpen && addOpen && listPref != null && addPref == null) {
+        // 混合（自定义 + 自动，codex r5 P2）：自动侧的自然高度先扣，自定义
+        // 侧再扣回给自动侧留出下限——两侧上限同吃一份预算，不再只夹一侧。
+        // 用 scrollHeight（自然内容高度）而非被夹取后的 offsetHeight（codex
+        // r8 P2）：否则「夹取→变高→判定充足→解除上限」会反复伸缩。
+        const addEl = addPanelRef.current;
+        const addNatural = addEl
+          ? Math.min(addEl.scrollHeight, Math.floor(total * 0.45))
+          : 0;
+        if (listPref + addNatural <= budget) {
+          setListPanelMaxH(Number.POSITIVE_INFINITY);
+          setAddPanelMaxH(Number.POSITIVE_INFINITY);
+        } else {
+          const listMax = Math.max(min, budget - addNatural);
+          setListPanelMaxH(listMax);
+          setAddPanelMaxH(
+            Math.max(min, budget - Math.min(listPref, listMax)),
+          );
+        }
+        return;
+      }
+      if (listOpen && addOpen && listPref == null && addPref != null) {
+        // 自然高度同上（codex r8 P2）。
+        const listEl = listPanelRef.current;
+        const listNatural = listEl
+          ? Math.min(listEl.scrollHeight, Math.floor(total * 0.40))
+          : 0;
+        if (addPref + listNatural <= budget) {
+          setListPanelMaxH(Number.POSITIVE_INFINITY);
+          setAddPanelMaxH(Number.POSITIVE_INFINITY);
+        } else {
+          const addMax = Math.max(min, budget - listNatural);
+          setAddPanelMaxH(addMax);
+          setListPanelMaxH(
+            Math.max(min, budget - Math.min(addPref, addMax)),
+          );
+        }
+        return;
+      }
+      if (listOpen && addOpen) {
+        // 双自动（codex r7/r8 P2）：五五分同一份预算，且不越过类上的
+        // 百分比上限（内联 maxHeight 会盖过 40%/45% 类，必须取较小值）。
+        const half = Math.floor(budget / 2);
+        setListPanelMaxH(Math.min(half, Math.floor(total * 0.40)));
+        setAddPanelMaxH(
+          Math.min(budget - half, Math.floor(total * 0.45)),
+        );
+      } else {
+        // 单开（codex r9/r10 P2）：自定义高度按整份预算（拖动结果不被类
+        // 百分比上限反压）；**自动**面板才受类上的 40% / 45% 约束。
+        setListPanelMaxH(
+          listPanelH != null
+            ? budget
+            : listOpen
+              ? Math.min(budget, Math.floor(total * 0.40))
+              : Number.POSITIVE_INFINITY,
+        );
+        setAddPanelMaxH(
+          addPanelH != null
+            ? budget
+            : addOpen
+              ? Math.min(budget, Math.floor(total * 0.45))
+              : Number.POSITIVE_INFINITY,
+        );
+      }
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    // 自动高度面板内容变化（如厂商列表回执后变高）不触发 window resize
+    // （codex r4 P2）：观察根容器与两个面板，尺寸变化即重算预算。测量的
+    // 输出对相同输入幂等，观察自身高度的变化不会形成回路。
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(() => measure());
+      for (const el of [rootRef.current, listPanelRef.current, addPanelRef.current]) {
+        if (el) observer.observe(el);
+      }
+    }
+    return () => {
+      window.removeEventListener("resize", measure);
+      observer?.disconnect();
+    };
+    // 受限面板的内容变化不改变外框（RO 不触发，codex r9 P2）：把影响
+    // scrollHeight 的状态并入依赖，内容一变就重算预算。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    listOpen,
+    addOpen,
+    listPanelH,
+    addPanelH,
+    picked,
+    vendors,
+    chats.length,
+    chat?.id,
+    chat?.participants.length,
+    chat?.rounds.length,
+  ]);
+  /** 拖动中的夹取：期望高度 = clientY - 面板顶缘；上限 = 容器高 - 预留 -
+   *  另一面板（若开着）当前渲染高度。返回 null = 拿不到参照（放弃本次）。 */
+  const clampPanelHeight = (me: "list" | "add", clientY: number): number | null => {
+    const panel = me === "list" ? listPanelRef.current : addPanelRef.current;
+    if (!panel) return null;
+    const top = panel.getBoundingClientRect().top;
+    const total = rootRef.current?.clientHeight ?? window.innerHeight;
+    const handles =
+      (listOpen ? PANEL_HANDLE_H : 0) + (addOpen ? PANEL_HANDLE_H : 0);
+    // 与 measure 同口径的收缩预留（codex r9 P2）：短视口下拖动可达的
+    // 高度必须等于自动显示允许的高度。
+    const reserved = Math.min(PANEL_H_RESERVED, Math.floor(total / 3));
+    const budget = Math.max(PANEL_H_FLOOR, total - reserved - handles);
+    // 短视口下限同上（codex r6/r7 P2）：硬底 24，且不超过预算的一半。
+    const min = Math.max(
+      24,
+      Math.min(PANEL_H_MIN, Math.floor(budget / 2)),
+    );
+    const otherOpen = me === "list" ? addOpen : listOpen;
+    const otherRect = me === "list" ? addPanelRef.current : listPanelRef.current;
+    const otherH = otherOpen ? otherRect?.offsetHeight ?? 0 : 0;
+    const max = Math.max(min, budget - otherH);
+    return Math.max(min, Math.min(max, clientY - top));
+  };
   /** 已处理的导航请求（seq,id）：同 seq 同 id 不重复触发（挂载时不重复选中）。 */
   const handledNavRef = useRef<{ seq: number; id: string | null }>({
     seq: navSeq ?? 0,
@@ -279,6 +703,21 @@ export default function MultiChatView({
     if (chatIdRef.current !== detail.id) return;
     // 详情成功应用 = 名单已是最新（codex r5 P2 1766）。
     rosterDirtyRef.current = false;
+    // 详情已确认才解除「重试受理待确认」（codex r6 P1）：只有包含本次重试
+    // 尝试（该回合尝试数 ≥ 受理前+1）的快照才算数——添加席位等旁路回执
+    // 带回的旧快照不得提前清掉忙碌。
+    const settleGate = retrySettleRef.current;
+    if (
+      !settleGate ||
+      detail.rounds.some(
+        (round) =>
+          round.id === settleGate.roundId &&
+          round.attempts.length >= settleGate.minAttempts,
+      )
+    ) {
+      retrySettleRef.current = null;
+      setRetrySettling(false);
+    }
     rememberAttempts(detail);
     // 回放身份登记前到达的增量；最新轮全终态时校正发送按钮。
     const buffered = earlyDeltasRef.current;
@@ -306,8 +745,11 @@ export default function MultiChatView({
       }
     }
     // 只按「当前已提交轮」的持久终态校正发送按钮（旧详情不提前解锁）。
+    // 等待受理回执期间同样不校正（codex r12 P2）：roundRef 还是上一轮，
+    // 同会话重选带回的旧快照不得把新派发的发送态清掉。
     const lastRound = detail.rounds[detail.rounds.length - 1];
     if (
+      !awaitingReceiptRef.current &&
       lastRound &&
       lastRound.id === roundRef.current &&
       lastRound.attempts.length > 0 &&
@@ -365,17 +807,42 @@ export default function MultiChatView({
     }
   };
 
+  /** 页内选择的导航代次（codex r9 P2）：等待取消回执期间用户重新选择时，
+   *  旧的切换不得在回执到达后继续生效。 */
+  const selectSeqRef = useRef(0);
   const selectChat = async (id: string, options?: { skipLeave?: boolean }) => {
     if (deletedIdsRef.current.has(id)) return;
     if (id === chatIdRef.current) {
       // 同会话重选只刷新详情（R21-10）：推进代次会把在途 send/retry 回执变成
       // 过期，done 永久压在暂存里、按钮停在发送中。
+      selectSeqRef.current += 1;
+      // 但它是**用户的显式导航意图**（codex r10 P2）：推进 App 前景代次，
+      // 使正在等待同一取消回执的跨页导航/在途新建回执作废。
+      onNavigateIntentRef.current?.();
       setListOpen(false);
       await refresh(id);
       return;
     }
+    const selectSeq = ++selectSeqRef.current;
+    // 意图先于等待登记（codex r11 P2）：与 App 的跨页导航共用取消回执时，
+    // 各自的最新导航才能胜出（先点的群聊不得抢先关页）。
+    if (!options?.skipLeave) onNavigateIntentRef.current?.();
+    // 与 App 跨页入口共用前景代次（codex r12 P2）：等待取消回执期间用户
+    // 又点了侧栏群聊/会话（推进前景代次），先发起的页内切换不得后来居上。
+    const fgAtIntent = getForegroundEpoch?.() ?? null;
     // 删除当前会话后的接替选择不再询问（R25-10）：删除本身已确认并取消在途。
-    if (!options?.skipLeave && !leaveCurrent()) return;
+    if (!options?.skipLeave && !(await leaveCurrent())) return;
+    // 等待取消回执期间用户又选了别的会话：本次切换作废（codex r9 P2）。
+    if (selectSeqRef.current !== selectSeq) return;
+    if (fgAtIntent !== null && (getForegroundEpoch?.() ?? null) !== fgAtIntent) {
+      return;
+    }
+    // 等待期间目标被删（外部删除通知/菜单删除）或视图已卸载：不得选中
+    // 一个打不开的会话（codex r10 P2）。
+    if (deletedIdsRef.current.has(id) || unmountedRef.current) return;
+    // 确认后成功切走：旧会话的重试受理标记不再属于本页。
+    retrySettleRef.current = null;
+    setRetrySettling(false);
     const changed = true;
     viewEpochRef.current += 1;
     requestSeqRef.current += 1;
@@ -551,6 +1018,10 @@ export default function MultiChatView({
       // 选择（无接替时留空态，不自动新建）。墓碑已在上面落位。
       if (chatIdRef.current !== id) return;
       void api.multiChatCancel(id);
+      // 当前会话被外部删除：重试受理标记随页面一起失效（codex r7 P2）——
+      // 否则旧轮的确认条件会一直吊着，出现无谓的离开确认。
+      retrySettleRef.current = null;
+      setRetrySettling(false);
       viewEpochRef.current += 1;
       requestSeqRef.current += 1;
       chatIdRef.current = null;
@@ -580,15 +1051,34 @@ export default function MultiChatView({
     onRegisterCreateInvokerRef.current?.(() => {
       void createChatRef.current();
     });
+    // App 侧栏离开的异步取消失败保护（codex r9 P1）：等后端接纳取消再关页；
+    // App 的 requestMultiNav 已确认过，这里跳过重复弹窗（codex r10 P2）。
+    onRegisterLeaveInvokerRef.current?.(() =>
+      leaveCurrentRef.current({ skipConfirm: true }),
+    );
     return () => {
       cancelled = true;
       unmountedRef.current = true;
       const current = chatIdRef.current;
-      if (current) void api.multiChatCancel(current);
+      // 仅忙碌时补发、且同一会话同一活动段只取消一次（codex r8/r9）：空闲
+      // 关闭不调用（后端「无 run 的整会话取消」会登记短取消意图，误伤随后
+      // 的正常发送）；换会话或开始了新活动后旧标记失效，照常补发。
+      const dispatched = cancelDispatchedRef.current;
+      const alreadyCancelled =
+        !!dispatched &&
+        dispatched.chatId === current &&
+        dispatched.gen === busyGenRef.current;
+      if (current && busyForNavRef.current && !alreadyCancelled) {
+        void api.multiChatCancel(current);
+      }
       onRegisterDeletedNotifierRef.current?.(() => undefined);
       onRegisterCreateInvokerRef.current?.(() => undefined);
+      onRegisterLeaveInvokerRef.current?.(() => Promise.resolve(true));
       // 卸载即上报失选（codex r2 P1 App:409）：App 侧不再保留旧实例的选中值。
       onActiveChatChangedRef.current?.(null);
+      // 在途上报复位（问题 4）：App 不得残留旧实例的 busy（gen 保留，旧
+      // 许可本就随实例卸载作废——App 侧另有 multiOpen 判定）。
+      onBusyChangedRef.current?.(false, busyGenRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -702,6 +1192,19 @@ export default function MultiChatView({
           void refresh();
           return;
         }
+        // 匹配的终态回执即该回合新尝试完成的证据（codex r13 dsh P2）：受理
+        // 门同步结算——详情刷新失败时页面也不会一直按忙碌。
+        const settleGate = retrySettleRef.current;
+        // run 缺失时按 round 兜底（codex r13 dsh P2）：与暂存回放的匹配
+        // 口径一致（item.runId === run || !item.runId）。
+        if (
+          settleGate &&
+          payload.round_id === settleGate.roundId &&
+          (!runId || runRef.current === runId)
+        ) {
+          retrySettleRef.current = null;
+          setRetrySettling(false);
+        }
         setSending(false);
         void refresh();
       })
@@ -746,9 +1249,18 @@ export default function MultiChatView({
   );
 
   useEffect(() => {
+    // 等待新广播/重试的受理回执期间不做终态校正（codex r12 P2）：roundRef
+    // 仍是上一轮，同会话重选读回旧快照的终态不得提前解锁 sending。
+    if (awaitingReceiptRef.current) return;
+    // 受理门（retrySettle）未结算时也不校正：由 applyChat 按 minAttempts
+    // 判定，旧快照的终态不得绕过受理门清掉重试忙碌。
+    if (retrySettleRef.current) return;
     const last = chat?.rounds[chat.rounds.length - 1];
+    // 只认**本次派发轮次**的终态（codex r11 P1）：受理回执前的旧详情
+    // 不得把 sending 清掉（那会让忙碌判定提前归零）。
     if (
       last &&
+      last.id === roundRef.current &&
       last.attempts.length > 0 &&
       last.attempts.every((attempt) => TERMINAL.includes(attempt.state))
     ) {
@@ -768,61 +1280,242 @@ export default function MultiChatView({
         (attempt) => attempt.state === "running" || attempt.state === "queued",
       ),
     );
+  /** 在途请求上报（问题 4 / codex r3 P1）：App 的侧栏导航据此决定是否先
+   *  确认，异步回执则比对 gen——每次「空闲→忙碌」上升沿 +1，旧许可在
+   *  「结束后又开新轮」时自然过期。busy 计算与 leaveCurrent 同一口径。 */
+  // 运行态只认**当前会话**的详情（codex r10/r11 P1）：切到 B 的加载窗口
+  // 里 chat 仍是 A 的旧快照，旧轮的 hasRunning 不得把空闲的 B 算作忙碌
+  //（否则再离开会向空闲的 B 发取消、登记出误伤下一轮的意图）。
+  const runningCurrent =
+    chat !== null && chat.id === chatIdRef.current && hasRunning;
+  // 派发在途只算**发起派发的会话**（codex r12 P1）：切到 B 后 A 的 IPC 尚未
+  // 结算的窗口里，B 不得继承忙碌（否则离开空闲的 B 会登记出误杀下一轮的
+  // 取消意图）。IPC 结算时清除，后续详情刷新窗口由受理门单独覆盖。
+  const dispatchPendingCurrent =
+    dispatchPending !== null && dispatchPending.chatId === chatIdRef.current;
+  const busyForNav =
+    sending ||
+    summarizing ||
+    previewBusy ||
+    retrySettling ||
+    dispatchPendingCurrent ||
+    runningCurrent;
+  const busyGenRef = useRef(0);
+  const prevBusyForNavRef = useRef(false);
+  /** 卸载清理用（codex r8）：只在本页**确实忙碌**时补发取消——空闲关闭
+   *  的防御性取消会在后端留下「取消意图」，误伤 1.5 秒内的下一次发送。 */
+  const busyForNavRef = useRef(false);
+  busyForNavRef.current = busyForNav;
+  useEffect(() => {
+    if (busyForNav && !prevBusyForNavRef.current) busyGenRef.current += 1;
+    prevBusyForNavRef.current = busyForNav;
+    onBusyChangedRef.current?.(busyForNav, busyGenRef.current);
+  }, [busyForNav]);
 
   // 有在途请求时离开需确认（Android 返回键与按钮同一路径）。previewBusy
   // 与 leaveCurrent 同口径：覆盖确认→回执窗口（codex r7 P2 773）。
+  /** 已派发取消标记（codex r8 P1 / r9 P1）：绑到「会话 + 活动代次」——
+   *  一次离开只取消一次；换会话或开始新活动后标记失效，卸载清理照常补发。 */
+  const cancelDispatchedRef = useRef<{ chatId: string | null; gen: number } | null>(
+    null,
+  );
   const requestClose = () => {
-    if (sending || summarizing || hasRunning || previewBusy) {
-      if (!window.confirm("有进行中的请求，离开将取消本轮广播，确定返回？")) return;
-      const id = chatIdRef.current;
-      if (id) void api.multiChatCancel(id);
+    // 关闭入口与侧栏/页内切换同一忙碌口径（codex r6 P1）：重试受理待确认
+    // 也计入——否则返回/Esc/安卓返回会无确认卸载页面并取消重试。
+    if (!busyForNav) {
+      onClose();
+      return;
     }
-    onClose();
+    // 与页内离开共用同一在途结算（codex r9）：等待同一次确认与取消，
+    // 不重复弹窗、不重复派发取消。取消成功才关页（codex r8 P1）。
+    void (async () => {
+      if (!(await leaveCurrent())) return;
+      // 等待回执期间本实例可能已卸载/用户已重开视图（codex r11 P1）：
+      // 迟到的旧回执不得把（重新打开的）页面关掉。
+      if (unmountedRef.current) return;
+      onClose();
+    })();
   };
-  useBackClose(true, requestClose);
-  // 关闭预览必须同时清掉票据与动作（codex r1 P1-1）：只清 preview 会让
-  // requestSend 的守卫（previewAction 残留）把广播/单席发送永久静默拦截。
-  useBackClose(preview !== null, () => {
-    dismissPreview();
-  });
-  useBackClose(edit !== null, () => setEdit(null));
-  useBackClose(summaryOpen, () => setSummaryOpen(false));
-  useBackClose(addOpen, () => setAddOpen(false));
-  // 面板收起即复位选型（重开时从默认档开始）。
-  useEffect(() => {
-    if (!addOpen) {
-      setPicked(null);
-      setAddEffort("");
-      setAddSearch(false);
+  /** 视图内返回分派（codex r7 P2）：所有浮层共用一个返回注册，按**当前
+   *  实际可见层级**依次关闭——多个独立注册在设置/抽屉遮挡后再露出时会
+   *  按声明顺序重排，导致先关错层。handle 的 ref 每渲染刷新，闭包读到
+   *  当次状态。被上层覆盖（suspendBack）时整体让位。 */
+  const backDispatch = () => {
+    if (preview !== null) {
+      dismissPreview();
+      return;
     }
-  }, [addOpen]);
-  // r4-P2：切会话/新建复位选型——选型只对发起时的会话有效，跨会话保留
-  // 会造成「A 会话选的档位被写进 B」的错觉。
+    if (summaryOpen) {
+      setSummaryOpen(false);
+      return;
+    }
+    if (activeParticipant !== null) {
+      setActiveParticipant(null);
+      setEdit(null);
+      return;
+    }
+    if (cardMenu !== null) {
+      setCardMenu(null);
+      return;
+    }
+    if (addOpen) {
+      setAddOpen(false);
+      return;
+    }
+    if (listOpen) {
+      setListOpen(false);
+      return;
+    }
+    requestClose();
+  };
+  // 被上层覆盖时暂停（codex r5 基线 P2 / r7 P2）：单一注册点，层级由
+  // backDispatch 在触发时刻按状态判定。
+  useBackClose(!suspendBack, backDispatch);
+  // 切会话时复位添加面板的选型（codex r8 P2：合并返回钩子时丢了这段）：
+  // 避免把 A 选的模型/档位/联网选项带进 B 直接添加。
   useEffect(() => {
     setPicked(null);
     setAddEffort("");
     setAddSearch(false);
   }, [chat?.id]);
-  useBackClose(listOpen, () => setListOpen(false));
-  useBackClose(activeParticipant !== null, () => {
-    setActiveParticipant(null);
-    setEdit(null);
-  });
+  // 关闭预览必须同时清掉票据与动作（codex r1 P1-1）：只清 preview 会让
+  // requestSend 的守卫（previewAction 残留）把广播/单席发送永久静默拦截。
+
+  // 卡片右键菜单的收起（问题 5）：切会话/开预览时收起；外点与 Esc 见下方
+  // effect（chatMenu 同款监听；卡片自带 data-multi-card，右键另一张卡片
+  // 时旧菜单先关、卡片自己的 onContextMenu 再开新菜单）。
+  useEffect(() => {
+    setCardMenu(null);
+  }, [chat?.id, preview]);
+  useEffect(() => {
+    if (!cardMenu) return;
+    // 外点用 pointerdown（与 roomMenu 同口径）：触摸/笔的按下也关闭菜单。
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Element | null;
+      if (t?.closest?.("[data-multi-card-menu]")) return;
+      setCardMenu(null);
+    };
+    const onCtx = (e: MouseEvent) => {
+      const t = e.target as Element | null;
+      if (
+        t?.closest?.("[data-multi-card-menu]") ||
+        t?.closest?.("[data-multi-card]")
+      ) {
+        return;
+      }
+      setCardMenu(null);
+    };
+    // Esc 由视图的单一返回分派（backDispatch）统一处理（codex r8 P2）：
+    // 这里不再注册第二条 window 监听，避免同一次 Esc 被处理两次。
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("contextmenu", onCtx);
+    return () => {
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("contextmenu", onCtx);
+    };
+  }, [cardMenu]);
 
   /** 切换/新建/删除前：有在途请求时确认并取消当前会话。
    *  previewBusy 覆盖「确认→回执」的窗口（codex r6 P2 1159）：重试/总结
    *  已确认但尚未拿到回执时，离开守卫同样按忙碌处理。 */
-  const leaveCurrent = () => {
-    if (!(sending || summarizing || hasRunning || previewBusy)) return true;
-    if (!window.confirm("当前对比会话有进行中的请求，切换将取消它，继续？")) {
+  /** 离开确认在途的共享 Promise（codex r9）：等待取消回执期间用户再点
+   *  别的入口时复用同一次结算，不重复弹确认、不重复派发取消。 */
+  const leaveInFlightRef = useRef<Promise<boolean> | null>(null);
+  const leaveCurrent = async (
+    options?: { skipConfirm?: boolean },
+  ): Promise<boolean> => {
+    if (leaveInFlightRef.current) return leaveInFlightRef.current;
+    // 与 busyForNav 同口径（codex r11 P1）：旧详情的运行态不得参与判断。
+    if (!busyForNav) return true;
+    // App 的 requestMultiNav 已确认过一次（codex r10 P2）：经注册调用器
+    // 进来时跳过重复弹窗。
+    if (
+      !options?.skipConfirm &&
+      !window.confirm("当前对比会话有进行中的请求，切换将取消它，继续？")
+    ) {
       return false;
     }
-    const current = chatIdRef.current;
-    if (current) void api.multiChatCancel(current);
-    setSending(false);
-    setSummarizing(false);
-    summarizingRef.current = false;
-    return true;
+    const scopeChatAtStart = chatIdRef.current;
+    const scopeGenAtStart = busyGenRef.current;
+    const run = (async () => {
+      if (scopeChatAtStart) {
+        cancelDispatchedRef.current = {
+          chatId: scopeChatAtStart,
+          gen: scopeGenAtStart,
+        };
+        try {
+          // 等取消被后端接纳再放行（codex r8 P1）：落库失败时留在本页，
+          // 模型请求不会被「假取消」后继续在后台跑。
+          await api.multiChatCancel(scopeChatAtStart);
+        } catch (error) {
+          cancelDispatchedRef.current = null;
+          onError?.(`取消失败，留在本页：${String(error)}`);
+          return false;
+        }
+      }
+      // 等待回执期间用户换了会话或开始了新活动（如确认了新的总结，
+      // codex r10 P1）：旧回执不得清掉新活动的状态、也不得放行离开。
+      if (
+        chatIdRef.current !== scopeChatAtStart ||
+        busyGenRef.current !== scopeGenAtStart
+      ) {
+        return false;
+      }
+      setSending(false);
+      setSummarizing(false);
+      summarizingRef.current = false;
+      // 已确认取消：受理待确认的忙碌随之解除（codex r5 基线 P1）。
+      retrySettleRef.current = null;
+      setRetrySettling(false);
+      return true;
+    })();
+    leaveInFlightRef.current = run.finally(() => {
+      leaveInFlightRef.current = null;
+    });
+    return run;
+  };
+  leaveCurrentRef.current = leaveCurrent;
+
+  /** 移除席位共用流程（2026-12-09 问题 5）：详情浮层与卡片右键菜单走同一
+   *  确认/移除/收尾路径。closeEdit 传详情浮层的编辑实例身份（chatId/epoch/
+   *  editSeq）：回执时三者仍匹配才关详情层——切走会话/换代/换编辑实例时
+   *  迟到的回执不得关闭别的实例（codex r1 P1-7 / r2 P1 1126 同判据）。卡片
+   *  菜单不传 closeEdit（详情层此刻必然关闭，无编辑实例可关）。后端的 A12
+   *  名单互斥门会拒绝在途任务中的移除，错误由 onError 呈现。 */
+  const removeParticipantFlow = (
+    participantId: string,
+    participantLabel: string,
+    closeEdit?: { chatId: string; epoch: number; editSeq: number },
+  ) => {
+    if (!window.confirm(`从对比中移除「${participantLabel}」？`)) return;
+    const scopeChat = chatIdRef.current;
+    void api
+      .multiChatRemoveParticipant(participantId)
+      .then(() => {
+        // 席位名单变化：无论页面身份如何，数据库已变——侧栏摘要
+        // 每次成功移除都刷新（codex r2 P2 MultiChatView:1653）。
+        onSessionChangedRef.current?.();
+        // 名单刷新只按**会话选择身份**（codex r3 P2 1717 / r4 P2 1749）：
+        // 同会话内切到别的席位或发送/重试推进了代次都不挡刷新——refresh
+        // 自身会按 epoch/seq 丢弃过期响应。刷新可能被随后的发送/重试淘汰：
+        // 置待刷新标记，提交失败分支补刷（codex r5 P2 1766）。
+        rosterDirtyRef.current = true;
+        if (chatIdRef.current === scopeChat) {
+          void refresh();
+        }
+        if (!closeEdit) return;
+        // 关闭详情层则要求「还是同一个编辑实例」。
+        if (
+          chatIdRef.current !== closeEdit.chatId ||
+          viewEpochRef.current !== closeEdit.epoch ||
+          editSeqRef.current !== closeEdit.editSeq
+        ) {
+          return;
+        }
+        setActiveParticipant(null);
+        setEdit(null);
+      })
+      .catch((error) => onError?.(String(error)));
   };
 
   /** createChat 的渲染期镜像（codex r5 P2 525）：外部注册的调用器转发到
@@ -857,13 +1550,27 @@ export default function MultiChatView({
   };
   createChatRef.current = createChat;
   const runCreateChat = async () => {
-    if (!leaveCurrent()) return;
+    // 意图先于等待登记（codex r3/r11 P2）：App 推进前景代次——较早的
+    // revive/仅本机回执不得覆盖；与 App 的跨页导航共用取消回执时，各自的
+    // 最新导航才能胜出。
+    onNavigateIntentRef.current?.();
+    // 代次在**首次 await 之前**捕获（codex r12 P2）：等待取消回执期间用户
+    // 重选当前会话/点了侧栏（推进选择或前景代次），本次新建即作废——
+    // 否则等待结束后读到的代次会被当成自己的基线，回执反而抢走页面。
+    const fgAtIntent = getForegroundEpoch?.() ?? null;
+    const selectSeqAtIntent = selectSeqRef.current;
+    if (!(await leaveCurrent())) return;
+    if (selectSeqRef.current !== selectSeqAtIntent) return;
+    if (fgAtIntent !== null && (getForegroundEpoch?.() ?? null) !== fgAtIntent) {
+      return;
+    }
     // 会话切换统一撤销登录（新建路径不走 selectChat）。
     void login.cancel();
     setBusy(true);
     const scopeChat = chatIdRef.current;
     const scopeEpoch = viewEpochRef.current;
     try {
+      const genBeforeCreate = busyGenRef.current;
       const created = await createChatOnce();
       // 共用在途请求失败（null）：createChatOnce 已 toast。
       if (!created) return;
@@ -879,11 +1586,22 @@ export default function MultiChatView({
         return;
       }
       // 等待期间用户已选了别的会话（R22-09）：新会话只进列表，不夺走当前页。
-      if (chatIdRef.current !== scopeChat || viewEpochRef.current !== scopeEpoch) {
+      // 期间开始了新活动（发送/重试/总结）同样不夺页（codex r8 P1）：
+      // 新建回执不得切走刚启动的总结/重试。
+      if (
+        chatIdRef.current !== scopeChat ||
+        viewEpochRef.current !== scopeEpoch ||
+        busyGenRef.current !== genBeforeCreate ||
+        selectSeqRef.current !== selectSeqAtIntent ||
+        // 创建 IPC 期间发生的跨页导航（不进 selectChat、不推进 selectSeq 的
+        // 缺行 Bot revive 等）由前景代次兜住（codex r13 dsh P2）：回执不得
+        // 夺走较晚点击建立的导航。
+        (fgAtIntent !== null && (getForegroundEpoch?.() ?? null) !== fgAtIntent)
+      ) {
+        // 过期分支只合并条目（codex r9 P2）：不收起用户等待期间打开的列表。
         setChats((list) =>
           list.some((item) => item.id === created.id) ? list : [created, ...list],
         );
-        setListOpen(false);
         return;
       }
       // 新建与换页走同一套复位（R21-10）：旧操作、预览与暂存 done 都不得带入。
@@ -921,8 +1639,10 @@ export default function MultiChatView({
   };
 
   const deleteChat = async (id: string) => {
-    if (id === chatIdRef.current && !leaveCurrent()) return;
+    // 先确认删除再执行离开取消（codex r9 基线 P2）：用户放弃删除时
+    // 原轮次不受影响。
     if (!window.confirm("删除这个对比会话？所有参与者的线程与总结将一并删除。")) return;
+    if (id === chatIdRef.current && !(await leaveCurrent())) return;
     try {
       await api.multiChatDelete(id);
       // 删除已落库：无论实例是否存活，先同步侧栏摘要（codex r4 P2 751）。
@@ -941,6 +1661,10 @@ export default function MultiChatView({
       chatsRef.current = chatsRef.current.filter((item) => item.id !== id);
       setChats((list) => list.filter((item) => item.id !== id));
       if (chatIdRef.current === id) {
+        // 当前会话已删：重试受理标记随页面失效（codex r8 P2：删除请求在途
+        // 期间到达的重试回执会重新置位，必须在这里再清一次）。
+        retrySettleRef.current = null;
+        setRetrySettling(false);
         // 先撤销选择与详情代次（R25-10）：在等待接替会话前，旧详情回执已
         // 不可能通过身份检查，也不会把已删会话重新加回。
         viewEpochRef.current += 1;
@@ -1015,20 +1739,30 @@ export default function MultiChatView({
     // 参与者写进尚未加载的目标会话。
     const target = chat?.id;
     if (!target || target !== chatIdRef.current) return;
+    const panelSeq = addPanelSeqRef.current;
     setBusy(true);
     try {
-      const detail = await api.multiChatAddParticipant(
-        target,
-        vendorId,
-        model,
-        effort,
-        search,
-      );
-      applyChat(detail);
-      setAddOpen(false);
-      setPicked(null);
-      setAddEffort("");
-      setAddSearch(false);
+      await api.multiChatAddParticipant(target, vendorId, model, effort, search);
+      // 已落库：名单待刷新（codex r8 P2）——refresh 失败/被淘汰时旧名单
+      // 不会一直留着，下一次成功应用详情时由 applyChat 清除并纠正。
+      rosterDirtyRef.current = true;
+      // 回执只确认成功，详情一律走带代次守卫的 refresh（codex r7 P1）：
+      // 直接把回执快照 applyChat 会绕过 epoch/seq 检查——迟到的旧快照能
+      // 把正在重试的轮次写回旧终态，进而清掉离开保护的忙碌标记。
+      if (chatIdRef.current === target) {
+        await refresh(target);
+      }
+      // 只关闭发起本次添加的面板实例（codex r8/r9 P2）：表单复位同样按
+      // 发起时的会话与面板代次约束，迟到的回执不得清空用户重开面板的输入。
+      if (
+        addPanelSeqRef.current === panelSeq &&
+        chatIdRef.current === target
+      ) {
+        setAddOpen(false);
+        setPicked(null);
+        setAddEffort("");
+        setAddSearch(false);
+      }
       // 席位名单变化：侧栏摘要同步（席位数与排序，codex r1 P2-1）。
       onSessionChangedRef.current?.();
     } catch (error) {
@@ -1153,9 +1887,19 @@ export default function MultiChatView({
     }
   };
 
+  /** 签票确认的派发代次（codex r10）：A 的刷新收尾不得清掉同会话 B 的
+   *  提交忙碌标记——只有最新一次派发的收尾才复位 previewBusy。 */
+  const previewDispatchSeqRef = useRef(0);
   const confirmPreview = async () => {
     const id = chatIdRef.current;
     if (!id || !preview || !previewAction) return;
+    const dispatchSeq = ++previewDispatchSeqRef.current;
+    // 每次确认派发（发送/重试/总结）都推进活动代次（codex r4 P1）：旧轮
+    // 尾声到新操作之间聚合 busy 可能始终为真（旧 hasRunning → previewBusy →
+    // 新 running），仅靠上升沿识别不了新任务——离开许可绑定此代次后才能
+    // 作废旧许可。同步上报：App 侧不得读到过期 gen。
+    busyGenRef.current += 1;
+    onBusyChangedRef.current?.(busyForNav, busyGenRef.current);
     // 异步收尾的作用域：会话 + 本次操作代次（R20-10）。
     let scopeEpoch = viewEpochRef.current;
     setPreviewBusy(true);
@@ -1173,6 +1917,7 @@ export default function MultiChatView({
         }
         awaitingReceiptRef.current = true;
         pendingDoneRef.current = [];
+        setDispatchPending({ chatId: id });
         const receipt = await api.multiChatSend(
           id,
           previewAction.text,
@@ -1199,6 +1944,16 @@ export default function MultiChatView({
         roundRef.current = receipt.round_id;
         runRef.current = receipt.run_id;
         awaitingReceiptRef.current = false;
+        // 受理后详情刷新尚未返回时不得判空闲（codex r11 P1）：复用重试的
+        // 确认门——快照里出现该回合（≥1 次尝试）或匹配的 done 到达才解除。
+        retrySettleRef.current = {
+          roundId: receipt.round_id,
+          minAttempts: 1,
+        };
+        setRetrySettling(true);
+        // IPC 已结算：派发在途标记到此为止（codex r12 P1）——详情刷新窗口
+        // 由受理门（retrySettle）单独覆盖，不再挂全局忙碌。
+        setDispatchPending(null);
         // 重放暂存的 done：按会话 + 本轮/本 run 完整身份匹配（R19-13）；
         // run 缺失（极快完成且后端未带）时回退 round。
         const matched = pendingDoneRef.current.find(
@@ -1210,6 +1965,9 @@ export default function MultiChatView({
         pendingDoneRef.current = [];
         if (matched) {
           setSending(false);
+          // 本轮已完成：受理确认门一并解除（codex r11）。
+          retrySettleRef.current = null;
+          setRetrySettling(false);
         }
         // 部分目标身份已变：它们本轮没有派发，需要单独重新确认（R14-06）。
         if (receipt.needs_confirmation.length > 0) {
@@ -1227,6 +1985,7 @@ export default function MultiChatView({
         }
         awaitingReceiptRef.current = true;
         pendingDoneRef.current = [];
+        setDispatchPending({ chatId: id });
         const retryReceipt = await api.multiChatRetry(
           id,
           previewAction.participantId,
@@ -1240,6 +1999,19 @@ export default function MultiChatView({
         roundRef.current = retryReceipt.round_id;
         runRef.current = retryReceipt.run_id;
         awaitingReceiptRef.current = false;
+        // 重试已受理：在详情确认前保持「忙碌」（codex r5 基线 P1）——否则
+        // previewBusy 清零 + 旧详情终态会让离开守卫误判空闲。确认条件：
+        // 该回合的尝试数达到受理前+1（codex r6 P1，旧快照不得提前清除）。
+        const attemptsBefore =
+          chat?.rounds.find((round) => round.id === retryReceipt.round_id)
+            ?.attempts.length ?? 0;
+        retrySettleRef.current = {
+          roundId: retryReceipt.round_id,
+          minAttempts: attemptsBefore + 1,
+        };
+        setRetrySettling(true);
+        // IPC 已结算：同上，派发在途标记到此为止（codex r12 P1）。
+        setDispatchPending(null);
         const matchedRetry = pendingDoneRef.current.find(
           (item) =>
             item.chatId === id &&
@@ -1249,6 +2021,10 @@ export default function MultiChatView({
         pendingDoneRef.current = [];
         if (matchedRetry) {
           setSending(false);
+          // 暂存回放已证明本回合完成（codex r13 dsh P2）：受理门一并解除，
+          // 与发送分支的 matched 处理同口径。
+          retrySettleRef.current = null;
+          setRetrySettling(false);
         }
       } else {
         setSummarizing(true);
@@ -1269,7 +2045,16 @@ export default function MultiChatView({
           setSummarizing(false);
         }
       }
-      if (chatIdRef.current === id && viewEpochRef.current === scopeEpoch) {
+      if (
+        chatIdRef.current === id &&
+        viewEpochRef.current === scopeEpoch &&
+        dispatchSeq === previewDispatchSeqRef.current
+      ) {
+        // 回执已到、派发结束（codex r9 P1）：先解除签票忙碌再读详情——
+        // 否则刷新期间离开会把「已结束的派发」当成就绪取消，登记出误伤
+        // 下一轮的取消意图。仅最新派发才允许复位（codex r10：A 的收尾
+        // 不得清掉 B 的忙碌）。
+        setPreviewBusy(false);
         dismissPreview();
         // 刷新显式指定原会话（R23-11）：过期收尾不得刷新新选页/推进请求序号。
         await refresh(id);
@@ -1293,8 +2078,16 @@ export default function MultiChatView({
       }
       onError?.(String(error));
     } finally {
-      // 收尾也按发起时的操作身份（R21-10）：过期调用不得清掉新页面的忙碌态。
-      if (chatIdRef.current === id && viewEpochRef.current === scopeEpoch) {
+      // 收尾也按发起时的操作身份（R21-10 / r10/r11）：过期调用、或期间已有
+      // 更新派发（B）时，不得清掉当前页面的忙碌态。
+      if (dispatchSeq === previewDispatchSeqRef.current) {
+        setDispatchPending(null);
+      }
+      if (
+        chatIdRef.current === id &&
+        viewEpochRef.current === scopeEpoch &&
+        dispatchSeq === previewDispatchSeqRef.current
+      ) {
         setPreviewBusy(false);
       }
     }
@@ -1394,7 +2187,12 @@ export default function MultiChatView({
   const editModelSpec = activeVendor?.models.find((model) => model.canonical === edit?.model);
 
   return (
-    <div className="absolute inset-0 z-40 flex flex-col bg-[#0f131b] text-gray-200">
+    <div
+      ref={rootRef}
+      className={`absolute inset-0 z-40 flex flex-col bg-[#0f131b] text-gray-200 ${
+        blockPointer ? "pointer-events-none" : ""
+      }`}
+    >
       <div className="flex items-center gap-2 border-b border-[#252b36] px-3 py-2">
         <button
           type="button"
@@ -1405,7 +2203,8 @@ export default function MultiChatView({
           ←
         </button>
         <div className="min-w-0 truncate text-sm font-medium">
-          {chat?.title || "多模型对比"}
+          {/* 顶栏标题优先取侧栏改名的最新值（问题 1，briefs 由 App 刷新）。 */}
+          {chat ? briefTitle(chat.id, chat.title) : "多模型对比"}
         </div>
         <div className="text-[11px] text-gray-500">
           参与者 {chat?.participants.length || 0}
@@ -1422,6 +2221,13 @@ export default function MultiChatView({
           disabled={!detailReady}
           onClick={() => {
             if (!detailReady) return;
+            if (!addOpen) {
+              addPanelSeqRef.current += 1;
+              // 每次打开都是新的选择（codex r9 P2）：不复用上次的模型/档位。
+              setPicked(null);
+              setAddEffort("");
+              setAddSearch(false);
+            }
             setAddOpen((open) => !open);
           }}
           className="rounded-md border border-[#2a2f3a] px-2 py-1 text-xs hover:bg-[#1a2030] disabled:opacity-40"
@@ -1442,7 +2248,21 @@ export default function MultiChatView({
       </div>
 
       {listOpen && (
-        <div className="max-h-[40%] overflow-y-auto border-b border-[#252b36] bg-[#141821] px-3 py-2">
+        <>
+          <div
+            ref={listPanelRef}
+            className="max-h-[40%] overflow-y-auto border-b border-[#252b36] bg-[#141821] px-3 py-2"
+            style={
+              listPanelH != null
+                ? {
+                    height: Math.min(listPanelH, listPanelMaxH),
+                    maxHeight: "none",
+                  }
+                : listPanelMaxH !== Number.POSITIVE_INFINITY
+                  ? { maxHeight: listPanelMaxH }
+                  : undefined
+            }
+          >
           <div className="mb-2 flex items-center justify-between">
             <span className="text-[11px] text-gray-500">已存对比会话</span>
             <button
@@ -1468,7 +2288,8 @@ export default function MultiChatView({
                 className="min-w-0 flex-1 truncate text-left"
                 onClick={() => void selectChat(item.id)}
               >
-                {item.title}
+                {/* 行标题同样优先 briefs（问题 1）：侧栏改名后页内立即可见。 */}
+                {briefTitle(item.id, item.title)}
                 <span className="ml-2 text-[10px] text-gray-500">
                   {timeLabel(item.updated_ts)}
                 </span>
@@ -1482,11 +2303,48 @@ export default function MultiChatView({
               </button>
             </div>
           ))}
-        </div>
+          </div>
+          <PanelResizeHandle
+            onDrag={(clientY) => {
+              const height = clampPanelHeight("list", clientY);
+              if (height == null) return;
+              // 同步写 ref：pointerup 可能先于 React 提交渲染，收尾落盘读
+              // ref 必须拿到当次拖动的最终值。
+              listPanelHRef.current = height;
+              setListPanelH(height);
+            }}
+            onEnd={() => {
+              const height = listPanelHRef.current;
+              if (height != null) {
+                localStorage.setItem(MULTI_LIST_PANEL_H_KEY, String(height));
+              }
+            }}
+            onReset={() => {
+              setListPanelH(null);
+              localStorage.removeItem(MULTI_LIST_PANEL_H_KEY);
+            }}
+            dragOwnerRef={dragOwnerRef}
+            dragCleanupRef={dragCleanupRef}
+          />
+        </>
       )}
 
       {addOpen && (
-        <div className="max-h-[45%] overflow-y-auto border-b border-[#252b36] bg-[#141821] px-3 py-2">
+        <>
+          <div
+            ref={addPanelRef}
+            className="max-h-[45%] overflow-y-auto border-b border-[#252b36] bg-[#141821] px-3 py-2"
+            style={
+              addPanelH != null
+                ? {
+                    height: Math.min(addPanelH, addPanelMaxH),
+                    maxHeight: "none",
+                  }
+                : addPanelMaxH !== Number.POSITIVE_INFINITY
+                  ? { maxHeight: addPanelMaxH }
+                  : undefined
+            }
+          >
           {vendors.map((vendor) => (
             <div key={vendor.id} className="mb-2">
               <div className="mb-1 flex items-center gap-1 text-[11px] text-gray-400">
@@ -1599,7 +2457,29 @@ export default function MultiChatView({
           {freeModels.length === 0 && (
             <p className="text-xs text-gray-500">模型列表为空，请先在模型菜单登录。</p>
           )}
-        </div>
+          </div>
+          <PanelResizeHandle
+            onDrag={(clientY) => {
+              const height = clampPanelHeight("add", clientY);
+              if (height == null) return;
+              // 同步写 ref：同上（收尾落盘读当次拖动的最终值）。
+              addPanelHRef.current = height;
+              setAddPanelH(height);
+            }}
+            onEnd={() => {
+              const height = addPanelHRef.current;
+              if (height != null) {
+                localStorage.setItem(MULTI_ADD_PANEL_H_KEY, String(height));
+              }
+            }}
+            onReset={() => {
+              setAddPanelH(null);
+              localStorage.removeItem(MULTI_ADD_PANEL_H_KEY);
+            }}
+            dragOwnerRef={dragOwnerRef}
+            dragCleanupRef={dragCleanupRef}
+          />
+        </>
       )}
 
       <div className="flex-1 overflow-y-auto px-3 py-2">
@@ -1641,6 +2521,23 @@ export default function MultiChatView({
             return (
               <div
                 key={participant.id}
+                data-multi-card
+                onContextMenu={(event) => {
+                  // 右键直达「移除席位」（问题 5）：与详情浮层共用移除流程
+                  // （后端 A12 名单互斥门负责在途任务时的拒绝与文案）。
+                  // 始终拦默认菜单（加载窗口内也不弹原生菜单）；切换加载窗口
+                  // 不开自定义菜单（codex r1 P1-1）：详情回执未到时 chat 仍是
+                  // 旧会话，右键会按旧席位发起移除、却按新会话身份刷新——
+                  // detailReady 即「chat.id === chatIdRef.current」。
+                  event.preventDefault();
+                  if (!detailReady || !chat) return;
+                  setCardMenu({
+                    participantId: participant.id,
+                    chatId: chat.id,
+                    x: Math.min(event.clientX, window.innerWidth - 150),
+                    y: Math.min(event.clientY, window.innerHeight - 90),
+                  });
+                }}
                 className="flex h-44 flex-col rounded-lg border border-[#2a2f3a] bg-[#141821] p-2 text-left hover:border-indigo-400/40"
               >
                 <button
@@ -1785,6 +2682,22 @@ export default function MultiChatView({
       </div>
 
       <div className="border-t border-[#252b36] p-2">
+        {detailError && composerReady && (
+          // 旧详情仍可用时刷新失败也要给出重试入口（codex r9 P2）：添加席位
+          // 后 refresh 失败、名单过旧的情况可见可重试。
+          <div className="mb-1 flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1 text-[11px] text-red-300">
+            <span className="min-w-0 flex-1 truncate">
+              刷新失败：{detailError}
+            </span>
+            <button
+              type="button"
+              onClick={() => void refresh(chatIdRef.current ?? undefined)}
+              className="rounded border border-red-400/40 px-2 py-0.5"
+            >
+              重试
+            </button>
+          </div>
+        )}
         {detailError && !composerReady ? (
           <div className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1.5 text-[11px] text-red-300">
             <span className="min-w-0 flex-1 truncate">
@@ -1866,42 +2779,13 @@ export default function MultiChatView({
               type="button"
               onClick={() => {
                 if (!detailReady) return;
-                if (!window.confirm(`从对比中移除「${active.label}」？`)) return;
-                // 回执身份（codex r1 P1-7 / r2 P1 MultiChatView:1126）：席位
-                // 判据用编辑实例代次；期间切走会话/换代/换席位时，迟到回执
-                // 不得关闭别的编辑实例或触发别的会话的刷新。
-                const scopeChat = chat.id;
-                const scopeEditSeq = editSeqRef.current;
-                const scopeEpoch = viewEpochRef.current;
-                void api
-                  .multiChatRemoveParticipant(active.id)
-                  .then(() => {
-                    // 席位名单变化：无论页面身份如何，数据库已变——侧栏摘要
-                    // 每次成功移除都刷新（codex r2 P2 MultiChatView:1653）。
-                    onSessionChangedRef.current?.();
-                    // 名单刷新只按**会话选择身份**（codex r3 P2
-                    // MultiChatView:1717 / r4 P2 1749）：同会话内切到别的席位
-                    // 或发送/重试推进了代次都不挡刷新——refresh 自身会按
-                    // epoch/seq 丢弃过期响应；否则页内还留着已删除席位的
-                    // 卡片与操作入口。刷新可能被随后的发送/重试淘汰：置
-                    // 待刷新标记，提交失败分支补刷（codex r5 P2 1766）。
-                    rosterDirtyRef.current = true;
-                    if (chatIdRef.current === scopeChat) {
-                      void refresh();
-                    }
-                    // 关闭编辑层则要求「还是同一个编辑实例」。
-                    if (
-                      chatIdRef.current !== scopeChat ||
-                      viewEpochRef.current !== scopeEpoch ||
-                      editSeqRef.current !== scopeEditSeq
-                    ) {
-                      return null;
-                    }
-                    setActiveParticipant(null);
-                    setEdit(null);
-                    return null;
-                  })
-                  .catch((error) => onError?.(String(error)));
+                // 与卡片右键菜单共用移除流程（问题 5）：回执身份判据
+                // （codex r1 P1-7 / r2 P1 1126）收进 removeParticipantFlow。
+                removeParticipantFlow(active.id, active.label, {
+                  chatId: chat.id,
+                  epoch: viewEpochRef.current,
+                  editSeq: editSeqRef.current,
+                });
               }}
               className="ml-auto text-[11px] text-red-400"
             >
@@ -2335,6 +3219,39 @@ export default function MultiChatView({
           </div>
         </div>
       )}
+
+      {cardMenu &&
+        (() => {
+          const participant = chat?.participants.find(
+            (item) => item.id === cardMenu.participantId,
+          );
+          if (!participant) return null;
+          return (
+            <div
+              data-multi-card-menu
+              className="fixed z-50 min-w-36 rounded-lg border border-[#2a2f3a] bg-[#141821] py-1 shadow-xl"
+              style={{
+                left: Math.min(cardMenu.x, window.innerWidth - 150),
+                top: Math.min(cardMenu.y, window.innerHeight - 90),
+              }}
+            >
+              <button
+                type="button"
+                className="block w-full px-3 py-1.5 text-left text-xs text-red-400 transition hover:bg-red-500/10 hover:text-red-300"
+                onClick={() => {
+                  // 点击时刻再核身份（codex r1 P1-1 / r2 P2）：读**实时**
+                  // chatIdRef（不是渲染期 detailReady）——菜单开着时切走了
+                  // 会话（详情在途），此刻的 participant 属于旧快照，直接收起。
+                  setCardMenu(null);
+                  if (chatIdRef.current !== cardMenu.chatId) return;
+                  removeParticipantFlow(participant.id, participant.label);
+                }}
+              >
+                移除席位
+              </button>
+            </div>
+          );
+        })()}
     </div>
   );
 }

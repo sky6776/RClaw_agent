@@ -1447,6 +1447,10 @@ export const api = {
 
   multiChatDelete: (id: string) => invoke<void>("multi_chat_delete", { id }),
 
+  /** 重命名对比会话（后端校验长度/空串；空串=拒绝，无自动派生语义）。 */
+  multiChatRename: (id: string, title: string) =>
+    invoke<void>("multi_chat_rename", { id, title }),
+
   multiChatAddParticipant: (
     chatId: string,
     vendor: string,
@@ -2187,6 +2191,10 @@ export const api = {
 
   /** Bot Mode：删除群聊（进行中先取消）。 */
   groupDelete: (id: string) => invoke<void>("group_delete", { id }),
+
+  /** Bot Mode：重命名群聊（后端校验 1..=40 字符 + 配对码；进行中编排先拒绝）。 */
+  groupRename: (id: string, name: string) =>
+    invoke<GroupRoom>("group_rename", { id, name }),
 
   /** Bot Mode：群聊完整历史（转录 + 活动流）。 */
   groupHistory: (id: string) => invoke<GroupRoom>("group_history", { id }),
