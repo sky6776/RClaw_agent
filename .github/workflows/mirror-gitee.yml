@@ -34,11 +34,26 @@ jobs:
     # fork 仓库没有 secrets，跳过以免每次 push 都失败
     if: github.event.repository.fork == false
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 45
     steps:
-      - name: Push mirror to Gitee
+      - name: Probe github / gitee reachability
+        run: |
+          set -euo pipefail
+          echo "== $(date -u +%H:%M:%S) probe"
+          curl -sS -o /dev/null -w "github.com dns=%{time_namelookup}s connect=%{time_connect}s tls=%{time_appconnect}s total=%{time_total}s http=%{http_code}\n" --max-time 30 https://github.com/ || echo "github probe failed rc=$?"
+          curl -sS -o /dev/null -w "gitee.com  dns=%{time_namelookup}s connect=%{time_connect}s tls=%{time_appconnect}s total=%{time_total}s http=%{http_code}\n" --max-time 30 https://gitee.com/ || echo "gitee probe failed rc=$?"
+
+      - name: Clone GitHub repo (bare)
         env:
           GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "== $(date -u +%H:%M:%S) clone start"
+          GIT_TRACE_PERFORMANCE=1 git clone --bare --progress "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" mirror.git
+          echo "== $(date -u +%H:%M:%S) clone done refs=$(git -C mirror.git for-each-ref | wc -l)"
+
+      - name: Push mirror to Gitee
+        env:
           GITEE_USERNAME: ${{ secrets.GITEE_USERNAME }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           GITEE_REPO: ${{ vars.GITEE_REPO || github.event.repository.name }}
@@ -48,6 +63,7 @@ jobs:
             echo "::error::未配置 GITEE_USERNAME / GITEE_TOKEN secrets，见 docs/platforms.md 的「Gitee 代码镜像」"
             exit 1
           fi
-          git clone --bare "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" mirror.git
           cd mirror.git
-          git push --mirror "https://${GITEE_USERNAME}:${GITEE_TOKEN}@gitee.com/${GITEE_USERNAME}/${GITEE_REPO}.git"
+          echo "== $(date -u +%H:%M:%S) push start"
+          GIT_TRACE_PERFORMANCE=1 git push --mirror --progress "https://${GITEE_USERNAME}:${GITEE_TOKEN}@gitee.com/${GITEE_USERNAME}/${GITEE_REPO}.git"
+          echo "== $(date -u +%H:%M:%S) push done"
