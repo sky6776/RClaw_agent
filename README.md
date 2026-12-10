@@ -92,7 +92,7 @@ auth = "bearer"
 | 文档 | 内容 |
 |---|---|
 | [快速开始与配置](docs/getting-started.md) | 环境、编译、`rclaw.toml` 分段总览、配置文件位置、API Key 清单、日志 |
-| [平台与构建](docs/platforms.md) | CLI / Windows 桌面 / Android APK（签名、应用内更新、安装）/ Termux、CI 发布、构建脚本、profile 与 feature |
+| [平台与构建](docs/platforms.md) | CLI / Windows 桌面 / Android APK（签名、应用内更新、安装）/ Termux、CI 发布与 Gitee 镜像、构建脚本、profile 与 feature |
 | [图形界面](docs/gui.md) | 桌面与安卓共用前端的全部面板、桌面宿主（托盘 / 向导 / 导出）、安卓宿主（保活 / Python / whisper / 浏览器） |
 | [多端同步：部署与使用](docs/multi-device-sync-deploy.md) | 方式与同步范围、存储要求、S3 兼容对象存储（含阿里云 OSS ROS 模板）/ WebDAV（含阿里云 ECS 一键脚本）、创建 / 加入、TLS、排障与备份 |
 | [外部通道](docs/channels.md) | 控制台、NapCat QQ、微信 iLink、个人微信 wxbot、能力矩阵、媒体与语音、会话隔离与可靠性 |

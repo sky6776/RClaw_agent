@@ -1,0 +1,53 @@
+# =============================================================================
+# 把 GitHub 仓库镜像到 Gitee：提交历史 / 分支 / tag（不含 Release 附件）。
+#
+# 触发：push main、推送 v* tag、手动 workflow_dispatch。
+# 原理：runner 上 bare clone 本仓库，再 git push --mirror 推到 Gitee。
+#       Gitee 上多出来的分支 / tag 会被删除，网页上的手工改动会被覆盖。
+#
+# 需要仓库 secrets（Settings → Secrets and variables → Actions）：
+#   GITEE_USERNAME  Gitee 用户名（仓库 URL 里的那段）
+#   GITEE_TOKEN     Gitee 私人令牌（设置 → 私人令牌，勾 projects）
+# 可选仓库变量：
+#   GITEE_REPO      Gitee 仓库名；默认与 GitHub 仓库同名
+#
+# 操作说明见 docs/platforms.md「Gitee 代码镜像」。
+# =============================================================================
+
+name: mirror-gitee
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-gitee
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    # fork 仓库没有 secrets，跳过以免每次 push 都失败
+    if: github.event.repository.fork == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Push mirror to Gitee
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITEE_USERNAME: ${{ secrets.GITEE_USERNAME }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_REPO: ${{ vars.GITEE_REPO || github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_USERNAME}" ] || [ -z "${GITEE_TOKEN}" ]; then
+            echo "::error::未配置 GITEE_USERNAME / GITEE_TOKEN secrets，见 docs/platforms.md 的「Gitee 代码镜像」"
+            exit 1
+          fi
+          git clone --bare "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" mirror.git
+          cd mirror.git
+          git push --mirror "https://${GITEE_USERNAME}:${GITEE_TOKEN}@gitee.com/${GITEE_USERNAME}/${GITEE_REPO}.git"

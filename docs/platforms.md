@@ -104,6 +104,25 @@ cp rclaw.toml.example rclaw.toml      # 填入 api_key
 
 Release 正文的「本次主要改动」优先读 `release-notes/<tag>.md`（例如 `release-notes/v2.8.64.md`）；没有则从上一个 tag 到本 tag 的提交按 feat / fix / perf 自动分组，并附 compare 链接。
 
+## Gitee 代码镜像
+
+`.github/workflows/mirror-gitee.yml` 在推送 `main` 或 `v*` tag 后，把提交历史、分支与 tag 镜像到 Gitee，也可手动 `workflow_dispatch` 触发。用途是在国内网络下从 Gitee 快速克隆；**Release 与 Actions 产物不同步**——Gitee Release 附件单文件上限 100 MB，当前 APK 约 240 MB 放不上去，安装包仍从 GitHub Releases 下载。
+
+配置（只需一次）：
+
+1. 在 Gitee 新建**空仓库**，名称与 GitHub 仓库相同（`RClaw_agent`），不要勾选初始化 README。
+2. Gitee「设置 → 私人令牌」新建令牌，只勾 `projects`，复制生成的 token。
+3. GitHub 仓库「Settings → Secrets and variables → Actions」新增两个 secret：
+   - `GITEE_USERNAME`：Gitee 用户名（仓库 URL 里的那段）
+   - `GITEE_TOKEN`：上一步的私人令牌
+4. 到「Actions → mirror-gitee → Run workflow」手动跑一次；之后每次推送 `main` / tag 自动同步。
+
+注意：
+
+- 镜像用 `git push --mirror` 强推：Gitee 上本仓库多出的分支 / tag 会被删除，直接在 Gitee 网页上的修改会被覆盖。
+- Gitee 仓库名与 GitHub 不同时，在 GitHub 仓库的 Actions variables 里加 `GITEE_REPO`（Settings → Secrets and variables → Actions → Variables）。
+- 令牌只存在 GitHub secrets；工作流只在 push 与手动触发时运行，不在 PR 上执行，外部 PR 拿不到令牌。令牌泄漏时在 Gitee 删除重建，并更新 secret。
+
 ## 构建脚本与辅助脚本
 
 | 脚本 | 用途 |
