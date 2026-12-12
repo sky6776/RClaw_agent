@@ -1089,8 +1089,10 @@ mod tests {
 
     #[test]
     fn bare_top_level_values_fall_back_to_channel_semantics() {
-        let mut state = StreamState::default();
-        state.token_channel = FragmentKind::Think;
+        let mut state = StreamState {
+            token_channel: FragmentKind::Think,
+            ..Default::default()
+        };
         let on_text: OnText = std::sync::Arc::new(|_| {});
         let on_reasoning: OnReasoning = std::sync::Arc::new(|_| {});
         state
@@ -1107,8 +1109,10 @@ mod tests {
 
     #[test]
     fn unknown_or_mixed_bare_arrays_never_flip_the_channel() {
-        let mut state = StreamState::default();
-        state.token_channel = FragmentKind::Think;
+        let mut state = StreamState {
+            token_channel: FragmentKind::Think,
+            ..Default::default()
+        };
         let on_text: OnText = std::sync::Arc::new(|_| {});
         let on_reasoning: OnReasoning = std::sync::Arc::new(|_| {});
         // 空/混合/未知数组：丢弃但不切通道。

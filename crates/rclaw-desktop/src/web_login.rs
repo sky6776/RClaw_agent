@@ -947,6 +947,7 @@ impl WebLoginSessions {
     }
 
     #[cfg_attr(target_os = "android", allow(clippy::needless_return))]
+    #[allow(clippy::too_many_arguments)]
     /// 新建登录会话（不阻塞导航；失败状态由 poll 返回）。
     ///
     /// `login_id` 由宿主预先分配（并已用它占住启动槽）：桌面直接用这个 id 作登记键，
@@ -1025,6 +1026,7 @@ impl WebLoginSessions {
     /// 桌面（Windows）登录窗口：原生 WebView2（首选，与 Android WebLoginActivity
     /// 同构）；WebView2 运行时缺失/窗口创建失败时回落独立 Chromium+CDP（方案 C）。
     #[cfg(not(target_os = "android"))]
+    #[allow(clippy::too_many_arguments)]
     fn start_desktop(
         self: &Arc<Self>,
         app: &tauri::AppHandle,
@@ -1335,7 +1337,7 @@ impl WebLoginSessions {
                 None => {
                     // 诊断提示只保留协议/主机名，不透出 query/fragment（用户
                     // 可能截图分享；自定义协议参数等敏感内容不上屏）。
-                    let where_at = match tauri::Url::parse(&url) {
+                    let where_at = match tauri::Url::parse(url) {
                         Ok(parsed) => parsed
                             .host_str()
                             .map(str::to_string)
@@ -1345,7 +1347,7 @@ impl WebLoginSessions {
                     // passport 链路标记（2026-12-09 mimo；主帧 host 判定，轮询
                     // 级采样——快速 SSO 的往返窗口与 Android 一致存在缺口，
                     // 桌面无主帧回调可挂，接受该窗口）。
-                    if let Some(host) = tauri::Url::parse(&url)
+                    if let Some(host) = tauri::Url::parse(url)
                         .ok()
                         .and_then(|u| u.host_str().map(str::to_string))
                     {
@@ -1485,8 +1487,8 @@ impl WebLoginSessions {
                 // 即回站（无等待）；触发点 b：落地页兜底（见过 passport + 回站
                 // 连续 5 轮未完成）。会话内一次（CAS 去重）；导航失败回滚标志，
                 // 下一轮重试。
-                if api_landing || (saw_off && ticks >= 5) {
-                    if reloaded_after_login
+                if (api_landing || (saw_off && ticks >= 5))
+                    && reloaded_after_login
                         .compare_exchange(
                             false,
                             true,
@@ -1494,15 +1496,14 @@ impl WebLoginSessions {
                             std::sync::atomic::Ordering::SeqCst,
                         )
                         .is_ok()
-                    {
-                        tracing::info!(
-                            vendor = vendor.id(),
-                            "回站 reload：外落点等不到完成标记，导航回厂商起始页"
-                        );
-                        if let Err(error) = browser.navigate_reload(vendor.login_url()).await {
-                            tracing::warn!(vendor = vendor.id(), %error, "回站导航失败（标志回滚，下轮重试）");
-                            reloaded_after_login.store(false, std::sync::atomic::Ordering::SeqCst);
-                        }
+                {
+                    tracing::info!(
+                        vendor = vendor.id(),
+                        "回站 reload：外落点等不到完成标记，导航回厂商起始页"
+                    );
+                    if let Err(error) = browser.navigate_reload(vendor.login_url()).await {
+                        tracing::warn!(vendor = vendor.id(), %error, "回站导航失败（标志回滚，下轮重试）");
+                        reloaded_after_login.store(false, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
             }

@@ -1073,8 +1073,10 @@ mod tests {
         }
         // 中国站失效 token 的服务端表现：200 SSE 业务 403（非 HTTP 401）。
         // 特判只在 CN + 403 + 已观测文案三者同时成立时生效。
-        let mut state = StreamState::default();
-        state.china = true;
+        let mut state = StreamState {
+            china: true,
+            ..Default::default()
+        };
         handle_data(
             &mut state,
             r#"{"type":"chat:completion","data":{"error":{"code":403,"detail":"当前用户无法使用此模型"}}}"#,
@@ -1103,8 +1105,10 @@ mod tests {
                 WebErrorKind::Forbidden,
             ),
         ] {
-            let mut state = StreamState::default();
-            state.china = china;
+            let mut state = StreamState {
+                china,
+                ..Default::default()
+            };
             handle_data(&mut state, payload, &on_text, &on_reasoning).unwrap();
             assert_eq!(state.error, Some(kind));
             assert_eq!(end_state(&state), StreamEnd::BusinessError);
