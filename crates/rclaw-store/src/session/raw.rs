@@ -987,6 +987,12 @@ fn delete_session_tx(
         "DELETE FROM usage_anchor WHERE channel = ?1 AND chat_id = ?2",
         params![channel, chat_id],
     )?;
+    // 侧栏项目分组的成员关系随会话删除（单项目归属，chat_id 复用时不得把旧
+    // 归属套到重建的新会话上——回收站恢复走重新导入，会复用 chat_id）。
+    tx.execute(
+        "DELETE FROM project_member WHERE channel = ?1 AND chat_id = ?2",
+        params![channel, chat_id],
+    )?;
     // 会话级 kv（/goal 目标、fork 血缘、标题、会话模型选择、置顶）随会话删除：目标
     // 活不过它的会话；血缘/标题/置顶留着会让 chat_id 复用时「新会话被当成旧分叉 /
     // 顶着旧标题 / 顶着旧置顶」。

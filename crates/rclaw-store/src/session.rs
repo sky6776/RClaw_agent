@@ -493,6 +493,11 @@ impl SessionStore {
         &self.db
     }
 
+    /// 侧栏项目分组门面（与本体共享同一连接；docs/projects-sidebar-design.md）。
+    pub fn projects(&self) -> crate::project::ProjectStore {
+        crate::project::ProjectStore::new(self.db.clone())
+    }
+
     // ---------------------------------------------------------------------
     // 写入
     // ---------------------------------------------------------------------
@@ -1651,7 +1656,7 @@ impl SessionStore {
             };
             tx.execute_batch(
                 "DELETE FROM tool_call_meta; DELETE FROM file_checkpoint; DELETE FROM message; \
-                 DELETE FROM session; DELETE FROM usage_anchor;",
+                 DELETE FROM session; DELETE FROM usage_anchor; DELETE FROM project_member;",
             )?;
             // 会话全清，会话级 kv（/goal 目标、fork 血缘、标题、会话模型选择、置顶）一并删除——否则 /clear 后旧
             // 目标还挂在 kv 里，goal reminder 会把它注进「全新」的会话；血缘行与标题会让

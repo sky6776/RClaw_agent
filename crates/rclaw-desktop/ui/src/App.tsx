@@ -25,6 +25,8 @@ import {
   type MultiChatBrief,
   type PermissionRequest,
   type PlanStatus,
+  type ProjectMemberChange,
+  type ProjectMeta,
   type Status,
   type SyncSessionMark,
   type ToolCallsEvent,
@@ -70,6 +72,7 @@ import TaskPanel from "./components/TaskPanel";
 import TitleBar from "./components/TitleBar";
 import MobileTopBar, { Drawer, DrawerScrim } from "./components/MobileChrome";
 import Sidebar from "./components/Sidebar";
+import ProjectEditorDialog from "./components/ProjectEditorDialog";
 import SettingsOverlay, {
   type SettingsSection,
   type SettingsState,
@@ -191,6 +194,9 @@ const THEME_IDS: ThemeId[] = THEMES.map((t) => t.id);
 /** 会话右键菜单项统一样式。 */
 const CHAT_MENU_ITEM =
   "block w-full px-3 py-1.5 text-left text-xs text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100";
+/** 当前归属项（「移到项目」的 ✓ 行）：禁用态样式。 */
+const CHAT_MENU_ITEM_DISABLED =
+  "block w-full px-3 py-1.5 text-left text-xs text-gray-500 opacity-70 cursor-default";
 
 /** 「下一个会话」按最近修改优先（平局行主键新者优先），与侧栏的置顶排序无关——
  *  启动定位 / 归档与删除后的自动切换共用，避免旧的置顶会话抢先被打开。 */
@@ -1263,11 +1269,147 @@ ${event.payload.command}
   // 缺项不足以证明「从未落库」：回执的 bump 会清掉 seenChatIds、建行与删除也可能
   // 都发生在两次列表查询之间（前端从未观察到该行）。
   const deletedChatIds = useRef<Set<string>>(new Set());
+  // ---------------------------------------------------------------------
+  // 侧栏项目分组（docs/projects-sidebar-design.md）：
+  // - projectsRef 持全量清单（含软删，r2 P1-3：来源预期必须与 DB 真实归属同一
+  //   口径）；`projects` state 只投影活跃项目给视图。请求序号拒收旧响应（r1 P1-8）。
+  // - 待归属：ref-first Map 是唯一事实（同步领取，消费与发起写原子——r1 P1-2；
+  //   Map 还避免 chat_id 为 constructor/toString 时读到继承属性），
+  //   `pendingProjectByChat` 只是展示镜像。条目绑定占位代次；提交资格 =
+  //  【首发终局回执】（r3 P1-1）：receiptRowIds 在总线终局回执后的回读里记录该
+  //   会话落库行主键——「本应用运行时确实在这个会话里跑过 turn」才有归属资格，
+  //   同键导入/同步先落库、发送失败（票据被拒无终态）都拿不到资格。提交带在途
+  //   标记 + 唯一令牌（r2 P1-2）：并发扫描不重复发 IPC，回执按令牌结算、不误伤
+  //   重新登记的新意图；job 登记带令牌（r3 P2：旧 job 的 finally 不删新 job）。
+  //   占位期不写 DB，落库后由 refreshChats 的提交点入账（失败有界重试 3 次），
+  //   进程退出随内存消失。
+  // ---------------------------------------------------------------------
+  const [projects, setProjects] = useState<ProjectMeta[]>([]);
+  const projectsRef = useRef<ProjectMeta[]>([]);
+  const [pendingProjectByChat, setPendingProjectByChat] = useState<Record<string, number>>({});
+  const pendingProjectRef = useRef<
+    Map<
+      string,
+      {
+        projectId: number;
+        epoch: number;
+        failures: number;
+        /** 提交在途标记 + 令牌：回执按令牌结算，不误伤重新登记的新条目。 */
+        inflight: boolean;
+        token: number;
+        /** 扫描暂停标记（r11-P1）：正式移除/移动的事务窗口内，暂停该行的自动
+         *  提交——否则扫描事务可在移除事务提交后读到空归属，把会话写回旧项目。
+         *  事务成功即消费条目；失败由调用方恢复（清标记）。 */
+        suspended?: boolean;
+      }
+    >
+  >(new Map());
+  const pendingTokenSeq = useRef(0);
+  /** 首发凭据（按 chat_id）：turn_ended 权威事件（非 cron、带本代 client_ref）
+   *  = 本应用运行时确实在这个会话里跑过 turn，落库行才有归属资格。拒票不开
+   *  turn → 无凭据（r4-2）；换代在 bumpChatEpoch 里清除（末注：旧凭据不误导
+   *  新代意图）。
+   *  已接受残余（r5-3/r6 复核）：① web 首发开轮后拒票——turn_ended 照常发出，
+   *  凭据会授予，但此时行内已落库用户自己的消息，按「用户分组了自己正在写的
+   *  会话」语义归组是正确行为；运行时回执携带核验 record_id 的改造属独立战役。
+   *  ② 导入复用空闲键 + sessionRevive 间隙的窄窗口（bump 未及到达时扫描可能
+   *  读到导入行）——发生概率与影响面极小，注释记录在案。 */
+  const receiptChats = useRef<Set<string>>(new Set());
+  /** 在途提交的 {令牌, 结算结果?, Promise}（按 chat_id）：弹窗保存的占位移除与
+   *  它串行结算（r2 P1-4）；finally 按令牌比对清理（r3 P2：不删换代后的新
+   *  job）。ok = 提交成功与否（r4-4：补偿依据提交结果，不读可能过期的成员
+   *  快照）。 */
+  const pendingCommitJobs = useRef<
+    Map<string, { token: number; ok?: boolean; job: Promise<void> }>
+  >(new Map());
+  /** 已结算的提交结果（按 chat_id，保留最后一条）：补偿方据此判断「提交已写库」
+   *  ——不依赖 pendingCommitJobs 的登记（finally 会清理，r5-2）。换代时清除。 */
+  const settledCommits = useRef<
+    Map<string, { recordId: number; projectId: number; ok: boolean }>
+  >(new Map());
+  /** 手动移动的按行串行锁（r11-P2）：连续两次快速移动同会话时，后一次等前一次
+   *  结算并用其已核实来源发起，避免两个手动 IPC 并发、归属取决于事务先后。 */
+  const manualMoveJobs = useRef<Map<string, Promise<void>>>(new Map());
+  /** 手动移动成功确认的归属（按 chat_id，含 null = 已移出）：同一条记录的后继
+   *  请求直接读它当 expectedSource（r12-P2：A→B→C 不再拿写入前的旧来源）；
+   *  换代清除（bumpChatEpoch）。 */
+  const lastConfirmedSource = useRef<
+    Map<string, { recordId: number; projectId: number | null }>
+  >(new Map());
+  const refreshProjectsSeq = useRef(0);
+  /** 把 ref 镜像发布到展示 state（null-prototype 对象，chat_id 键不踩原型链）。 */
+  const publishPending = useCallback(() => {
+    const mirror: Record<string, number> = Object.create(null);
+    for (const [chatId, entry] of pendingProjectRef.current) mirror[chatId] = entry.projectId;
+    setPendingProjectByChat(mirror);
+  }, []);
+  /** 项目内新建的占位登记 / 摘除（占位期不写 DB）。登记时捕获占位代次；提交
+   *  资格由首发凭据（receiptChats）授予。同代同目标的既有条目原样保留（r5-4：
+   *  「移除→加回」重复登记不得重置在途状态——inflight/令牌被覆盖会引发双重
+   *  提交）；换目标才覆盖。 */
+  const setPendingProject = useCallback(
+    (chatId: string, projectId: number | null) => {
+      if (projectId === null) {
+        pendingProjectRef.current.delete(chatId);
+      } else {
+        const epoch = chatEpochLiveRef.current.get(chatId) ?? 0;
+        const existing = pendingProjectRef.current.get(chatId);
+        if (!existing || existing.epoch !== epoch || existing.projectId !== projectId) {
+          pendingProjectRef.current.set(chatId, {
+            projectId,
+            epoch,
+            failures: 0,
+            inflight: false,
+            token: 0,
+          });
+        }
+      }
+      publishPending();
+    },
+    [publishPending],
+  );
+  /** 某会话的当前归属（含软删项目，r2 P1-3）：落库行按 (chat_id, record_id) 与
+   *  全量清单匹配；占位按 pending。拖拽载荷 / 菜单 expectedSource 的唯一出处。 */
+  const resolveChatSource = useCallback((chatId: string): number | null => {
+    const chat = chatsRef.current.find((c) => c.chat_id === chatId);
+    if (chat && chat.record_id !== undefined) {
+      for (const p of projectsRef.current) {
+        if (p.members.some((m) => m.chat_id === chatId && m.record_id === chat.record_id)) {
+          return p.id;
+        }
+      }
+      return null;
+    }
+    return pendingProjectRef.current.get(chatId)?.projectId ?? null;
+  }, []);
+  /** 会话代次查询（拖拽载荷凭据 / 弹窗占位草稿绑定用）。 */
+  const chatEpochOf = useCallback(
+    (chatId: string) => chatEpochLiveRef.current.get(chatId) ?? 0,
+    [],
+  );
+  const refreshProjects = useCallback(async () => {
+    const seq = ++refreshProjectsSeq.current;
+    try {
+      // 全量（含软删）：视图投影活跃子集；来源核对与设置页用全量（r2 P1-3）。
+      const list = await api.projectList(true);
+      if (seq === refreshProjectsSeq.current) {
+        projectsRef.current = list;
+        setProjects(list.filter((p) => p.deleted_at === null));
+      }
+    } catch {
+      // 项目列表读失败不阻塞会话流；项目视图下次刷新再试。
+    }
+  }, []);
   const bumpChatEpoch = useCallback((chatId: string) => {
     chatEpoch.current.set(chatId, (chatEpoch.current.get(chatId) ?? 0) + 1);
     // 换代即解除墓碑：导入/恢复重建同键时，旧删除确认不再适用于新记录。删除类
     // 调用点在本调用之后补登墓碑（解除→补登，结果仍为已登记）。
     deletedChatIds.current.delete(chatId);
+    // 换代同时清首发凭据（r4 末注）、提交结算结果（r5-2）与手动移动的已确认
+    // 来源（r12）：旧代凭据/结果/来源不得放行或误判新代行的归属。
+    receiptChats.current.delete(chatId);
+    settledCommits.current.delete(chatId);
+    lastConfirmedSource.current.delete(chatId);
     // 新记录必须重新装载：旧的转录、恢复标记、游标和在途快照全部作废。
     restoredChats.current.delete(chatId);
     snapshotLoading.current.delete(chatId);
@@ -1376,12 +1518,146 @@ ${event.payload.command}
       );
       chatsRef.current = next;
       setChats(next);
+      // 项目待归属扫描（设计 §5.8 / r1..r4 各轮）：ref-first 同步判定。
+      // - 淘汰 A：占位被换代（导入/恢复/同键重建推进代次；bumpChatEpoch 同时清
+      //   首发凭据）或已确认删除（墓碑）；
+      // - 淘汰 B：键曾是落库行、现在不在列表也不再是本地占位（单删/全清等；
+      //   /clear 对「从未落库占位」的残留为已接受的边界——占位本体在 /clear 后
+      //   仍存活于 UI，保留其归属与之一致，r4 P2 收窄后不再按空列表整体误清）；
+      // - 提交资格 = 首发凭据 receiptChats（r4-1/r4-2：turn_ended 权威事件、非
+      //   cron、带本代 client_ref 才登记——拒票不开 turn 拿不到资格；换代清除）。
+      //   在途标记 + 唯一令牌（r2 P1-2）：并发扫描不重复发 IPC，回执按令牌结算；
+      //   job 带 ok 结算结果（r4-4）。成功出队；失败计数有界重试，3 次后放弃 +
+      //   toast。提交来源预期 = null：新行的归属在提交前不可能被别人改写。
+      const pendingMap = pendingProjectRef.current;
+      const nextIds = new Set(next.map((c) => c.chat_id));
+      for (const [chatId, entry] of [...pendingMap]) {
+        const epoch = chatEpochLiveRef.current.get(chatId) ?? 0;
+        if (epoch !== entry.epoch || deletedChatIds.current.has(chatId)) {
+          pendingMap.delete(chatId);
+          continue;
+        }
+        const chat = next.find((c) => c.chat_id === chatId);
+        // 已确认消失的条目先淘汰（r9-P2-3）：在途跳过之前执行——/clear 后迟到
+        // 回执前的窗口里，弹窗不得继续显示已删除的成员。
+        if (
+          (!chat || chat.record_id === undefined) &&
+          seenChatIds.current.has(chatId) &&
+          !nextIds.has(chatId) &&
+          !localChatIds.current.has(chatId)
+        ) {
+          pendingMap.delete(chatId);
+          receiptChats.current.delete(chatId);
+          settledCommits.current.delete(chatId);
+          continue;
+        }
+        if (entry.suspended) continue; // 事务窗口暂停（r11-P1）：调用方恢复或消费
+        if (entry.inflight) continue; // 在途：回执按令牌结算（r2 P1-2）
+        if (chat && chat.record_id !== undefined) {
+          if (!receiptChats.current.has(chatId)) continue; // 无首发凭据：行来历不明
+          // 目标项目已软删（r17-P3-4）：静默暂停本行提交、不计失败——待归属
+          // 保留，项目在 设置›项目管理 恢复后意图自动续跑；不拦会让提交连吃
+          // PROJECT_GONE 烧完重试额度并弹错误提示。
+          const targetProject = projectsRef.current.find((p) => p.id === entry.projectId);
+          if (!targetProject || targetProject.deleted_at !== null) continue;
+          const token = ++pendingTokenSeq.current;
+          entry.inflight = true;
+          entry.token = token;
+          const rowId = chat.record_id;
+          const epochAtScan = epoch;
+          // 先创建本次提交的结算记录对象，成功/失败/等待方共享同一个（r5-1：
+          // Map.get 在首提时是 undefined，then 里赋值会抛错、被记成失败）。
+          const jobRecord: { token: number; ok?: boolean; job: Promise<void> } = {
+            token,
+            ok: undefined,
+            job: null as unknown as Promise<void>,
+          };
+          jobRecord.job = api
+            .projectSetMember(entry.projectId, chatId, rowId, null)
+            .then(() => {
+              // 迟到守卫（r6-1/r8-P2-3）：回调运行前已换代或行已确认消失
+              //（/clear 等不发 bump 的删除）的结算结果不得写入。
+              if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== epochAtScan) return;
+              if (goneChatIds.current.has(chatId)) return;
+              jobRecord.ok = true;
+              // 结算结果留存（r5-2）：补偿方按它判断「提交已写库」，不被
+              // finally 的清理抹掉。
+              settledCommits.current.set(chatId, {
+                recordId: rowId,
+                projectId: entry.projectId,
+                ok: true,
+              });
+              const cur = pendingMap.get(chatId);
+              // 仍是本条意图（令牌一致）才出队（期间可能被手动移动/摘除替换）。
+              if (cur && cur.token === token) {
+                pendingMap.delete(chatId);
+                publishPending();
+                void refreshProjects();
+              }
+            })
+            .catch((e) => {
+              // 迟到守卫（r6-1/r8-P2-3）：与成功分支同一组复核。
+              if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== epochAtScan) return;
+              if (goneChatIds.current.has(chatId)) return;
+              jobRecord.ok = false;
+              settledCommits.current.set(chatId, {
+                recordId: rowId,
+                projectId: entry.projectId,
+                ok: false,
+              });
+              const cur = pendingMap.get(chatId);
+              if (!cur || cur.token !== token) return; // 旧回执不消费新意图
+              cur.failures += 1;
+              if (cur.failures >= 3) {
+                pendingMap.delete(chatId);
+                setErrorToast(`会话项目归属提交失败: ${String(e)}`);
+              }
+              publishPending();
+            })
+            .finally(() => {
+              // in-flight 解除 + job 登记清理都按令牌比对（r3 P2）：失败解除后、
+              // finally 运行前，下一次扫描可能已登记新 job——旧 finally 不误删。
+              const cur = pendingMap.get(chatId);
+              if (cur && cur.token === token) cur.inflight = false;
+              const curJob = pendingCommitJobs.current.get(chatId);
+              if (curJob && curJob.token === token) pendingCommitJobs.current.delete(chatId);
+            });
+          pendingCommitJobs.current.set(chatId, jobRecord);
+          continue;
+        }
+      }
+      // 凭据/结算的全量补扫（r7-P2-1）：已出队（无 pending 条目）或在途跳过的
+      // 会话不在上面循环里——按同一口径独立清一遍，/clear 后旧登记不留到同键
+      // 重现（在途迟到的结算回写服从「行消失即失效」，见下）。
+      for (const chatId of [...receiptChats.current]) {
+        if (
+          seenChatIds.current.has(chatId) &&
+          !nextIds.has(chatId) &&
+          !localChatIds.current.has(chatId)
+        ) {
+          receiptChats.current.delete(chatId);
+          settledCommits.current.delete(chatId);
+          lastConfirmedSource.current.delete(chatId);
+        }
+      }
+      for (const chatId of [...lastConfirmedSource.current.keys()]) {
+        if (
+          seenChatIds.current.has(chatId) &&
+          !nextIds.has(chatId) &&
+          !localChatIds.current.has(chatId)
+        ) {
+          lastConfirmedSource.current.delete(chatId);
+        }
+      }
+      publishPending();
+      // 项目列表与会话列表同源刷新（成员 join 需要同一时点的 chats）。
+      void refreshProjects();
       return next;
     });
     const safe = run.catch(() => chatsRef.current);
     refreshQueue.current = safe;
     return opts?.throwOnError ? run : safe;
-  }, [activeId, bumpChatEpoch]);
+  }, [activeId, bumpChatEpoch, publishPending, refreshProjects]);
 
   // 多端同步：会话列表的角标（仅本机 / 已同步 / 分支 / 正在别的设备上运行，按 chat_id）
   // 与「多端同步」栏目上的待处理事项数。没开同步时两者都很便宜：角标只扫「仅本机」标记，
@@ -1954,6 +2230,20 @@ ${event.payload.command}
       setBusyByChat((prev) => ({ ...prev, [payload.chat_id]: false }));
       settleRunningTools(payload.chat_id);
       busyOwnerRef.current.delete(payload.chat_id);
+      // 项目待归属的首发凭据（r4-1/r4-2）：turn_ended 权威事件 = 运行时确实在
+      // 这个会话跑过 turn（拒票不开 turn，拿不到凭据）；client_ref 须仍属当前
+      // 代（submissionEpochs 比对）。登记后立即触发一次刷新——让同一凭据窗口内
+      // 的提交扫描消费它（r4-1：不再依赖下一次无关刷新）。
+      if (
+        payload.client_ref != null &&
+        submissionEpochs.current.get(payload.client_ref) ===
+          (chatEpochLiveRef.current.get(payload.chat_id) ?? 0)
+      ) {
+        receiptChats.current.add(payload.chat_id);
+        // 失败回执不吞提交（r5 P2）：throwOnError 让回读失败显式暴露；凭据已
+        // 登记，任何后续刷新（事件/窗口恢复/用户操作）都会补跑扫描。
+        void refreshChats({ throwOnError: true }).catch(() => {});
+      }
     });
     const unTools = api.onToolCalls(handleToolCalls);
     return () => {
@@ -1977,6 +2267,9 @@ ${event.payload.command}
       if (document.visibilityState !== "visible") return;
       void resyncChat(activeId);
       notifyFocus();
+      // 项目待归属补跑（r6-P2-c）：凭据回读失败被静默吞掉后，恢复可见时补一次
+      // 列表刷新——扫描凭据已持久登记，这里只需触发。
+      if (pendingProjectRef.current.size > 0) void refreshChats();
     };
     document.addEventListener("visibilitychange", onVisible);
     // 桌面上窗口重新获得焦点时不一定有 visibilitychange（没最小化，只是被别的窗口盖住）。
@@ -1985,7 +2278,7 @@ ${event.payload.command}
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("focus", notifyFocus);
     };
-  }, [resyncChat, activeId]);
+  }, [resyncChat, activeId, refreshChats]);
 
   // 「启动中」轮询兜底：agent ready/error 事件可能在事件监听器注册完成前发出
   // （首启动 webview 冷启动时窗口尤其窄），错过事件会永远停在启动动画。轮询
@@ -2894,10 +3187,12 @@ ${event.payload.command}
     [prepareChat],
   );
 
+  /** 新建对话：返回实际创建的占位 chat_id（导航被拒/取消返回 null）。项目内
+   *  新建（newChatInProject）用它拿到 id 登记前端待归属（设计 §5.8）。 */
   const newChat = useCallback(
-    async (localOnly = false, singleFlight = false) => {
+    async (localOnly = false, singleFlight = false): Promise<string | null> => {
       if (singleFlight) {
-        if (localChatInFlight.current) return;
+        if (localChatInFlight.current) return null;
         localChatInFlight.current = true;
       }
       // 显式前景导航：推进代次（同 openNewMultiChat）。放在单飞检查**之后**
@@ -2916,7 +3211,7 @@ ${event.payload.command}
           // 仅本机（codex r1 P2-1）：**许可先行**——确认被拒时不标记不建号；
           // 标记失败也不关对比页（旧顺序是确认后立即关页，落库失败时两头
           // 落空：既没打开新会话，也丢了旧视图）。
-          if (!approveMultiNav()) return;
+          if (!approveMultiNav()) return null;
           // 许可快照（codex r3 P1）：落库往返期间的前景导航/页内会话/活动
           // 代次任一变化都视为许可过期。过期回执**整个丢弃**（codex r3 P1）：
           // 连 createChatPlain 都不做——否则仍会切换底层会话、关掉用户后来
@@ -2928,10 +3223,10 @@ ${event.payload.command}
             await api.syncSetLocalOnly(id, true);
           } catch (e) {
             setErrorToast(`没能把新对话标成「仅本机」，没有打开它: ${String(e)}`);
-            return;
+            return null;
           }
           void loadSyncMarks();
-          if (!multiApprovalStillValid(approval)) return;
+          if (!multiApprovalStillValid(approval)) return null;
           if (multiOpenRef.current && multiActivityRef.current.busy) {
             // 忙碌（许可时确认过取消）：等取消被后端接纳再关页（codex r9
             // P1），且**在 try 内 await**——单飞锁覆盖标记、取消与导航提交
@@ -2939,17 +3234,17 @@ ${event.payload.command}
             const invoker = leaveInvokerRef.current;
             if (invoker) {
               const ok = await invoker();
-              if (!ok || !multiApprovalStillValid(approval)) return;
+              if (!ok || !multiApprovalStillValid(approval)) return null;
             }
           }
           // 最终导航前的脏文件终判（codex r12 P1 / r13 dsh P1）：入口时干净、
           // 等待期间才开始编辑的，先确认再关页导航；拒绝则留在原页。
-          if (!(await makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry)())) return;
+          if (!(await makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry)())) return null;
           // gate 弹层停留期间许可可能过期（codex r13 dsh P2）：再复核一次。
-          if (!multiApprovalStillValid(approval)) return;
+          if (!multiApprovalStillValid(approval)) return null;
           setMultiOpen(false);
           createChatPlain(id);
-          return;
+          return id;
         }
         // 对比页开着时先越过它（问题 4）：侧栏「新建对话」是显式导航，有
         // 在途请求先确认，取消被后端接纳后再建号（codex r8-r10）。
@@ -2963,7 +3258,8 @@ ${event.payload.command}
             makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry),
           ))
         )
-          return;
+          return null;
+        return id;
       } finally {
         if (singleFlight) localChatInFlight.current = false;
       }
@@ -2977,6 +3273,491 @@ ${event.payload.command}
       requestMultiNav,
       loadSyncMarks,
     ],
+  );
+
+  // ---------------------------------------------------------------------
+  // 侧栏项目分组 handlers（docs/projects-sidebar-design.md §5.8）：写命令统一
+  // 「成功 → refreshProjects」，失败 toast；项目是本机数据，不触发同步发布。
+  // ---------------------------------------------------------------------
+
+  /** 项目内新建对话：复用 newChat 守卫链，获准创建后登记**前端待归属**（占位
+   *  期不写 DB，落库后由 refreshChats 的提交点入账；r3 §9-4/5）。newChat 可能
+   *  经过较长的守卫链（多导航确认等），登记前复核目标项目仍活跃（r17-P3-4）——
+   *  等待期间被软删就不登记死项目的待归属。 */
+  const newChatInProject = useCallback(
+    async (projectId: number) => {
+      const id = await newChat();
+      if (!id) return;
+      const target = projectsRef.current.find((p) => p.id === projectId);
+      if (!target || target.deleted_at !== null) return;
+      setPendingProject(id, projectId);
+    },
+    [newChat, setPendingProject],
+  );
+
+  const [projectEditor, setProjectEditor] = useState<{ id: number | null } | null>(null);
+  const [projectEditorBusy, setProjectEditorBusy] = useState(false);
+  const [projectDeleteConfirm, setProjectDeleteConfirm] = useState<{
+    id: number;
+    name: string;
+  } | null>(null);
+
+  const projectEditorCreate = useCallback(
+    async (name: string): Promise<boolean> => {
+      setProjectEditorBusy(true);
+      try {
+        await api.projectCreate(name);
+        await refreshProjects();
+        return true;
+      } catch (e) {
+        setErrorToast(`创建项目失败: ${String(e)}`);
+        return false;
+      } finally {
+        setProjectEditorBusy(false);
+      }
+    },
+    [refreshProjects],
+  );
+
+  /** 编辑保存（r3 §9-1）：DB 名称+成员变更单事务成功后，才把占位会话的
+   *  待归属增删应用到前端 pending。 */
+  const projectEditorSave = useCallback(
+    async (
+      id: number,
+      name: string | null,
+      added: ProjectMemberChange[],
+      removed: ProjectMemberChange[],
+      placeholderAdds: { chatId: string; epoch: number }[],
+      placeholderRemoves: { chatId: string; epoch: number }[],
+    ): Promise<{
+      ok: boolean;
+      appliedFormal: boolean;
+      failedRemovals: { chatId: string; epoch: number }[];
+    }> => {
+      setProjectEditorBusy(true);
+      // 与手动移动按会话串行（r14-P2）：同一会话的编辑事务排在已登记的手动
+      // 移动之后，回执顺序与事务顺序一致——缓存登记不与移动回执竞态。
+      const editLocks = [
+        ...new Set([...removed.map((r) => r.chat_id), ...added.map((a) => a.chat_id)]),
+      ].map((chatId) => {
+        // 先登记未完成的 Promise 再等待（r15-3）：编辑窗口内到达的手动移动
+        // 排在本编辑之后，不会穿过窗口或覆盖队列登记。
+        const prev = manualMoveJobs.current.get(chatId) ?? null;
+        let release!: () => void;
+        const promise = new Promise<void>((res) => {
+          release = res;
+        });
+        manualMoveJobs.current.set(chatId, promise);
+        return { chatId, prev, epochAtLock: chatEpochLiveRef.current.get(chatId) ?? 0, promise, release };
+      });
+      // 锁等待、挂起登记与在途 job 等待全部纳入 try（r18-P3-1）：任一 await 段
+      // 抛出（前置 .catch 已兜底，此处是结构兜底），catch 恢复挂起、finally
+      // 释放锁，不留永久串行死锁。
+      let suspendedRemoved: {
+        chatId: string;
+        entry: { suspended?: boolean } | null;
+        job: { job: Promise<void> } | null;
+      }[] = [];
+      let suspendedAdded: typeof suspendedRemoved = [];
+      try {
+        for (const lock of editLocks) {
+          if (lock.prev) await lock.prev.catch(() => {});
+        }
+        // 正式移除的事务窗口（r11-P1）：先暂停这些行的自动提交并等待在途 job
+        // 结算——否则扫描事务可在移除事务提交后读到空归属，把会话写回旧项目。
+        suspendedRemoved = removed.map((r) => {
+          const entry = pendingProjectRef.current.get(r.chat_id) ?? null;
+          const job = pendingCommitJobs.current.get(r.chat_id) ?? null;
+          if (entry) entry.suspended = true;
+          return { chatId: r.chat_id, entry, job };
+        });
+        // 正式新增同样纳入事务窗口（r17-P2-1）：已落库会话可能带旧项目（A）的
+        // 待归属——编辑器候选对落库行不挡 pending，点选即正式 added。不暂停的话
+        // 扫描会把 A 的旧意图继续提交（撞上 B 的真实归属 → 反复失败 + A 的
+        // 编辑器幽灵成员），或在事务前先落库 A（insert 撞归属 → 整笔编辑回滚）。
+        suspendedAdded = added.map((a) => {
+          const entry = pendingProjectRef.current.get(a.chat_id) ?? null;
+          const job = pendingCommitJobs.current.get(a.chat_id) ?? null;
+          if (entry) entry.suspended = true;
+          return { chatId: a.chat_id, entry, job };
+        });
+        for (const s of [...suspendedRemoved, ...suspendedAdded]) {
+          if (s.job) await s.job.job.catch(() => {});
+        }
+        await api.projectEdit(id, name, added, removed);
+        // 正式移除消费同身份的待归属（r7-4b / r10-1 / r11-P1）：projectEdit
+        // 落库后，残留 pending 会让首发回执把刚移出的会话重新归组。
+        for (const s of suspendedRemoved) pendingProjectRef.current.delete(s.chatId);
+        // 正式新增消费旧待归属（r17-P2-1）：落库归属已由本事务建立，旧意图
+        // （无论指向旧项目 A 还是本项目）都已被超越，不消费会让扫描按旧意图
+        // 继续提交。
+        for (const s of suspendedAdded) pendingProjectRef.current.delete(s.chatId);
+        // 已确认来源同步登记 + 旧扫描结算失效（r13-P1 / r14-P2 / r15-1）：
+        // removed → null、added → 项目 id；正式编辑已改变 DB 真相，涉及会话的
+        // 旧 settled（指向编辑前归属）一律失效，否则后继移动被来源不符拒绝。
+        // 登记前按代次复核（编辑期间换代/删除的会话不写回旧行结果）。
+        for (const lock of editLocks) {
+          if ((chatEpochLiveRef.current.get(lock.chatId) ?? 0) !== lock.epochAtLock) continue;
+          settledCommits.current.delete(lock.chatId);
+          if (removed.some((r) => r.chat_id === lock.chatId)) {
+            const rDraft = removed.find((r) => r.chat_id === lock.chatId)!;
+            lastConfirmedSource.current.set(lock.chatId, {
+              recordId: rDraft.record_id,
+              projectId: null,
+            });
+          }
+          if (added.some((a) => a.chat_id === lock.chatId)) {
+            const aDraft = added.find((a) => a.chat_id === lock.chatId)!;
+            lastConfirmedSource.current.set(lock.chatId, {
+              recordId: aDraft.record_id,
+              projectId: id,
+            });
+          }
+        }
+
+        // 占位新增（r4-3/r4-P2-a 统一提交入口）：IPC 返回后按当前身份重新对账，
+        // 一律登记 pending 并触发一次刷新——提交只走扫描这一个入口（凭据门 +
+        // in-flight 去重），不再与扫描并发直提。
+        // - 键不在当前列表（已被过滤/删除）→ 跳过，不登记孤儿意图（r4 P2）；
+        // - 仍是同代本地占位 → 登记（扫描等首发凭据入账）；
+        // - 等待期间已落库 → 登记（扫描按凭据立即入账）。
+        let needsRescan = false;
+        for (const { chatId, epoch } of placeholderAdds) {
+          if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== epoch) continue; // 换代
+          // 防御（r18-P3-2）：与本编辑草稿重叠的会话由正式路径处理，补偿跳过
+          // ——对话框状态机里两者互斥，此守卫只挡未来回归（否则补偿会 await
+          // 到本编辑自己的串行锁，形成硬死锁）。
+          if (editLocks.some((l) => l.chatId === chatId)) continue;
+          // 占位补偿与在途手动移动串行（r17-P3-3）：先等移动回执结算（等待期间
+          // 已落库的占位可能正被手动移动处理），不与移动 IPC 交错。
+          const prevCompMove = manualMoveJobs.current.get(chatId);
+          if (prevCompMove) await prevCompMove.catch(() => {});
+          // await 后复核代次（r18-P2-2）：等待期间换代（远端删除/恢复/重建）
+          // 的草稿不得应用到新行。
+          if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== epoch) continue;
+          const chat = chatsRef.current.find((c) => c.chat_id === chatId);
+          if (!chat) continue;
+          // 已是本项目成员（保存等待期间扫描已提交，r6-1）或已被移动/登记到
+          // 其它项目（r19-P3-4）：跳过——再登记会让下一轮扫描带
+          // expectedSource=null 撞上实际归属，把成功误报成失败或烧完重试额度。
+          if (resolveChatSource(chatId) !== null) continue;
+          if (chat.record_id !== undefined || localChatIds.current.has(chatId)) {
+            setPendingProject(chatId, id);
+            needsRescan = true;
+          }
+        }
+        // 占位移除（r4-5：先取消 pending 再等 job，重试窗口写不回来；
+        // r5-2：补偿依据 settledCommits 的结算结果——它在 finally 清理后仍保留，
+        // 「查不到 job」不再被误当「从未提交」；补偿用提交原行主键并复核代次；
+        // r3 P1-3：expectedSource 固定为编辑目标 id，会话已迁走时按本项目核对
+        // 会正确拒绝）。补偿失败（r6-P2-a / r7-3）：toast + 记入 failedRemovals，
+        // 保存返回 {ok:false, appliedFormal, failedRemovals}——弹窗保留、已生效
+        // 的正式变更草稿由弹窗收敛，重试只处理未完成的补偿（失败 toast 可经
+        // 会话菜单「移出项目」重试）。
+        const failedRemovals: { chatId: string; epoch: number }[] = [];
+        for (const { chatId, epoch } of placeholderRemoves) {
+          if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== epoch) continue; // 换代：意图作废
+          // 防御（r18-P3-2）：与本编辑草稿重叠的会话由正式路径处理，补偿跳过。
+          if (editLocks.some((l) => l.chatId === chatId)) continue;
+          // r19-P3-2：在第一个 await 之前捕获条目身份并挂起——补偿窗口内扫描
+          // 不得提交本条（挂起沿用 r11-P1 语义），等待期间被换目标重建的条目
+          // 不属于本草稿。
+          const entry = pendingProjectRef.current.get(chatId) ?? null;
+          if (entry) entry.suspended = true;
+          // 占位补偿与在途手动移动串行（r17-P3-3）：先等移动回执结算——其副作用
+          //（settled 清理 / 已确认来源登记）先落地，补偿按移动后的真相裁决；
+          // 补偿先动归属会让在途移动撞来源不符而失败。
+          const prevCompMove = manualMoveJobs.current.get(chatId);
+          if (prevCompMove) await prevCompMove.catch(() => {});
+          // await 后复核代次（r18-P2-2）：换代后本补偿整条作废；旧代条目就地
+          // 按身份删除（r20-P3-2：与扫描的代次淘汰同语义，不依赖下次自然刷新
+          // 才清理，避免旧项目下的幽灵 pending 成员）；被换目标重建的新条目
+          //（新对象）不受影响。
+          if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== epoch) {
+            if (entry !== null && pendingProjectRef.current.get(chatId) === entry) {
+              pendingProjectRef.current.delete(chatId);
+            }
+            continue;
+          }
+          const jobEntry = pendingCommitJobs.current.get(chatId);
+          if (jobEntry) await jobEntry.job.catch(() => {});
+          if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== epoch) {
+            if (entry !== null && pendingProjectRef.current.get(chatId) === entry) {
+              pendingProjectRef.current.delete(chatId);
+            }
+            continue;
+          }
+          // 等待结束后消费：仍是本条意图（对象身份一致）才删除（r19-P3-2），
+          // 挂起标记随条目一起离开 Map。
+          if (entry !== null && pendingProjectRef.current.get(chatId) === entry) {
+            pendingProjectRef.current.delete(chatId);
+          }
+          // r18-P2-1：补偿裁决不只认 settled——等待期间手动移动可能已把会话写进
+          // 本项目（其成功回执清 settled、登记 confirmed），只认 settled 会把
+          // 移除静默吞掉。按线索优先级裁决「当前是否就在本项目」：扫描结算
+          //（最新提交事实）→ 已确认归属（recordId 匹配当前行）→ projectsRef
+          // 归属快照；全无则从未写入/已迁走/提交到别的项目，按「意图已完成」
+          // 跳过。
+          const chat = chatsRef.current.find((c) => c.chat_id === chatId);
+          const rowId = chat?.record_id;
+          const settled = settledCommits.current.get(chatId);
+          const confirmed = lastConfirmedSource.current.get(chatId);
+          let targetRowId: number | undefined;
+          if (
+            settled !== undefined &&
+            settled.projectId === id &&
+            rowId === settled.recordId
+          ) {
+            // r19-P3-6：settled 行主键与当前行一致才采用；不一致落到
+            // confirmed/归属快照兜底（r20-P3-4：不让外层 if 挡住后继分支）。
+            // r19-P3-3：ok=false 也兜底尝试——unmember 是按 (项目, 行主键) 的
+            // 条件删除，不存在归属时返回 false，覆盖「服务端已提交、IPC 回执
+            // 失败」的静默漏删，不会误删。
+            targetRowId = settled.recordId;
+          } else if (
+            confirmed !== undefined &&
+            confirmed.projectId === id &&
+            rowId !== undefined &&
+            confirmed.recordId === rowId
+          ) {
+            targetRowId = rowId;
+          } else if (rowId !== undefined && resolveChatSource(chatId) === id) {
+            targetRowId = rowId;
+          }
+          if (targetRowId === undefined) continue; // 从未写入 / 已迁走 / 非本弹窗意图
+          if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== epoch) continue; // 换代：意图作废
+          const rowIdForRemoval = targetRowId;
+          // 条件移除（r9-1）：事务内按 (目标项目, 行主键) 精确删除——返回
+          // false = 已移出/已迁移/从未写入，按「意图已完成」消费 settled；
+          // resolveChatSource 只作无 settled/confirmed 时的兜底线索（r9-1：
+          // job 成功但快照未刷新时会误判 null，不作主判据）。
+          await api
+            .projectUnmemberFrom(id, chatId, rowIdForRemoval)
+            .then((removed) => {
+              // r16-P1-2：true = 已移出 → 登记已确认 null（绑定本次行主键）并清
+              // settled；false = 已迁走/从未写入 → 只失效旧结算（新归属由其它
+              // 路径确认）。
+              // r17-P3-3：补偿回执复核代次/墓碑——已换代或行已确认消失时不再
+              // 登记旧行主键的「已移出」来源，也不动（可能属于新代的）结算。
+              if (
+                (chatEpochLiveRef.current.get(chatId) ?? 0) === epoch &&
+                !goneChatIds.current.has(chatId) &&
+                !deletedChatIds.current.has(chatId)
+              ) {
+                if (removed) {
+                  lastConfirmedSource.current.set(chatId, {
+                    recordId: rowIdForRemoval,
+                    projectId: null,
+                  });
+                }
+                settledCommits.current.delete(chatId);
+              }
+            })
+            .catch((e) => {
+              // r19-P3-5：catch 同样复核代次/墓碑——补偿途中换代/删除导致的
+              // 失败（SESSION_CHANGED 等）对当前代无效，不弹噪声 toast、
+              // 不进 failedRemovals。
+              if (
+                (chatEpochLiveRef.current.get(chatId) ?? 0) === epoch &&
+                !goneChatIds.current.has(chatId) &&
+                !deletedChatIds.current.has(chatId)
+              ) {
+                setErrorToast(`移出项目失败: ${String(e)}`);
+                failedRemovals.push({ chatId, epoch });
+              }
+            });
+        }
+        publishPending();
+        if (needsRescan) void refreshChats();
+        await refreshProjects();
+        return {
+          ok: failedRemovals.length === 0,
+          appliedFormal: true,
+          failedRemovals,
+        };
+      } catch (e) {
+        // projectEdit 失败（r11-P1）：恢复被暂停的行，让扫描继续原有意图
+        //（removed 与 added 的挂起对称恢复，r17-P2-1）。
+        for (const s of [...suspendedRemoved, ...suspendedAdded]) {
+          const cur = pendingProjectRef.current.get(s.chatId);
+          if (cur) cur.suspended = false;
+        }
+        publishPending();
+        setErrorToast(`编辑项目失败: ${String(e)}`);
+        return { ok: false, appliedFormal: false, failedRemovals: [] };
+      } finally {
+        // 释放会话串行锁（r15-3）：成功与失败路径都按 Promise 身份释放，让
+        // 排队的手动移动继续（登记顺序保证它们读到本次编辑后的来源）。
+        for (const lock of editLocks) {
+          lock.release();
+          lock.promise.then(() => {
+            const cur = manualMoveJobs.current.get(lock.chatId);
+            if (cur === lock.promise) manualMoveJobs.current.delete(lock.chatId);
+          });
+        }
+        setProjectEditorBusy(false);
+      }
+    },
+    [publishPending, refreshChats, refreshProjects, resolveChatSource, setPendingProject],
+  );
+
+  const projectPin = useCallback(
+    (id: number, pinned: boolean) => {
+      void api
+        .projectPin(id, pinned)
+        .then(() => refreshProjects())
+        .catch((e) => setErrorToast(`更新项目置顶失败: ${String(e)}`));
+    },
+    [refreshProjects],
+  );
+
+  const projectDelete = useCallback(
+    (id: number, name: string) => {
+      // 确认在 App 弹（删项目=软删可恢复，不删会话；r1 P1 语义）。
+      setProjectDeleteConfirm({ id, name });
+    },
+    [],
+  );
+
+  const projectReorder = useCallback(
+    (ids: number[]) => {
+      void api
+        .projectReorder(ids)
+        .then(() => refreshProjects())
+        .catch((e) => setErrorToast(`项目排序失败: ${String(e)}`));
+    },
+    [refreshProjects],
+  );
+
+  /** 会话 → 项目归属移动（拖拽 / chat 菜单「移到项目」）。占位（无行主键）走
+   *  pending 迁移——核对同代本地占位（含起拖时代次凭据，r3 P2）、来源与当前
+   *  意图一致、目标项目活跃（r2 P2-6）；已落库会话带 record_id + expectedSource
+   *  （resolveChatSource，r2 P1-3：与 DB 真实归属同口径，含软删项目）交后端
+   *  事务内核对（r3 §9-1）。 */
+  const moveChatToProject = useCallback(
+    (
+      projectId: number | null,
+      chatId: string,
+      recordId?: number,
+      expectedSource: number | null = null,
+      dragEpoch?: number,
+    ) => {
+      if (recordId === undefined) {
+        const chat = chatsRef.current.find((c) => c.chat_id === chatId);
+        if (!chat || chat.record_id !== undefined) return; // 只迁同代本地占位
+        if (deletedChatIds.current.has(chatId)) return; // 已删除：意图作废
+        if (!localChatIds.current.has(chatId)) return;
+        if (dragEpoch !== undefined && (chatEpochLiveRef.current.get(chatId) ?? 0) !== dragEpoch) {
+          return; // 起拖后的换代（导入/重建）：凭据过期
+        }
+        const currentProject =
+          pendingProjectRef.current.get(chatId)?.projectId ?? null;
+        if ((expectedSource ?? null) !== currentProject) return; // 来源与意图不一致
+        if (projectId !== null) {
+          const target = projectsRef.current.find((p) => p.id === projectId);
+          if (!target || target.deleted_at !== null) return; // 目标项目不存在/已软删
+        }
+        setPendingProject(chatId, projectId);
+        return;
+      }
+      // 正式移动（r10-P2-1 / r11-P2 / r12）：按行串行——暂停该行的自动提交并
+      // 等待在途 job 结算。来源预期只取【本次确实等待的同一行扫描结算】
+      // （settled.recordId === recordId，r12-P1：历史结算不阻断后续移动）或
+      // 【前一笔手动移动的已确认归属】（r12-P2：A→B→C / 移出后再动，包含
+      // null）；都没有则保留调用方捕获值（r12-P2：拖拽来源不被覆盖）。
+      // 成功消费 pending 并记录确认来源；失败仅恢复【仍是本条、未被扫描消费、
+      // 未换代、未删除】的条目（r12-P2：同目标/已消费不误恢复）。
+      const prevMove = manualMoveJobs.current.get(chatId);
+      const move = (async () => {
+        if (prevMove) await prevMove.catch(() => {});
+        const entry = pendingProjectRef.current.get(chatId) ?? null;
+        const jobEntry = pendingCommitJobs.current.get(chatId) ?? null;
+        if (entry) entry.suspended = true;
+        if (jobEntry) await jobEntry.job.catch(() => {});
+        // 来源三级回退（r14/r15）：前笔手动/编辑确认的归属（含 null，has()
+        // 区分「已确认 null」与「未命中」）→ 本次等待的同一行扫描结算
+        // （settled.recordId === recordId；不再要求本笔等待过 job——所有归属
+        // 变更路径都维护或失效 settled，r15-P1）→ 调用方捕获值（独立拖拽保留，
+        // r13-P2）。
+        const confirmedRaw = lastConfirmedSource.current.get(chatId);
+        // 绑定校验（r16-P1-1 / r17-P3-2）：行不在列表（已删除/消失）或缓存行
+        // 主键与当前行不一致（同键重建）→ 视为未命中并清除；仅「行存在且无
+        // 主键」的本地占位放行（占位不登记缓存，放行只为旧语义兼容）。
+        const currentChat = chatsRef.current.find((c) => c.chat_id === chatId);
+        const confirmedValid =
+          confirmedRaw !== undefined &&
+          currentChat !== undefined &&
+          (currentChat.record_id === undefined ||
+            confirmedRaw.recordId === currentChat.record_id);
+        if (confirmedRaw !== undefined && !confirmedValid) {
+          lastConfirmedSource.current.delete(chatId);
+        }
+        const confirmed = confirmedValid ? (confirmedRaw!.projectId ?? null) : undefined;
+        const settled = settledCommits.current.get(chatId);
+        const settledUsable =
+          settled !== undefined && settled.ok && settled.recordId === recordId;
+        const src = settledUsable
+          ? settled.projectId
+          : confirmed !== undefined
+            ? confirmed
+            : (expectedSource ?? null);
+        const stillOurs =
+          entry !== null &&
+          pendingProjectRef.current.get(chatId) === entry &&
+          !deletedChatIds.current.has(chatId) &&
+          (chatEpochLiveRef.current.get(chatId) ?? 0) === entry.epoch;
+        // 条目保持挂起留在 Map 中（r14-P1）：IPC 期间扫描不提交；回执按身份
+        // 消费或恢复——不在 IPC 前删除（成功/失败回执都要能找到它）。
+        publishPending();
+        const epochAtSend = entry !== null ? entry.epoch : (chatEpochLiveRef.current.get(chatId) ?? 0);
+        try {
+          await api.projectSetMember(projectId, chatId, recordId, src);
+          // 成功（r15-2）：移动 IPC 对 DB 真相生效——确认来源无条件登记（含
+          // null = 已移出）、旧扫描结算失效；pending 条目按对象身份消费（等待
+          // 期间被扫描消费的条目自然跳过）。
+          // 确认来源绑定本次行主键（r16-P1-1：同键重建后迟到回执不覆盖新行
+          // 来源）；迟到守卫（r17-P3-1）覆盖完整副作用：代次未变 + 行未确认
+          // 消失/删除才登记缓存、清结算——本机删除/批量删除只 bump 不进
+          // goneChatIds，靠墓碑拦住；已换代时缓存/settled 已被 bump 清空，
+          // 不得登记旧代来源、不得误删新代结算。
+          if (
+            (chatEpochLiveRef.current.get(chatId) ?? 0) === epochAtSend &&
+            !goneChatIds.current.has(chatId) &&
+            !deletedChatIds.current.has(chatId)
+          ) {
+            lastConfirmedSource.current.set(chatId, { recordId, projectId });
+            settledCommits.current.delete(chatId);
+          }
+          if (entry && pendingProjectRef.current.get(chatId) === entry) {
+            pendingProjectRef.current.delete(chatId);
+          }
+          publishPending();
+          void refreshProjects();
+        } catch (e) {
+          setErrorToast(`移动会话项目归属失败: ${String(e)}`);
+          // 失败恢复（r12-P2 / r14-P1 / r15-5）：回执时复核所有权与代次——
+          // 仅恢复仍是本条、未被扫描消费、未换代/删除的条目；恢复后补触发一次
+          // 会话刷新，让暂停窗口错过的首发扫描立刻续跑。
+          const epochNow = chatEpochLiveRef.current.get(chatId) ?? 0;
+          const stillOursNow =
+            stillOurs &&
+            epochNow === epochAtSend &&
+            pendingProjectRef.current.get(chatId) === entry;
+          if (stillOursNow && entry) {
+            entry.suspended = false;
+            entry.inflight = false;
+            publishPending();
+            void refreshChats();
+          }
+        }
+      })();
+      manualMoveJobs.current.set(chatId, move);
+      move.finally(() => {
+        const cur = manualMoveJobs.current.get(chatId);
+        if (cur === move) manualMoveJobs.current.delete(chatId);
+      });
+    },
+    [publishPending, refreshProjects, setPendingProject],
   );
 
   const archiveChat = useCallback(
@@ -3098,6 +3879,9 @@ ${event.payload.command}
       cursorByChat.current.delete(chatId);
       localChatIds.current.delete(chatId);
       pendingFirstSend.current.delete(chatId);
+      // 项目待归属跟随占位生命周期（设计 §5.8 丢弃点）：删除即清 pending（不写 DB，
+      // 成员行的清理已在后端删除事务里完成）。
+      setPendingProject(chatId, null);
       setEntriesByChat((prev) => {
         const next = new Map(prev);
         next.delete(chatId);
@@ -3161,6 +3945,9 @@ ${event.payload.command}
       deletedChatIds.current.add(chatId);
       goneChatIds.current.add(chatId);
       pendingFirstSend.current.delete(chatId);
+      // 项目待归属随删除确认淘汰（r1 P1-3：远端删除/失效也是确定删除）。
+      pendingProjectRef.current.delete(chatId);
+      publishPending();
       restoredChats.current.delete(chatId);
       snapshotLoading.current.delete(chatId);
       cursorByChat.current.delete(chatId);
@@ -3186,7 +3973,7 @@ ${event.payload.command}
       }
       setErrorToast("这个会话已经在另一台设备上删除。需要的话，可以在「多端同步」的回收站里恢复。");
     },
-    [bumpChatEpoch, openChat, prepareChat],
+    [bumpChatEpoch, openChat, prepareChat, publishPending],
   );
 
   // 对话页开着时装载这个会话的附件清单（多端同步；没开同步时是空的）。
@@ -3437,7 +4224,11 @@ ${event.payload.command}
               deletedChatIds.current.add(entry.chat_id);
               localChatIds.current.delete(entry.chat_id);
               pendingFirstSend.current.delete(entry.chat_id);
+              // 批量删除回执确认删除（含「首发已落库、前端尚未见到正式行」的键，
+              // r1 P1-3）：待归属在墓碑登记处淘汰。
+              pendingProjectRef.current.delete(entry.chat_id);
             }
+            if (cleanable.length > 0) publishPending();
             // 删除模式顺带摘掉批量开始时可见的空闲占位（新建未发送的空会话不在后端
             // 清单里，不摘会留在侧栏）；正在工作中的占位、批量等待期间用户发了首条
             // 消息（发送序号推进）的占位不摘——后者已投入正式使用，临时行与草稿都
@@ -3457,6 +4248,9 @@ ${event.payload.command}
             for (const chatId of placeholderIds) {
               bumpChatEpoch(chatId);
               localChatIds.current.delete(chatId);
+              // 项目待归属跟随占位生命周期（设计 §5.8 丢弃点）：批量清空摘占位
+              // = 明确放弃，清 pending（不写 DB）。
+              setPendingProject(chatId, null);
             }
             const removed = new Set([...cleanable.map((e) => e.chat_id), ...placeholderIds]);
             // 先把被删会话/占位从列表摘除再刷新：localChatIds 已同步清掉，refreshChats
@@ -4979,6 +5773,15 @@ ${event.payload.command}
   useBackClose(shareChooserOpen && permQueue.length === 0, cancelShareChooser);
   useBackClose(forwardChooserOpen && permQueue.length === 0, cancelForwardChooser);
   useBackClose(chatMenu !== null, () => setChatMenu(null));
+  // 项目弹层接返回键（r1 P2-2）：编辑弹窗 > 删除确认（后注册的先收）。
+  // 编辑弹窗在保存中不响应返回（r9-P2-4）：部分失败时要保留待重试草稿。
+  useBackClose(projectDeleteConfirm !== null, () => setProjectDeleteConfirm(null));
+  useBackClose(
+    projectEditor !== null,
+    () => {
+      if (!projectEditorBusy) setProjectEditor(null);
+    },
+  );
   useBackClose(
     exportFmtTarget !== null && !exportFullBusy,
     () => closeExportDialog(),
@@ -5529,6 +6332,18 @@ ${event.payload.command}
                   closeDrawer();
                 }}
                 loadBots={loadBots}
+                projects={projects}
+                pendingProjectByChat={pendingProjectByChat}
+                sourceOf={resolveChatSource}
+                chatEpochOf={chatEpochOf}
+                onNewChatInProject={(id) => void newChatInProject(id)}
+                onProjectCreate={() => setProjectEditor({ id: null })}
+                onProjectEdit={(id) => setProjectEditor({ id })}
+                onProjectPin={projectPin}
+                onProjectDelete={projectDelete}
+                onProjectReorder={projectReorder}
+                onMoveChatToProject={moveChatToProject}
+                onOpenProjectManagement={() => openSettings("projects")}
               />
             </Drawer>
           ) : null
@@ -5610,6 +6425,18 @@ ${event.payload.command}
               onManageBots={() => openSettings("bots")}
               onOpenActivity={() => openActivity("tasks")}
               loadBots={loadBots}
+              projects={projects}
+              pendingProjectByChat={pendingProjectByChat}
+              sourceOf={resolveChatSource}
+              chatEpochOf={chatEpochOf}
+              onNewChatInProject={(id) => leaveSettings(() => void newChatInProject(id))}
+              onProjectCreate={() => leaveSettings(() => setProjectEditor({ id: null }))}
+              onProjectEdit={(id) => leaveSettings(() => setProjectEditor({ id }))}
+              onProjectPin={projectPin}
+              onProjectDelete={projectDelete}
+              onProjectReorder={projectReorder}
+              onMoveChatToProject={moveChatToProject}
+              onOpenProjectManagement={() => openSettings("projects")}
             />
           </div>
         )}
@@ -5793,6 +6620,17 @@ ${event.payload.command}
                 onImportRaw={importRaw}
                 rooms={rooms}
                 onRoomsChanged={() => void refreshRooms()}
+                projects={projects}
+                onEditProject={(id) => setProjectEditor({ id })}
+                onDeleteProject={projectDelete}
+                // 项目恢复后若有被静默暂停的待归属（r17-P3-4 / r19-P2-1）：先刷
+                // 项目快照让扫描按新真相裁决，再补一轮会话扫描让意图真正续跑。
+                onProjectsChanged={() => {
+                  void (async () => {
+                    await refreshProjects();
+                    if (pendingProjectRef.current.size > 0) void refreshChats();
+                  })();
+                }}
                 onDeleteRoom={requestRoomDelete}
                 onOpenChat={openChatChecked}
                 onOpenRoom={(id) =>
@@ -6212,6 +7050,57 @@ ${event.payload.command}
                 : "设为仅本机"}
             </button>
           )}
+          {/* 移到项目（docs/projects-sidebar-design.md）：有活跃项目**或有当前
+              归属**时给普通会话（r3 P2：最后一个软删项目的成员也能直接移出）；
+              当前归属行打 ✓（禁用）。expectedSource = resolveChatSource（全量
+              口径，r2 P1-3）。占位会话走 pending 迁移（recordId 缺省）。 */}
+          {!chatMenu.chatId.startsWith("bot-") &&
+            (projects.length > 0 || resolveChatSource(chatMenu.chatId) !== null) && (
+            <>
+              <div className="max-h-40 overflow-y-auto" data-chat-menu-projects>
+                {(() => {
+                  // 来源 = resolveChatSource（全量清单 + pending，r2 P1-3）：与
+                  // 拖拽同一出处，软删项目成员的移出/移动也能核对通过。
+                  const menuAssignment = resolveChatSource(chatMenu.chatId);
+                  const candidates = projects.filter((p) => p.deleted_at === null);
+                  return (
+                    <>
+                      {candidates.map((p) => {
+                        const member = menuAssignment === p.id;
+                        return (
+                          <button
+                            key={p.id}
+                            className={member ? CHAT_MENU_ITEM_DISABLED : CHAT_MENU_ITEM}
+                            disabled={member}
+                            onClick={() => {
+                              const m = chatMenu;
+                              setChatMenu(null);
+                              moveChatToProject(p.id, m.chatId, m.recordId, menuAssignment);
+                            }}
+                          >
+                            {member ? `✓ ${p.name}` : `移到 ${p.name}`}
+                          </button>
+                        );
+                      })}
+                      {menuAssignment !== null && (
+                        <button
+                          className={CHAT_MENU_ITEM}
+                          onClick={() => {
+                            const m = chatMenu;
+                            setChatMenu(null);
+                            moveChatToProject(null, m.chatId, m.recordId, menuAssignment);
+                          }}
+                        >
+                          移出项目
+                        </button>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+              <div className="my-1 border-t border-[#252b36]" />
+            </>
+          )}
           <button
             className={CHAT_MENU_ITEM}
             onClick={() => {
@@ -6536,6 +7425,85 @@ ${event.payload.command}
             </div>
           </div>
         </div>
+      )}
+
+      {/* 项目删除确认（docs/projects-sidebar-design.md §5.4）：软删可恢复，
+          会话保留在侧栏与搜索中；设置›项目管理可恢复。 */}
+      {projectDeleteConfirm && (
+        <div className="fixed bottom-0 left-0 right-0 top-0 z-50 flex items-center justify-center bg-black/50">
+          <div className="mx-4 w-[24rem] rounded-xl border border-[#2a2f3a] bg-[#141821] p-5 shadow-2xl max-md:w-[calc(100%-2rem)]">
+            <h2 className="text-sm font-semibold text-gray-100">删除项目</h2>
+            <p className="mt-2 text-xs leading-relaxed text-gray-400">
+              删除项目「{projectDeleteConfirm.name}」？其中的会话会保留，
+              可在 设置›项目管理 中恢复。
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                onClick={() => setProjectDeleteConfirm(null)}
+                className="rounded-lg border border-[#2a2f3a] px-4 py-1.5 text-xs text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100"
+              >
+                取消
+              </button>
+              <button
+                onClick={() => {
+                  const m = projectDeleteConfirm;
+                  setProjectDeleteConfirm(null);
+                  void api
+                    .projectDelete(m.id)
+                    .then(() => {
+                      void (async () => {
+                        // r19-P2-1：先刷项目快照再触发扫描——恢复/删除是异步改
+                        // DB，projectsRef 不刷新的话扫描按旧快照裁决（删除→仍判
+                        // 活跃白白失败计数；恢复→仍判不活跃静默跳过，续跑落空）。
+                        // r19-P3-1：项目刷新独立于 chatList 成败（refreshProjects
+                        // 内部自吞错，不会 reject），有 pending 再补一轮会话扫描。
+                        await refreshProjects();
+                        if (pendingProjectRef.current.size > 0) void refreshChats();
+                      })();
+                    })
+                    .catch((e) => setErrorToast(`删除项目失败: ${String(e)}`));
+                }}
+                className="rounded-lg bg-red-600 px-4 py-1.5 text-xs font-medium text-white transition hover:bg-red-500"
+              >
+                删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 新建/编辑项目弹窗（App 宿主：抽屉外，侧栏与设置›项目管理共用；
+          compact 抽屉关闭卸载不丢编辑态，docs/projects-sidebar-design.md §5.6）。
+          编辑目标缺失（已删/快照未含）显示失效态而非误切创建模式（r1 P2-1）。 */}
+      {projectEditor && agentState !== "starting" && (
+        <ProjectEditorDialog
+          open={projectEditor !== null}
+          /** 编辑意图按请求 ID 判定（r2 P2-4）：目标缺失时保持编辑模式 + 失效态，
+           *  不误切创建。 */
+          editingId={projectEditor.id}
+          project={
+            projectEditor.id !== null
+              ? (projects.find((p) => p.id === projectEditor.id) ?? null)
+              : null
+          }
+          targetMissing={
+            projectEditor.id !== null && !projects.some((p) => p.id === projectEditor.id)
+          }
+          chats={chats}
+          /** 全量清单（含软删）：assignedElsewhere 与 DB 单项目不变式同口径（r2 P1-3）。 */
+          projects={projectsRef.current}
+          getChatEpoch={chatEpochOf}
+          hasReceipt={(chatId) => receiptChats.current.has(chatId)}
+          pending={pendingProjectByChat}
+          busy={projectEditorBusy}
+          onClose={() => setProjectEditor(null)}
+          onCreate={projectEditorCreate}
+          onSave={projectEditorSave}
+          onDeleteProject={(id, name) => {
+            setProjectEditor(null);
+            setProjectDeleteConfirm({ id, name });
+          }}
+        />
       )}
 
       {/* 一键清空 / 归档全部会话（侧栏批量入口）。有置顶会话时多一步询问：是否

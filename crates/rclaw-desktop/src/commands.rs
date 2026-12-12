@@ -2624,6 +2624,222 @@ fn notify_sync_local_change(state: &AppState) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 侧栏项目分组（docs/projects-sidebar-design.md）。本机数据、不参与多端同步，
+// 所以这里的所有写操作都不触发 notify_sync_local_change。
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Serialize)]
+pub struct ProjectMemberDto {
+    pub chat_id: String,
+    /// 归属提交时捕获的 session 行主键（换代防线）。
+    pub record_id: i64,
+}
+
+#[derive(serde::Serialize)]
+pub struct ProjectDto {
+    pub id: i64,
+    pub name: String,
+    pub position: i64,
+    pub pinned: bool,
+    pub deleted_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub members: Vec<ProjectMemberDto>,
+}
+
+fn project_dto(p: rclaw_store::project::Project) -> ProjectDto {
+    ProjectDto {
+        id: p.id,
+        name: p.name,
+        position: p.position,
+        pinned: p.pinned,
+        deleted_at: p.deleted_at,
+        created_at: p.created_at,
+        updated_at: p.updated_at,
+        members: p
+            .members
+            .into_iter()
+            .map(|m| ProjectMemberDto {
+                chat_id: m.chat_id,
+                record_id: m.record_id,
+            })
+            .collect(),
+    }
+}
+
+/// 编辑弹窗的成员变更项（增/删共用；record_id = 编辑时捕获的行主键）。
+#[derive(serde::Deserialize)]
+pub struct ProjectMemberChange {
+    pub chat_id: String,
+    pub record_id: i64,
+}
+
+fn project_change_to_pair(items: Vec<ProjectMemberChange>) -> Result<Vec<(String, i64)>, String> {
+    items
+        .into_iter()
+        .map(|c| {
+            if !is_valid_chat_id(&c.chat_id) {
+                return Err(format!("非法会话 id: {}", c.chat_id));
+            }
+            Ok((c.chat_id, c.record_id))
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn project_list(
+    state: State<'_, AppState>,
+    include_deleted: bool,
+) -> Result<Vec<ProjectDto>, String> {
+    let session = state.session().ok_or("agent 尚未启动")?;
+    run_blocking("读取项目列表", move || {
+        session
+            .projects()
+            .list(include_deleted)
+            .map(|list| list.into_iter().map(project_dto).collect())
+            .map_err(|e| format!("读取项目列表失败: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn project_create(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<ProjectDto, String> {
+    let name = name.trim().to_string();
+    let name = if name.is_empty() {
+        "新项目".to_string()
+    } else {
+        name
+    };
+    let session = state.session().ok_or("agent 尚未启动")?;
+    run_blocking("创建项目", move || {
+        session
+            .projects()
+            .create(&name)
+            .map(project_dto)
+            .map_err(|e| format!("创建项目失败: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn project_edit(
+    state: State<'_, AppState>,
+    id: i64,
+    name: Option<String>,
+    added: Vec<ProjectMemberChange>,
+    removed: Vec<ProjectMemberChange>,
+) -> Result<(), String> {
+    let added = project_change_to_pair(added)?;
+    let removed = project_change_to_pair(removed)?;
+    let session = state.session().ok_or("agent 尚未启动")?;
+    run_blocking("编辑项目", move || {
+        session
+            .projects()
+            .edit(id, name.as_deref(), &added, &removed)
+            .map_err(|e| format!("编辑项目失败: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn project_pin(state: State<'_, AppState>, id: i64, pinned: bool) -> Result<(), String> {
+    let session = state.session().ok_or("agent 尚未启动")?;
+    run_blocking("更新项目置顶", move || {
+        session
+            .projects()
+            .pin(id, pinned)
+            .map_err(|e| format!("更新项目置顶失败: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn project_delete(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let session = state.session().ok_or("agent 尚未启动")?;
+    run_blocking("删除项目", move || {
+        session
+            .projects()
+            .delete(id)
+            .map_err(|e| format!("删除项目失败: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn project_restore(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let session = state.session().ok_or("agent 尚未启动")?;
+    run_blocking("恢复项目", move || {
+        session
+            .projects()
+            .restore(id)
+            .map_err(|e| format!("恢复项目失败: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn project_unmember_from(
+    state: State<'_, AppState>,
+    project_id: i64,
+    chat_id: String,
+    expected_record_id: i64,
+) -> Result<bool, String> {
+    if !is_valid_chat_id(&chat_id) {
+        return Err(format!("非法会话 id: {chat_id}"));
+    }
+    let session = state.session().ok_or("agent 尚未启动")?;
+    run_blocking("条件移除项目归属", move || {
+        session
+            .projects()
+            .remove_member_from(project_id, CHANNEL_DESKTOP, &chat_id, expected_record_id)
+            .map_err(|e| format!("移出项目失败: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn project_reorder(state: State<'_, AppState>, ids: Vec<i64>) -> Result<(), String> {
+    let session = state.session().ok_or("agent 尚未启动")?;
+    run_blocking("项目排序", move || {
+        session
+            .projects()
+            .reorder(&ids)
+            .map_err(|e| format!("项目排序失败: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn project_set_member(
+    state: State<'_, AppState>,
+    project_id: Option<i64>,
+    chat_id: String,
+    expected_record_id: i64,
+    expected_source: Option<i64>,
+) -> Result<(), String> {
+    if !is_valid_chat_id(&chat_id) {
+        return Err(format!("非法会话 id: {chat_id}"));
+    }
+    let session = state.session().ok_or("agent 尚未启动")?;
+    run_blocking("移动会话项目归属", move || {
+        session
+            .projects()
+            .set_member(
+                project_id,
+                CHANNEL_DESKTOP,
+                &chat_id,
+                expected_record_id,
+                expected_source,
+            )
+            .map_err(|e| format!("移动会话项目归属失败: {e}"))
+    })
+    .await
+}
+
 /// 导出文档渲染 + 落盘的共用尾巴（`export_messages` / `chat_export_full` 同一条
 /// 管线）：title 空白兜底「会话导出」并截 60 字；产物写 agent/output/exports/，
 /// 返回工作区相对路径（前端经 save_media / share_media 决定去向）。fmt 由调用方校验。
@@ -6387,6 +6603,24 @@ mod tests {
 
     fn test_session(dir: &std::path::Path) -> rclaw_store::session::SessionStore {
         rclaw_store::session::SessionStore::new(rclaw_store::fs::Layout::new(dir.join("agent")))
+    }
+
+    /// 编辑弹窗成员变更项的 chat_id 白名单校验：非法 id 在命令壳拒绝（DTO 层）。
+    #[test]
+    fn project_change_rejects_invalid_chat_id() {
+        let ok = super::project_change_to_pair(vec![super::ProjectMemberChange {
+            chat_id: "chat-1".into(),
+            record_id: 7,
+        }]);
+        assert_eq!(ok.unwrap(), vec![("chat-1".to_string(), 7)]);
+
+        for bad in ["", "bad id", "a/b", "带空格"] {
+            let err = super::project_change_to_pair(vec![super::ProjectMemberChange {
+                chat_id: bad.to_string(),
+                record_id: 1,
+            }]);
+            assert!(err.is_err(), "应拒绝 {bad:?}");
+        }
     }
 
     fn archived_flag(session: &rclaw_store::session::SessionStore, chat_id: &str) -> Option<bool> {

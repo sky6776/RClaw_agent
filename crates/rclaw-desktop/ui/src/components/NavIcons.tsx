@@ -213,3 +213,72 @@ export function GlobeIcon() {
     </svg>
   );
 }
+
+/** 打开的文件夹（项目行展开态；样式对齐 FolderIcon）。 */
+export function FolderOpenIcon() {
+  return (
+    <svg {...base}>
+      <path d="M2.8 4.2c0-.7.5-1.2 1.2-1.2h2.5l1.2 1.4H12c.7 0 1.2.5 1.2 1.2v1.2" />
+      <path d="M2.2 12.4l1.5-3.9c.2-.4.5-.7 1-.7h9.1c.6 0 1 .6.8 1.2l-1.2 3.1c-.1.4-.5.7-1 .7H3.2c-.7 0-1.2-.6-1-1.4z" />
+    </svg>
+  );
+}
+
+/** 视图筛选（侧栏列表头「按类型/按项目」切换，对齐 ZCode ListFilter）。 */
+export function FilterIcon() {
+  return (
+    <svg {...base}>
+      <path d="M2.8 3.5h10.4L9 8.6v3.9l-2 1.1V8.6L2.8 3.5z" />
+    </svg>
+  );
+}
+
+/** 收起全部项目（所有项目处于展开态时显示）。 */
+export function ChevronsDownUpIcon() {
+  return (
+    <svg {...base}>
+      <path d="M4.6 6.6L8 3.4l3.4 3.2" />
+      <path d="M4.6 9.4L8 12.6l3.4-3.2" />
+    </svg>
+  );
+}
+
+/** 展开全部项目（有收起项时显示）。 */
+export function ChevronsUpDownIcon() {
+  return (
+    <svg {...base}>
+      <path d="M4.6 9.4L8 12.6l3.4-3.2" />
+      <path d="M4.6 6.6L8 3.4l3.4 3.2" />
+    </svg>
+  );
+}
+
+/** 编辑（项目菜单「编辑项目」）。 */
+export function PencilIcon() {
+  return (
+    <svg {...base}>
+      <path d="M10.6 2.9l2.5 2.5L6 12.5l-3.2.7.7-3.2 7.1-7.1z" />
+      <path d="M9.4 4.1l2.5 2.5" />
+    </svg>
+  );
+}
+
+/** 删除（项目菜单「删除项目」，红色态由调用方着色）。 */
+export function TrashIcon() {
+  return (
+    <svg {...base}>
+      <path d="M3 4.2h10" />
+      <path d="M6.2 4.2V2.9c0-.4.3-.7.7-.7h2.2c.4 0 .7.3.7.7v1.3" />
+      <path d="M4.6 4.2l.5 8.2c0 .4.4.8.8.8h4.2c.4 0 .8-.4.8-.8l.5-8.2" />
+    </svg>
+  );
+}
+
+/** 置顶（项目菜单；已置顶态由调用方区分文案）。 */
+export function PinIcon() {
+  return (
+    <svg {...base}>
+      <path d="M9.6 2.6l3.8 3.8-2.2.5-1.9 1.9-.5 3-1.4-1.4-3.5 3.1-1.5-1.5 3.1-3.5L4.1 7.1l3-.5 1.9-1.9.6-2.1z" />
+    </svg>
+  );
+}

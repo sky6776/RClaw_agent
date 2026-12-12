@@ -2,6 +2,8 @@
  *
  * 桌面常驻（可收起为图标栏）；移动端放进抽屉（compact=true 时不渲染收起逻辑与用量卡
  * 之外的桌面噪音）。聊天/房间/菜单状态仍由 App 持有，这里只负责呈现与触发。
+ * 「按项目」视图（docs/projects-sidebar-design.md）渲染在 SidebarProjects，
+ * 搜索行右侧的筛选按钮切换。
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -11,14 +13,17 @@ import type {
   ChatMeta,
   GroupRoom,
   MultiChatBrief,
+  ProjectMeta,
   SyncSessionMark,
   UsageSnapshot,
 } from "../lib/api";
 import { useBackClose } from "../lib/backNav";
+import { formatRelativeTime } from "../lib/projectTime";
 import { syncTitle } from "../lib/syncUi";
 import { SyncMarkTags } from "./SyncBits";
 import ScrollingTitle from "./ScrollingTitle";
-import { ActivityIcon, BotIcon, GlobeIcon, ImportIcon, PlusIcon, SearchIcon, SweepIcon, UsersIcon } from "./NavIcons";
+import { ActivityIcon, BotIcon, FilterIcon, GlobeIcon, ImportIcon, PlusIcon, SearchIcon, SweepIcon, UsersIcon } from "./NavIcons";
+import SidebarProjects, { CHAT_DRAG_TYPE } from "./SidebarProjects";
 
 export interface SidebarProps {
   compact: boolean;
@@ -143,6 +148,29 @@ export interface SidebarProps {
   onOpenActivity: () => void;
   onOpenBrowser?: () => void;
   loadBots: () => Promise<BotEntry[]>;
+  // ---- 侧栏项目分组（docs/projects-sidebar-design.md）----
+  projects: ProjectMeta[];
+  /** 前端待归属：chat_id → project_id（占位期不落库）。 */
+  pendingProjectByChat: Record<string, number>;
+  /** 会话当前归属查询（App 的 resolveChatSource：全量清单 + pending，r2 P1-3）。 */
+  sourceOf: (chatId: string) => number | null;
+  /** 会话代次查询（App 的 chatEpochLiveRef）：占位拖拽载荷携带起拖时代次凭据
+   *  （r3 P2，投放时与当前比对）。 */
+  chatEpochOf: (chatId: string) => number;
+  onNewChatInProject: (projectId: number) => void;
+  onProjectCreate: () => void;
+  onProjectEdit: (id: number) => void;
+  onProjectPin: (id: number, pinned: boolean) => void;
+  onProjectDelete: (id: number, name: string) => void;
+  onProjectReorder: (ids: number[]) => void;
+  onMoveChatToProject: (
+    projectId: number | null,
+    chatId: string,
+    recordId: number | undefined,
+    expectedSource: number | null,
+    dragEpoch?: number,
+  ) => void;
+  onOpenProjectManagement: () => void;
 }
 
 type GroupKey = "pinned" | "recent" | "bots" | "rooms" | "multi" | "archived";
@@ -211,8 +239,50 @@ export default function Sidebar({
   onOpenActivity,
   onOpenBrowser,
   loadBots,
+  projects,
+  pendingProjectByChat,
+  sourceOf,
+  chatEpochOf,
+  onNewChatInProject,
+  onProjectCreate,
+  onProjectEdit,
+  onProjectPin,
+  onProjectDelete,
+  onProjectReorder,
+  onMoveChatToProject,
+  onOpenProjectManagement,
 }: SidebarProps) {
   const [search, setSearch] = useState("");
+  // 视图切换（按类型 / 按项目；docs/projects-sidebar-design.md §5.2）。
+  // localStorage 持有：compact 抽屉卸载重开后恢复（保存过的选择）。
+  const [sidebarView, setSidebarView] = useState<"type" | "projects">(() =>
+    localStorage.getItem("rclaw_sidebar_view") === "projects" ? "projects" : "type",
+  );
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const viewMenuRef = useRef<HTMLDivElement>(null);
+  const viewBtnRef = useRef<HTMLButtonElement>(null);
+  // 分钟级时钟：项目视图的相对时间刷新（r2 P2-11，可见侧栏共用）。
+  const [timeNow, setTimeNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setTimeNow(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+  const switchView = (next: "type" | "projects") => {
+    setSidebarView(next);
+    try {
+      localStorage.setItem("rclaw_sidebar_view", next);
+    } catch {
+      /* localStorage 不可用时仅本次生效 */
+    }
+    // 项目视图不提供批量多选（r1 P1-5）：切入时退出多选模式（清空勾选并推进轮次）。
+    if (next === "projects") {
+      onBulkSelectChange((prev) => ({
+        mode: false,
+        selected: new Map<string, number>(),
+        round: prev.round + 1,
+      }));
+    }
+  };
   const [collapsedGroups, setCollapsedGroups] =
     useState<Record<string, boolean>>(loadCollapsedGroups);
   const [newMenuOpen, setNewMenuOpen] = useState(false);
@@ -389,6 +459,20 @@ export default function Sidebar({
       .catch((e) => setBotsError(String(e)));
   }, [newMenuOpen, loadBots]);
 
+  // 视图筛选菜单：外点 / Esc / 返回键关闭（镜像 newMenu 的收起模式，r1 P2-2）。
+  useBackClose(viewMenuOpen, () => setViewMenuOpen(false));
+  useEffect(() => {
+    if (!viewMenuOpen) return;
+    const onDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (viewMenuRef.current?.contains(target) || viewBtnRef.current?.contains(target)) return;
+      setViewMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown, true);
+    return () => document.removeEventListener("pointerdown", onDown, true);
+  }, [viewMenuOpen]);
+
   const toggleGroup = (key: GroupKey) => {
     setCollapsedGroups((prev) => {
       const next = { ...prev, [key]: !prev[key] };
@@ -529,12 +613,42 @@ export default function Sidebar({
       active ? "bg-[#1a2030] text-indigo-200" : "text-gray-400 hover:bg-[#1a1f29]"
     }`;
 
-  const chatRow = (chat: ChatMeta) => {
+  /** 项目视图形态（projectView=true）：行尾显示相对时间（更新时间），行可拖拽
+   *  进项目（CHAT_DRAG_TYPE 载荷含 recordId 与 source=当前有效归属；占位无
+   *  record_id 由 App 走 pending 迁移）。相对时间格式见 lib/projectTime
+   *  （docs/projects-sidebar-design.md §5.5）。 */
+  const chatRow = (
+    chat: ChatMeta,
+    projectView = false,
+    sourceProjectId: number | null = null,
+  ) => {
     const title = syncTitle(chat.title || chat.chat_id, syncMarks[chat.chat_id]);
     const busy = isBusy(chat.chat_id);
     return (
-      <div key={chat.chat_id} data-chat-row className={rowClass(activeId === chat.chat_id)}>
-        {bulkSelect.mode && chat.record_id !== undefined && (
+      <div
+        key={chat.chat_id}
+        data-chat-row
+        className={rowClass(activeId === chat.chat_id)}
+        draggable={projectView && !compact}
+        onDragStart={
+          projectView
+            ? (e) => {
+                if (compact) return;
+                e.dataTransfer.setData(
+                  CHAT_DRAG_TYPE,
+                  JSON.stringify({
+                    chatId: chat.chat_id,
+                    recordId: chat.record_id,
+                    source: sourceProjectId,
+                    epoch: chatEpochOf(chat.chat_id),
+                  }),
+                );
+                e.dataTransfer.effectAllowed = "move";
+              }
+            : undefined
+        }
+      >
+        {bulkSelect.mode && !projectView && chat.record_id !== undefined && (
           <input
             type="checkbox"
             checked={bulkSelect.selected.get(chat.chat_id) === chat.record_id}
@@ -632,6 +746,14 @@ export default function Sidebar({
             </div>
           </button>
         )}
+        {projectView && renamingId !== chat.chat_id && (
+          <span
+            title={`更新于 ${formatRelativeTime(chat.updated_at, timeNow)}`}
+            className="mr-0.5 shrink-0 text-[10px] leading-none text-gray-600"
+          >
+            {formatRelativeTime(chat.updated_at, timeNow)}
+          </span>
+        )}
         {!busy && renamingId !== chat.chat_id && (
           <>
             <button
@@ -648,7 +770,9 @@ export default function Sidebar({
                 );
               }}
               title="会话操作"
-              className="mr-0.5 hidden shrink-0 rounded px-1.5 py-0.5 text-xs leading-none text-gray-500 transition hover:text-gray-200 group-hover:block"
+              className={`mr-0.5 hidden shrink-0 rounded px-1.5 py-0.5 text-xs leading-none text-gray-500 transition group-hover:block hover:text-gray-200 ${
+                projectView && compact ? "!block" : ""
+              }`}
             >
               ⋯
             </button>
@@ -1145,7 +1269,7 @@ export default function Sidebar({
           </button>
         </div>
       )}
-      <div className="flex items-center gap-1.5 px-3 pb-1">
+      <div className="relative flex items-center gap-1.5 px-3 pb-1">
         <input
           ref={searchRef}
           value={search}
@@ -1162,6 +1286,45 @@ export default function Sidebar({
             compact ? "h-11" : "py-1.5"
           }`}
         />
+        <button
+          ref={viewBtnRef}
+          onClick={() => setViewMenuOpen((v) => !v)}
+          title="筛选视图"
+          aria-label="筛选视图"
+          aria-expanded={viewMenuOpen}
+          className={
+            compact
+              ? "flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#2a2f3a] text-gray-300 transition active:bg-[#1a1f29]"
+              : "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-gray-400 transition hover:bg-[#1a1f29] hover:text-gray-200"
+          }
+        >
+          <FilterIcon />
+        </button>
+        {viewMenuOpen && (
+          <div
+            ref={viewMenuRef}
+            className="absolute right-3 top-full z-50 min-w-36 rounded-xl border border-[#2a2f3a] bg-[#141821] py-1 shadow-2xl"
+          >
+            {(
+              [
+                ["type", "按类型"],
+                ["projects", "按项目"],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                onClick={() => {
+                  setViewMenuOpen(false);
+                  switchView(value);
+                }}
+                className="flex w-full items-center justify-between gap-2 rounded-md px-3 py-1.5 text-left text-xs text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100"
+              >
+                <span>{label}</span>
+                {sidebarView === value && <span className="text-indigo-400">✓</span>}
+              </button>
+            ))}
+          </div>
+        )}
         <button
           onClick={onBulkCleanup}
           title="清空 / 归档全部会话"
@@ -1283,6 +1446,9 @@ export default function Sidebar({
           </button>
         </div>
       ) : (
+        // 批量入口只在「按类型」视图提供（r1 P1-7）：项目视图渲染不到 Bot 会话
+        // 与分页外/折叠中的行，不能把看不见的会话选进删除清单。清扫按钮保持全局。
+        sidebarView === "type" &&
         selectableChats.length > 0 && (
           <div className="px-3 pb-1 text-right">
             <button
@@ -1302,11 +1468,35 @@ export default function Sidebar({
         )
       )}
       <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-2">
+        {sidebarView === "projects" ? (
+          // 「按项目」视图（docs/projects-sidebar-design.md）：置顶会话 → 置顶项目 →
+          // 项目 → 任务。会话行复用 chatRow 的项目形态（相对时间 + 可拖拽）。
+          <SidebarProjects
+            chats={chats}
+            projects={projects}
+            pending={pendingProjectByChat}
+            query={query}
+            renderSessionRow={(chat, source) => chatRow(chat, true, source)}
+            sourceOf={sourceOf}
+            chatEpochOf={chatEpochOf}
+            onNewChatInProject={onNewChatInProject}
+            onNewChat={onNewChat}
+            onProjectCreate={onProjectCreate}
+            onProjectEdit={onProjectEdit}
+            onProjectPin={onProjectPin}
+            onProjectDelete={onProjectDelete}
+            onProjectReorder={onProjectReorder}
+            onOpenProjectManagement={onOpenProjectManagement}
+            onMoveChatToProject={onMoveChatToProject}
+            compact={compact}
+          />
+        ) : (
+          <>
         {showPinned && (
           <>
             {groupHeader("pinned", "置顶", shown(pinned))}
             {(!collapsedGroups.pinned || query) && (
-              <div className="space-y-0.5">{visible(pinned).map(chatRow)}</div>
+              <div className="space-y-0.5">{visible(pinned).map((c) => chatRow(c))}</div>
             )}
           </>
         )}
@@ -1314,7 +1504,7 @@ export default function Sidebar({
           <>
             {groupHeader("recent", "最近", shown(recent))}
             {!collapsedGroups.recent || query ? (
-              <div className="space-y-0.5">{visible(recent).map(chatRow)}</div>
+              <div className="space-y-0.5">{visible(recent).map((c) => chatRow(c))}</div>
             ) : null}
           </>
         )}
@@ -1322,7 +1512,7 @@ export default function Sidebar({
           <>
             {groupHeader("bots", "智能体", shown(botChats))}
             {!collapsedGroups.bots || query ? (
-              <div className="space-y-0.5">{visible(botChats).map(chatRow)}</div>
+              <div className="space-y-0.5">{visible(botChats).map((c) => chatRow(c))}</div>
             ) : null}
           </>
         )}
@@ -1403,6 +1593,8 @@ export default function Sidebar({
           <div className="px-2 py-2 text-xs text-gray-600">
             {query ? "没有匹配的会话" : "暂无会话"}
           </div>
+        )}
+          </>
         )}
       </div>
       {(

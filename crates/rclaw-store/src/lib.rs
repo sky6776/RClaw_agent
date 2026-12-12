@@ -23,6 +23,7 @@ pub mod fs;
 pub mod journal;
 pub mod memory;
 pub mod path_util;
+pub mod project;
 pub mod redact;
 pub mod session;
 pub mod skills;

@@ -77,6 +77,35 @@ export interface ChatsBulkReport {
   skipped_failed: number;
 }
 
+// ---------------------------------------------------------------------------
+// 侧栏项目分组（docs/projects-sidebar-design.md）
+// ---------------------------------------------------------------------------
+
+/** 项目下的一个成员会话：record_id 是归属提交时捕获的行主键（换代防线）。 */
+export interface ProjectMemberMeta {
+  chat_id: string;
+  record_id: number;
+}
+
+/** 一个项目。deleted_at 非 null = 软删（成员关系保留，可在设置›项目管理恢复）。 */
+export interface ProjectMeta {
+  id: number;
+  name: string;
+  /** 手动排序：新项目前插（最小 position - 1），拖拽提交全量顺序。 */
+  position: number;
+  pinned: boolean;
+  deleted_at: number | null;
+  created_at: number;
+  updated_at: number;
+  members: ProjectMemberMeta[];
+}
+
+/** 编辑项目弹窗的成员变更项（record_id = 编辑时捕获的行主键）。 */
+export interface ProjectMemberChange {
+  chat_id: string;
+  record_id: number;
+}
+
 /** 思考强度的一个选项（label 由后端给出：关闭/低/高/最高）。 */
 export interface ThinkingOption {
   value: string;
@@ -1782,6 +1811,62 @@ export const api = {
    *  行主键必传：本地空占位不可置顶，同键重建时后端拒绝旧确认。 */
   chatPin: (chatId: string, pinned: boolean, expectedRecordId: number) =>
     invoke<void>("chat_pin", { chatId, pinned, expectedRecordId }),
+
+  // -------------------------------------------------------------------
+  // 侧栏项目分组（docs/projects-sidebar-design.md）：本机数据，不参与多端同步。
+  // -------------------------------------------------------------------
+
+  /** 侧栏项目列表（includeDeleted=true 时含软删项目，设置›项目管理用）。 */
+  projectList: (includeDeleted: boolean) =>
+    invoke<ProjectMeta[]>("project_list", { includeDeleted }),
+
+  /** 新建项目（空名由后端回退「新项目」；前插到列表最前）。 */
+  projectCreate: (name: string) => invoke<ProjectMeta>("project_create", { name }),
+
+  /** 编辑项目（单事务：名称 + 成员增删；record_id = 编辑时捕获的行主键）。 */
+  projectEdit: (
+    id: number,
+    name: string | null,
+    added: ProjectMemberChange[],
+    removed: ProjectMemberChange[],
+  ) => invoke<void>("project_edit", { id, name, added, removed }),
+
+  /** 置顶 / 取消置顶项目。 */
+  projectPin: (id: number, pinned: boolean) => invoke<void>("project_pin", { id, pinned }),
+
+  /** 删除项目（软删，可在设置›项目管理恢复；成员关系保留）。 */
+  projectDelete: (id: number) => invoke<void>("project_delete", { id }),
+
+  /** 恢复软删项目（保留原 position 与置顶）。 */
+  projectRestore: (id: number) => invoke<void>("project_restore", { id }),
+
+  /** 项目拖拽排序（全量顺序；只写活跃项目）。 */
+  projectReorder: (ids: number[]) => invoke<void>("project_reorder", { ids }),
+
+  /** 条件移除（弹窗补偿路径）：仅当会话仍归属该项目且行主键匹配时删除。
+   *  返回是否真的移除——已移出/已迁移/从未写入返回 false（调用方视为完成）。 */
+  projectUnmemberFrom: (
+    projectId: number,
+    chatId: string,
+    expectedRecordId: number,
+  ) =>
+    invoke<boolean>("project_unmember_from", { projectId, chatId, expectedRecordId }),
+
+  /** 移动会话项目归属：projectId=null 移出所有项目。expectedRecordId = 调用方
+   *  所见行主键、expectedSource = 调用方所见当前归属（null=未归属），后端事务内
+   *  双重核对（同键重建/陈旧来源都拒绝，r3 §9-1）。 */
+  projectSetMember: (
+    projectId: number | null,
+    chatId: string,
+    expectedRecordId: number,
+    expectedSource: number | null,
+  ) =>
+    invoke<void>("project_set_member", {
+      projectId,
+      chatId,
+      expectedRecordId,
+      expectedSource,
+    }),
 
   /** 一键清空 / 归档全部会话（侧栏入口，前端先弹确认框）。action = "archive"
    *  归档全部未归档会话（可恢复）；action = "delete" 删除全部会话（含已归档），

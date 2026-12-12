@@ -82,6 +82,8 @@ docs/ui-sidebar-settings-redesign.md
 
 # 免费网页模型接入设计（含厂商私有协议/凭据获取细节，本地方案文档，不入库）
 docs/free-web-models-design.md
+# 项目分组侧栏设计方案（本地方案文档，不入库）
+docs/projects-sidebar-design.md
 agent/HEARTBEAT.md
 agent/config/USER.md
 agent/logs/

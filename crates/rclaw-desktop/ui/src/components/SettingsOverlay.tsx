@@ -24,6 +24,7 @@ import type {
   ChatMeta,
   ConfigImportOutcome,
   GroupRoom,
+  ProjectMeta,
   SloganPrefs,
 } from "../lib/api";
 import type { ThemeId } from "../lib/themeTypes";
@@ -33,6 +34,7 @@ import ConfigPanel from "./ConfigPanel";
 import CronPanel from "./CronPanel";
 import EvolutionPanel from "./EvolutionPanel";
 import FilePanel from "./FilePanel";
+import SettingsProjects from "./SettingsProjects";
 import SkillsPanel from "./SkillsPanel";
 import SyncPanel from "./SyncPanel";
 import ToolsPanel from "./ToolsPanel";
@@ -46,6 +48,7 @@ export type SettingsSection =
   | "memory"
   | "cron"
   | "sync"
+  | "projects"
   | "files"
   | "about";
 
@@ -68,6 +71,7 @@ const SECTION_META: Array<{
   { id: "memory", label: "记忆与自进化", desc: "长期记忆、自进化回顾", icon: BrainIcon },
   { id: "cron", label: "定时任务", desc: "cron 任务列表与编辑", icon: ClockIcon },
   { id: "sync", label: "多端同步", desc: "设备、空间与回收站", icon: SyncIcon },
+  { id: "projects", label: "项目管理", desc: "侧栏项目分组（仅本机），含已删除项目的恢复", icon: FolderIcon },
   { id: "files", label: "运行目录", desc: "Agent 数据与产物（<home>/agent）", icon: FolderIcon },
   { id: "about", label: "关于", desc: "版本、路径与说明", icon: InfoIcon },
 ];
@@ -93,6 +97,10 @@ export default function SettingsOverlay({
   rooms,
   onRoomsChanged,
   onDeleteRoom,
+  projects,
+  onEditProject,
+  onDeleteProject,
+  onProjectsChanged,
   onOpenChat,
   onOpenRoom,
   onSyncRestoreIntent,
@@ -130,6 +138,11 @@ export default function SettingsOverlay({
   rooms: GroupRoom[];
   onRoomsChanged: () => void;
   onDeleteRoom: (room: GroupRoom) => void;
+  // ---- 侧栏项目分组（docs/projects-sidebar-design.md §5.7）----
+  projects: ProjectMeta[];
+  onEditProject: (id: number) => void;
+  onDeleteProject: (id: number, name: string) => void;
+  onProjectsChanged: () => void;
   onOpenChat: (chatId: string) => void;
   onOpenRoom: (roomId: string) => void;
   syncPending: number;
@@ -211,6 +224,15 @@ export default function SettingsOverlay({
             onError={onError}
             onOpenChat={onSyncOpenChat}
             onRestoreIntent={onSyncRestoreIntent}
+          />
+        ) : null;
+      case "projects":
+        return ready ? (
+          <SettingsProjects
+            projects={projects}
+            onEditProject={onEditProject}
+            onDeleteProject={onDeleteProject}
+            onChanged={onProjectsChanged}
           />
         ) : null;
       case "files":

@@ -17,7 +17,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use crate::Result;
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// v1 → v2：`file_checkpoint` 加 `anchor_message_id` 列（checkpoint 与同事务写入的
 /// tool_result 消息行的关联；「fork + 文件回滚到锚点」按它切回滚集。旧行 NULL =
@@ -636,6 +636,36 @@ const SCHEMA_V13_MIGRATION: &str = "ALTER TABLE session ADD COLUMN has_web_origi
 const SCHEMA_V14_MIGRATION: &str =
     "ALTER TABLE session ADD COLUMN source_version INTEGER NOT NULL DEFAULT 0;";
 
+/// v14 → v15：侧栏项目分组（ZCode「项目/任务」形态移植）。
+///
+/// `project` = 用户定义的手动分组（名称 + 置顶 + 手动排序 position + 软删 deleted_at），
+/// 本机数据、不参与多端同步。`project_member` = 会话归属，成员键
+/// `(channel, chat_id)`（跨端同步/同键重建后仍稳定），`record_id` 是归属提交时
+/// 捕获的 session 行主键——成员只对已落库会话存在（前端待归属不落库，见
+/// docs/projects-sidebar-design.md §5.8），record_id 失配的成员行由 UI 按会话
+/// 真实状态回退显示、由会话删除路径兜底清理。UNIQUE 索引 = 单项目归属不变式：
+/// 一个会话最多属于一个项目（拖拽/菜单移动先删旧行再插入）。
+const SCHEMA_V15_MIGRATION: &str = r#"
+CREATE TABLE project (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  name       TEXT    NOT NULL,
+  position   INTEGER NOT NULL DEFAULT 0,
+  pinned     INTEGER NOT NULL DEFAULT 0,
+  deleted_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE project_member (
+  project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+  channel    TEXT    NOT NULL,
+  chat_id    TEXT    NOT NULL,
+  record_id  INTEGER NOT NULL,
+  added_at   INTEGER NOT NULL,
+  PRIMARY KEY (project_id, channel, chat_id)
+);
+CREATE UNIQUE INDEX project_member_chat_unique ON project_member(channel, chat_id);
+"#;
+
 /// 迁移提交前守卫（进程级，由宿主安装）：返回 false → 回滚本次迁移、启动失败。
 ///
 /// Windows 首迁用它把「仍有旧 RClaw 进程」的复核放到**迁移事务内、提交之前**：
@@ -767,6 +797,9 @@ fn migrate(conn: &Connection, path: &Path) -> Result<()> {
         }
         if version < 14 {
             conn.execute_batch(SCHEMA_V14_MIGRATION)?;
+        }
+        if version < 15 {
+            conn.execute_batch(SCHEMA_V15_MIGRATION)?;
         }
 
         // 提交前守卫：与最终提交只差 COMMIT 本身；失败即回滚整个迁移。
@@ -1089,5 +1122,157 @@ mod v2_migration_tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// 用真实迁移链把一个空库建到指定旧版本，并插入一条 legacy 会话行。
+    fn build_legacy_db(path: &std::path::Path, version: i64) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        if version >= 1 {
+            conn.execute_batch(SCHEMA_V1).unwrap();
+        }
+        if version >= 2 {
+            conn.execute_batch(SCHEMA_V2_MIGRATION).unwrap();
+        }
+        if version >= 3 {
+            conn.execute_batch(SCHEMA_V3).unwrap();
+        }
+        if version >= 4 {
+            conn.execute_batch(SCHEMA_V4).unwrap();
+        }
+        if version >= 5 {
+            conn.execute_batch(SCHEMA_V5_MIGRATION).unwrap();
+        }
+        if version >= 6 {
+            conn.execute_batch(SCHEMA_V6).unwrap();
+        }
+        if version >= 7 {
+            conn.execute_batch(SCHEMA_V7).unwrap();
+        }
+        if version >= 8 {
+            conn.execute_batch(SCHEMA_V8).unwrap();
+        }
+        if version >= 9 {
+            conn.execute_batch(SCHEMA_V9).unwrap();
+        }
+        if version >= 10 {
+            conn.execute_batch(SCHEMA_V10).unwrap();
+        }
+        if version >= 11 {
+            conn.execute_batch(SCHEMA_V11).unwrap();
+        }
+        if version >= 12 {
+            conn.execute_batch(SCHEMA_V12).unwrap();
+        }
+        if version >= 13 {
+            conn.execute_batch(SCHEMA_V13_MIGRATION).unwrap();
+        }
+        if version >= 14 {
+            conn.execute_batch(SCHEMA_V14_MIGRATION).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO session(channel, chat_id, created_at, updated_at) \
+             VALUES ('desktop', 'legacy', 1, 2)",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+    }
+
+    /// v13 / v14 旧库迁到 v15：legacy 会话保留、按起点生成对应 `.bak-v<N>` 备份、
+    /// project/project_member 建表、外键检查干净、二次打开 no-op。
+    #[test]
+    fn migration_to_v15_preserves_legacy_sessions_and_backs_up() {
+        for from in [13i64, 14] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.sqlite");
+            build_legacy_db(&path, from);
+
+            let db = Db::open(&path).unwrap();
+            let (version, sessions, legacy, tables, fk_violations): (
+                i64,
+                i64,
+                Option<String>,
+                i64,
+                i64,
+            ) = db
+                .with(|conn| {
+                    Ok((
+                        conn.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                        conn.query_row("SELECT count(*) FROM session", [], |r| r.get(0))?,
+                        conn.query_row(
+                            "SELECT chat_id FROM session WHERE channel='desktop'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .ok(),
+                        conn.query_row(
+                            "SELECT count(*) FROM sqlite_master WHERE type='table' \
+                             AND name IN ('project','project_member')",
+                            [],
+                            |r| r.get(0),
+                        )?,
+                        // PRAGMA foreign_key_check 无违规时返回空集（query_row 会报
+                        // NoRows），改走 pragma 表函数拿恒一行。
+                        conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                            r.get(0)
+                        })?,
+                    ))
+                })
+                .unwrap();
+            assert_eq!(version, SCHEMA_VERSION, "from v{from}");
+            assert_eq!(sessions, 1, "from v{from}: legacy 会话保留");
+            assert_eq!(legacy.as_deref(), Some("legacy"), "from v{from}");
+            assert_eq!(tables, 2, "from v{from}: 项目两张表已建");
+            assert_eq!(fk_violations, 0, "from v{from}: 外键检查干净");
+            // 备份文件按迁移起点命名（VACUUM INTO 快照）。
+            let backup = dir.path().join(format!("state.sqlite.bak-v{from}"));
+            assert!(
+                backup.exists(),
+                "from v{from}: 缺少备份 {}",
+                backup.display()
+            );
+
+            // 二次打开：no-op（备份不重复生成、时间戳不变）。
+            let before = std::fs::metadata(&backup).unwrap().modified().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _again = Db::open(&path).unwrap();
+            let after = std::fs::metadata(&backup).unwrap().modified().unwrap();
+            assert_eq!(before, after, "from v{from}: 二次打开不应重写备份");
+
+            // v15 表可用：建项目 + 成员（UNIQUE 单项目归属）。
+            db.with(|conn| {
+                conn.execute(
+                    "INSERT INTO project(name, position, pinned, created_at, updated_at) \
+                     VALUES ('p', -1, 0, 1, 1)",
+                    [],
+                )?;
+                let pid: i64 = conn.last_insert_rowid();
+                let sid: i64 =
+                    conn.query_row("SELECT id FROM session WHERE chat_id='legacy'", [], |r| {
+                        r.get(0)
+                    })?;
+                conn.execute(
+                    "INSERT INTO project_member(project_id, channel, chat_id, record_id, added_at) \
+                     VALUES (?1, 'desktop', 'legacy', ?2, 1)",
+                    rusqlite::params![pid, sid],
+                )?;
+                // 同一会话第二个项目 → UNIQUE 索引拒绝（单项目归属不变式）。
+                conn.execute(
+                    "INSERT INTO project(name, position, pinned, created_at, updated_at) \
+                     VALUES ('p2', -2, 0, 1, 1)",
+                    [],
+                )?;
+                let dup = conn.execute(
+                    "INSERT INTO project_member(project_id, channel, chat_id, record_id, added_at) \
+                     VALUES (?1, 'desktop', 'legacy', ?2, 2)",
+                    rusqlite::params![conn.last_insert_rowid(), sid],
+                );
+                assert!(dup.is_err(), "from v{from}: UNIQUE 索引应拒绝双重归属");
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 }
